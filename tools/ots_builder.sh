@@ -28,6 +28,27 @@
 #    bash ./tools/ots_builder.sh --auto-version --english-only --platform windows,linux --validate
 #    bash ./tools/ots_builder.sh --auto-version --validate --with-redis d:/inetd/redis
 #    bash ./tools/ots_builder.sh --platform windows --auto-start
+#
+#  Objectives:
+#    Provide an end-to-end local release builder, verifier, and background service
+#    orchestrator for OTS across Linux, macOS, and Windows (Cygwin/MSYS2/Git Bash).
+#
+#  Core Components:
+#    - Path & Toolchain Setup (Sections 1, 4): Normalizes Windows/POSIX paths, locates
+#      optional Redis binaries, resolves git version/hash, and validates `go`.
+#    - Process & Redis Helpers (Section 2): Cross-platform start/stop utilities.
+#    - Maintenance & Asset Pipeline (Sections 5-8): Delegates dep upgrades to
+#      tools/modules_update.sh, optionally strips non-English i18n, builds Vue 3
+#      assets, and verifies Go modules across the workspace.
+#    - Compiler, Packager & Runner (Sections 9-12): Cross-compiles server + CLI
+#      binaries, packages archives/vendor bundles, runs live port-39999 validation,
+#      or detaches a persistent local server on port 3000.
+#
+#  Data Flow:
+#    CLI flags -> [Kill stale procs & probe Redis] -> [Resolve git version/tag]
+#              -> (optional modules_update.sh) -> [i18n YAML -> translate_tool -> Vue/esbuild]
+#              -> [go mod tidy/verify -> cross-compile amd64] -> [tar.gz / zip / vendor]
+#              -> (optional port-39999 smoke E2E) -> (optional port-3000 daemon)
 # -----------------------------------------------------------------------------
 set -euo pipefail
 
@@ -38,7 +59,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Normalize MSYS2 / Cygwin paths upfront across mixed (Windows native) and POSIX formats
+# Normalize MSYS2 / Cygwin paths upfront across mixed (Windows native) and POSIX formats:
+# `cygpath -m` (C:/...) is passed to native Windows binaries (`go`, `powershell`), while
+# `cygpath -u` (/cygdrive/c/...) is kept for MSYS/Cygwin `tar` archive destination flags.
 OUTPUT_DIR="${ROOT_DIR}/testfiles/dist"
 BIN_DIR="${ROOT_DIR}/testfiles/bin"
 OUTPUT_DIR_POSIX="${OUTPUT_DIR}"
@@ -52,7 +75,7 @@ if command -v cygpath &> /dev/null; then
 fi
 cd "${ROOT_DIR}" || { echo "ERROR: Failed to change directory to project root ${ROOT_DIR}" >&2; exit 1; }
 
-# Sub-Step 1.2: Initialize Build Variables & Default Options
+# Sub-Step 1.2: Initialize Build Variables & Default Options (overridable via CLI flags)
 BUILD_ID="ots"
 VERSION_ARG=""
 NO_PACKAGE=false
@@ -71,7 +94,7 @@ REDIS_ARG_PATH=""
 REDIS_BIN=""
 REDIS_HOME="${REDIS_HOME:-}"
 
-# Sub-Step 1.3: Render Help & Usage Information
+# Sub-Step 1.3: Render Help & Usage Information and terminate cleanly (exit 0)
 show_usage() {
   cat << 'EOF'
 Enterprise Cross-Platform Build, Maintenance & Daemon Orchestration Suite
@@ -103,12 +126,13 @@ EOF
 }
 
 # Sub-Step 1.4: Resolve Redis Location Helper
+# Populates REDIS_BIN and REDIS_HOME when `--with-redis` is enabled; aborts if missing.
 resolve_redis() {
   if [ "${WITH_REDIS}" != "true" ]; then
     return 0
   fi
 
-  # 1. If <path> specified, add to PATH
+  # 1. If <path> specified, add to PATH (converting Windows path for POSIX PATH on Cygwin/MSYS2)
   if [ -n "${REDIS_ARG_PATH}" ]; then
     local p="${REDIS_ARG_PATH}"
     if command -v cygpath &> /dev/null; then
@@ -135,7 +159,7 @@ resolve_redis() {
     return 0
   fi
 
-  # 3. If not, inspect for REDIS_HOME
+  # 3. If not, inspect for REDIS_HOME (checking .exe first on Windows, then extensionless ELF/Mach-O)
   if [ -n "${REDIS_HOME}" ]; then
     local rh="${REDIS_HOME}"
     if command -v cygpath &> /dev/null; then
@@ -157,7 +181,7 @@ resolve_redis() {
   exit 1
 }
 
-# Sub-Step 1.4: Pre-Flight Environment Validation
+# Sub-Step 1.5: Pre-Flight Environment Validation (augmented from duplicate 1.4 label)
 if ! command -v go &> /dev/null; then
   echo "ERROR: Go toolchain ('go') is not installed or not in PATH." >&2
   exit 1
@@ -166,6 +190,7 @@ fi
 # -----------------------------------------------------------------------------
 # Section 2: Redis Server Control & Process Cleanup Helpers
 # -----------------------------------------------------------------------------
+# Terminate any running `redis-server` across Unix (pkill) and Windows (taskkill/PowerShell).
 stop_redis_server() {
   echo "==> Stopping running Redis processes..."
   if command -v pkill &> /dev/null; then
@@ -180,6 +205,7 @@ stop_redis_server() {
   sleep 1
 }
 
+# Launch a detached Redis instance on the given TCP port ($1, default 6379) for validation/daemon mode.
 start_redis_server() {
   local port="${1:-6379}"
   if [ -z "${REDIS_BIN}" ] || [ ! -f "${REDIS_BIN}" ]; then
@@ -191,6 +217,7 @@ start_redis_server() {
   if command -v cygpath &> /dev/null; then
     WIN_REDIS="$(cygpath -m "${REDIS_BIN}")"
     if command -v powershell &> /dev/null; then
+      # Use Start-Process with Hidden window so background Windows Redis outlives subshell exit.
       powershell -Command "Start-Process -FilePath '${WIN_REDIS}' -ArgumentList '--port', '${port}', '--daemonize', 'no' -WindowStyle Hidden" > /dev/null 2>&1 || true
     else
       "${WIN_REDIS}" --port "${port}" --daemonize no > /dev/null 2>&1 &
@@ -202,6 +229,7 @@ start_redis_server() {
   echo "    Redis server started on 127.0.0.1:${port}."
 }
 
+# Stop lingering local OTS server daemons or validation processes before bind/build steps.
 kill_running_ots_processes() {
   echo "==> Terminating any running OTS server processes..."
   # Sub-Step 2.1: Terminate Stale Server Processes via pkill (Linux/macOS)
@@ -223,6 +251,7 @@ kill_running_ots_processes() {
 
 # -----------------------------------------------------------------------------
 # Section 3: CLI Argument Parsing & Option Evaluation
+# Parses `--flag=val`, `--flag val`, boolean switches, and optional positional version.
 # -----------------------------------------------------------------------------
 # Sub-Step 3.1: Loop over Command Line Arguments
 while [ $# -gt 0 ]; do
@@ -314,7 +343,7 @@ while [ $# -gt 0 ]; do
       ;;
     --auto-start)
       AUTO_START=true
-      KILL_RUNNING=true
+      KILL_RUNNING=true # Restart cleanly by terminating any previously running OTS instance
       shift
       ;;
     --update-deps | --upgrade-deps)
@@ -329,6 +358,7 @@ while [ $# -gt 0 ]; do
     --with-redis)
       WITH_REDIS=true
       shift
+      # Consume optional positional <path> only if next token is not another flag.
       if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
         REDIS_ARG_PATH="$1"
         shift
@@ -342,6 +372,7 @@ while [ $# -gt 0 ]; do
       exit 1
       ;;
     *)
+      # First non-flag positional token becomes the explicit version override.
       if [ -z "${VERSION_ARG}" ]; then
         VERSION_ARG="$arg"
       fi
@@ -356,10 +387,13 @@ if [ "${KILL_RUNNING}" = "true" ]; then
   stop_redis_server
 fi
 
+# Validate Redis binary availability upfront before spending time compiling.
 resolve_redis
 
 # -----------------------------------------------------------------------------
 # Section 4: Version Tag Resolution & Release Header Display
+# Derives `VERSION` and `TAG` from `git describe` or positional CLI version-tag,
+# injected later into binaries via `-ldflags -X main.version=...`.
 # -----------------------------------------------------------------------------
 # Sub-Step 4.1: Query Git Revision Metadata (Tags & Short Commits)
 if [ "${BUILD_AUTO_VERSION}" = "true" ] || [ -z "${VERSION_ARG}" ]; then
@@ -370,7 +404,7 @@ else
   VERSION_FULL="${VERSION_ARG}"
 fi
 
-# Sub-Step 4.2: Parse Semantic Version Numbers & Release Tags
+# Sub-Step 4.2: Parse Semantic Version Numbers & Release Tags (fallback TAG=dev if no '-')
 VERSION="${VERSION_FULL%-*}"
 TAG="${VERSION_FULL#*-}"
 [ "${TAG}" = "${VERSION}" ] && TAG="dev"
@@ -386,48 +420,26 @@ cd "${ROOT_DIR}"
 
 # -----------------------------------------------------------------------------
 # Section 5: Automated Dependency Maintenance & Security Scans (--update-deps)
-# Upgrades Go modules, Node.js/Vue packages, & executes govulncheck audit
+# Delegates to tools/modules_update.sh so Go & Vue 3 updates stay DRY
 # -----------------------------------------------------------------------------
 if [ "${UPDATE_DEPS}" = "true" ]; then
   echo "================================================================="
   echo " ==> RUNNING FULL DEPENDENCY MAINTENANCE (--update-deps)"
   echo "================================================================="
-  # Sub-Step 5.1: Upgrade Go Modules & Tidy Dependencies across all workspace modules
-  echo "1. Upgrading Go modules across workspace..."
-  find . -name "go.mod" -not -path "*/vendor/*" | while read -r modfile; do
-    moddir="$(dirname "${modfile}")"
-    echo "   -> Maintenance on module: ${moddir}"
-    (
-      cd "${moddir}"
-      go get -u ./... 2> /dev/null || true
-      go mod tidy
-      go mod verify
-    )
-  done
-
-  # Sub-Step 5.2: Upgrade Node.js & Vue Packages via Package Manager (pnpm / npm)
-  echo "2. Upgrading Node.js / Vue packages via pnpm..."
-  if command -v pnpm &> /dev/null; then
-    pnpm update --latest
-  elif command -v npm &> /dev/null; then
-    npm update
-  fi
-
-  # Sub-Step 5.3: Execute Security Vulnerability Audit (govulncheck)
-  echo "3. Auditing Go dependencies..."
-  if command -v govulncheck &> /dev/null; then
-    govulncheck ./... || true
-  fi
+  bash "${SCRIPT_DIR}/modules_update.sh" --all
   echo "================================================================="
 fi
 
 # -----------------------------------------------------------------------------
 # Section 6: Translation Purging & i18n Generation
+# Optionally strips non-English entries from `i18n.yaml` inside an EXIT trap-
+# protected copy, generates `src/langs/langs.js` via `ci/translate`, and restores.
 # -----------------------------------------------------------------------------
 # Sub-Step 6.1: Backup i18n.yaml & Purge Non-English Translations (If --english-only)
 if [ "${BUILD_ENGLISH_ONLY}" = "true" ]; then
   echo "==> Purging non-English languages (--english-only mode enabled)..."
   cp i18n.yaml i18n.yaml.bak
+  # Guarantee original i18n.yaml is restored even if translation build or signals abort.
   trap 'mv -f i18n.yaml.bak i18n.yaml 2>/dev/null || true' EXIT INT TERM HUP
 
   echo "    Purging translations block using sed..."
@@ -439,13 +451,14 @@ fi
 if [ -d "ci/translate" ]; then
   echo "==> Generating i18n translations..."
   mkdir -p testfiles/bin
+  # Compile standalone generator first; fall back to full package build if multi-file.
   if ! (cd ci/translate && go build -o "../../testfiles/bin/translate_tool" main.go 2> /dev/null); then
     (cd ci/translate && go build -o "../../testfiles/bin/translate_tool")
   fi
   ./testfiles/bin/translate_tool || { echo "ERROR: i18n translation generation failed" >&2; exit 1; }
 fi
 
-# Sub-Step 6.3: Immediately Restore Original i18n.yaml Configuration
+# Sub-Step 6.3: Immediately Restore Original i18n.yaml Configuration and clear temporary trap
 if [ "${BUILD_ENGLISH_ONLY}" = "true" ]; then
   echo "==> Restoring original i18n.yaml file..."
   mv -f i18n.yaml.bak i18n.yaml 2> /dev/null || true
@@ -454,6 +467,8 @@ fi
 
 # -----------------------------------------------------------------------------
 # Section 7: Host-Native Frontend Bundle Assembly (Vue 3 + esbuild)
+# Compiles frontend assets (`frontend/app.js`, `frontend/app.css`) embedded via
+# Go `//go:embed frontend/*` during binary compilation in Section 9.
 # -----------------------------------------------------------------------------
 echo "==> Checking Frontend Build Dependencies..."
 # Sub-Step 7.1: Detect Available JavaScript Package Manager (pnpm / npm)
@@ -466,15 +481,16 @@ elif command -v npm &> /dev/null; then
   echo "    Building frontend with npm (ci/build.mjs)..."
   npm install --no-audit --no-fund 2> /dev/null || npm install
   node ci/build.mjs || true
-# Sub-Step 7.3: Fallback to Pre-Built Embedded Go Assets
-elif [ -d "frontend/dist" ] || [ -f "frontend/dist/index.html" ]; then
-  echo "    Using pre-built embedded assets in frontend/dist/"
+# Sub-Step 7.3: Fallback to Pre-Built Embedded Go Assets (note: ci/build.mjs outputs directly into frontend/, not frontend/dist/)
+elif [ -d "frontend/dist" ] || [ -f "frontend/dist/index.html" ] || [ -f "frontend/app.js" ]; then
+  echo "    Using pre-built embedded assets in frontend/"
 else
   echo "    Notice: pnpm/npm not found. Embedded Go FS fallback will be utilized."
 fi
 
 # -----------------------------------------------------------------------------
 # Section 8: Go Module Verification & Workspace Setup
+# Runs `go mod tidy` and `go mod verify` before compiling with `-mod=readonly`.
 # -----------------------------------------------------------------------------
 # Sub-Step 8.1: Verify & Tidy All Go Modules Across Workspace
 echo "==> Verifying Go module dependencies across workspace..."
@@ -492,6 +508,8 @@ mkdir -p "${BIN_DIR}"
 mkdir -p "${OUTPUT_DIR}"
 
 # Sub-Step 8.3: Define Reusable Binary Compilation Routine (build_binary)
+# Compiles static (`CGO_ENABLED=0`) server (`ots`) and CLI (`ots-cli`) binaries.
+# Args: $1 = GOOS (`linux`|`windows`), $2 = GOARCH (`amd64`), $3 = suffix (""|`.exe`).
 build_binary() {
   local target_os="$1"
   local target_arch="$2"
@@ -548,8 +566,9 @@ if [ -f "${BIN_DIR}/ots_windows_amd64.exe" ]; then
 fi
 
 # -----------------------------------------------------------------------------
-# Section 10: Distribution Packaging (RPM Specs & Archives)
-# Creates .tar.gz (Linux) and .zip (Windows) matching systemd & configuration layouts
+# Section 10: Distribution Packaging (Archives & Vendor Bundles)
+# Creates .tar.gz (Linux) and .zip (Windows) matching systemd & configuration layouts;
+# optionally produces a root-module Go vendor tarball when --build-vendor is set.
 # -----------------------------------------------------------------------------
 if [ "${NO_PACKAGE}" = "false" ]; then
   echo "==> Packaging distribution archives..."
@@ -568,6 +587,7 @@ if [ "${NO_PACKAGE}" = "false" ]; then
     echo "ots-${VERSION}-${TAG}-linux_amd64" > "${LINUX_STAGING}/etc/ots.version"
 
     LINUX_ARCHIVE="${OUTPUT_DIR}/ots-${VERSION}-${TAG}-linux_amd64.tar.gz"
+    # Use POSIX path for tar compatibility under Windows MSYS2/Cygwin.
     TAR_OUT="${OUTPUT_DIR_POSIX}/ots-${VERSION}-${TAG}-linux_amd64.tar.gz"
     (cd "${LINUX_STAGING}" && tar -czvf "${TAR_OUT}" ./*)
     rm -rf "${LINUX_STAGING}"
@@ -583,6 +603,7 @@ if [ "${NO_PACKAGE}" = "false" ]; then
     cp -f "${BIN_DIR}/ots_windows_amd64.exe" "${WIN_STAGING}/bin/ots.exe" 2> /dev/null || true
     cp -f "${BIN_DIR}/ots-cli_windows_amd64.exe" "${WIN_STAGING}/bin/ots-cli.exe" 2> /dev/null || true
 
+    # Rewrite default Unix /etc/ots paths in staged Windows config templates to c:/inetd/ots/etc.
     if [ -f "${SCRIPT_DIR}/ots-config.yaml" ]; then
       cp -f "${SCRIPT_DIR}/ots-config.yaml" "${WIN_STAGING}/etc/ots-config.yaml"
       sed -i 's|/etc/ots/custom|c:/inetd/ots/etc/custom|g' "${WIN_STAGING}/etc/ots-config.yaml" 2> /dev/null || true
@@ -603,7 +624,7 @@ if [ "${NO_PACKAGE}" = "false" ]; then
     echo "    Windows Archive Created: ${WIN_ARCHIVE}"
   fi
 
-  # Sub-Step 10.3: Package Go Vendor Modules for Offline Security Audits (--build-vendor)
+  # Sub-Step 10.3: Package Root Go Vendor Modules for Offline Security Audits (--build-vendor)
   if [ "${BUILD_VENDOR}" = "true" ]; then
     echo "==> Creating vendor archive..."
     go mod vendor
@@ -618,6 +639,7 @@ fi
 # -----------------------------------------------------------------------------
 # Section 11: Live E2E API Validation (--validate)
 # Launches compiled binary on port 39999 and exercises endpoints + 75MB payloads
+# (Memory backend first, followed by Redis backend when --with-redis is set).
 # -----------------------------------------------------------------------------
 if [ "${BUILD_VALIDATE}" = "true" ]; then
   echo "==> Running Live API Validation (--validate enabled)..."
@@ -773,7 +795,8 @@ echo "================================================="
 
 # -----------------------------------------------------------------------------
 # Section 12: Persistent Background Daemon Orchestration (--auto-start)
-# Launches detached server on http://127.0.0.1:3000/ with testfiles/config.yml
+# Launches detached server on http://127.0.0.1:3000/ with resolved config YAML
+# (`testfiles/config.*` -> `testdata/config.*` -> root `config.*`) and optional Redis.
 # -----------------------------------------------------------------------------
 if [ "${AUTO_START}" = "true" ]; then
   # Sub-Step 12.1: Terminate Stale Instances & Prepare Logging Directory (testfiles/logs)
