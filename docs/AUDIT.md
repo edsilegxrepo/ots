@@ -205,4 +205,15 @@ filter {
     target => "@timestamp"
   }
 }
-```
+
+---
+
+## 8. Multi-Backend Storage Parity Guarantees
+
+The audit logging subsystem operates uniformly across all 5 OTS storage engine backends (`memory`, `sqlite`, `badger`, `redis`, `memcached`):
+
+1. **Storage-Agnostic Controller Hooking:** Audit events are dispatched at the API controller layer (`api.go`) after storage operations complete, guaranteeing 100% feature parity regardless of active backend driver.
+2. **Dynamic Backend Identification:** Each storage provider exposes its identifier via `Type() string` (e.g. `"memory"`, `"sqlite"`, `"badger"`, `"redis"`, `"memcached"`), populating the `resource.storage_backend` field in NDJSON records.
+3. **Background Expiration Auditing:** Active background expiration tickers across disk and in-memory engines emit `secret_expired` audit events to maintain complete secret lifecycle accounting.
+4. **Normalized Error Contract:** All backends map missing or expired keys to `storage.ErrSecretNotFound`, producing uniform `secret_burn_failed` / HTTP 404 audit entries.
+
