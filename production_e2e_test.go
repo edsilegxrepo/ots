@@ -34,7 +34,6 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -97,8 +96,8 @@ func TestMasterProductionScenarioE2E(t *testing.T) {
 	memStore := memory.New()
 	api := NewAPI(memStore, testCollector)
 
-	router := mux.NewRouter()
-	api.Register(router.PathPrefix("/api").Subrouter())
+	router := http.NewServeMux()
+	api.MountAPI(router)
 
 	server := httptest.NewServer(router)
 	defer server.Close()
@@ -356,9 +355,9 @@ func TestForwardAuthIAMProtectionE2E(t *testing.T) {
 	authMw, err := auth.NewAuthMiddleware(iamCfg, nil)
 	require.NoError(t, err)
 
-	router := mux.NewRouter()
-	router.Use(authMw.Handler)
-	api.Register(router.PathPrefix("/api").Subrouter())
+	muxRouter := http.NewServeMux()
+	api.MountAPI(muxRouter)
+	router := authMw.Handler(muxRouter)
 
 	server := httptest.NewServer(router)
 	defer server.Close()
@@ -429,9 +428,9 @@ func TestLocalAuthIAMProtectionE2E(t *testing.T) {
 	authMw, err := auth.NewAuthMiddleware(iamCfg, localAuth)
 	require.NoError(t, err)
 
-	router := mux.NewRouter()
-	router.Use(authMw.Handler)
-	api.Register(router.PathPrefix("/api").Subrouter())
+	muxRouter := http.NewServeMux()
+	api.MountAPI(muxRouter)
+	router := authMw.Handler(muxRouter)
 
 	server := httptest.NewServer(router)
 	defer server.Close()
@@ -504,8 +503,8 @@ func TestLocalAuthIAMProtectionE2E(t *testing.T) {
 func serveStoreHTTP(t *testing.T, store storage.Storage) (string, func()) {
 	t.Helper()
 	api := NewAPI(store, testCollector)
-	router := mux.NewRouter()
-	api.Register(router.PathPrefix("/api").Subrouter())
+	router := http.NewServeMux()
+	api.MountAPI(router)
 	srv := httptest.NewServer(router)
 	return srv.URL, func() {
 		srv.Close()
@@ -800,9 +799,9 @@ func verifyAutheliaForwardAuthRouter(t *testing.T) {
 	authMw, err := auth.NewAuthMiddleware(iamCfg, nil)
 	require.NoError(t, err)
 
-	router := mux.NewRouter()
-	router.Use(authMw.Handler)
-	api.Register(router.PathPrefix("/api").Subrouter())
+	muxRouter := http.NewServeMux()
+	api.MountAPI(muxRouter)
+	router := authMw.Handler(muxRouter)
 
 	server := httptest.NewServer(router)
 	defer server.Close()

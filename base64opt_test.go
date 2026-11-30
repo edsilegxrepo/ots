@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -25,7 +24,7 @@ func TestRawBinaryStreamingEndpointE2E(t *testing.T) {
 	store := memory.New()
 	apiServer := NewAPI(store, testCollector)
 
-	router := mux.NewRouter()
+	router := http.NewServeMux()
 	apiServer.Register(router)
 
 	testServer := httptest.NewServer(router)
@@ -97,7 +96,7 @@ func TestCreateRequestMaxBytes413(t *testing.T) {
 
 	store := memory.New()
 	apiSrv := NewAPI(store, testCollector)
-	router := mux.NewRouter()
+	router := http.NewServeMux()
 	apiSrv.Register(router)
 
 	testServer := httptest.NewServer(router)
@@ -164,7 +163,7 @@ func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
 	for name, st := range backends {
 		t.Run("Raw_Streaming_E2E_"+name, func(t *testing.T) {
 			apiServer := NewAPI(st, testCollector)
-			router := mux.NewRouter()
+			router := http.NewServeMux()
 			apiServer.Register(router)
 
 			server := httptest.NewServer(router)

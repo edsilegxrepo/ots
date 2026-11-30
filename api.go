@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,9 +31,6 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
-
-	"github.com/gorilla/mux"
-	"github.com/sirupsen/logrus"
 
 	"github.com/edsilegxrepo/ots/pkg/metrics"
 	"github.com/edsilegxrepo/ots/pkg/storage"
@@ -55,6 +53,7 @@ const (
 type APIServer struct {
 	byteSyncMu   sync.RWMutex
 	collector    *metrics.Collector
+	logger       *slog.Logger
 	rateLimiter  *ipRateLimiter
 	store        storage.Storage
 	storageBytes atomic.Int64
@@ -82,8 +81,14 @@ var errStorageLimitReached = errors.New("total instance attachment storage limit
 
 // NewAPI initializes an APIServer instance with rate limiting, storage, and metric collection capabilities.
 func NewAPI(s storage.Storage, c *metrics.Collector) *APIServer {
+	return NewAPIWithLogger(s, c, nil)
+}
+
+// NewAPIWithLogger initializes an APIServer instance with the provided structured logger.
+func NewAPIWithLogger(s storage.Storage, c *metrics.Collector, logger *slog.Logger) *APIServer {
 	a := &APIServer{
 		collector:   c,
+		logger:      ensureLogger(logger),
 		rateLimiter: newIPRateLimiter(cust.RateLimitCreate, time.Minute),
 		store:       s,
 	}
@@ -99,14 +104,21 @@ func (a *APIServer) Close() error {
 	return nil
 }
 
-// Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /settings, /isWritable, /healthz) to Gorilla Mux.
-func (a *APIServer) Register(r *mux.Router) {
+// MountAPI attaches all API endpoints under /api/ on r.
+func (a *APIServer) MountAPI(r *http.ServeMux) {
+	sub := http.NewServeMux()
+	a.Register(sub)
+	r.Handle("/api/", http.StripPrefix("/api", sub))
+}
+
+// Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /settings, /isWritable, /healthz) to r.
+func (a *APIServer) Register(r *http.ServeMux) {
 	r.HandleFunc("/create", a.handleCreate)
-	r.HandleFunc("/create/raw", a.handleCreateRaw).Methods(http.MethodPost)
-	r.HandleFunc("/get/{id}", a.handleRead)
-	r.HandleFunc("/burn/{id}", a.handleBurn)
+	r.HandleFunc("POST /create/raw", a.handleCreateRaw)
+	r.HandleFunc("GET /get/{id}", a.handleRead)
+	r.HandleFunc("POST /burn/{id}", a.handleBurn)
 	r.HandleFunc("/isWritable", a.handleIsWritable)
-	r.HandleFunc("/settings", a.handleSettings).Methods(http.MethodGet)
+	r.HandleFunc("GET /settings", a.handleSettings)
 	r.HandleFunc("/healthz", a.handleHealthz)
 }
 
@@ -179,7 +191,7 @@ func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error
 
 	if desc != "" {
 		// No description: Nothing interesting for the server log
-		logrus.WithField("err_id", errID).WithError(err).Error(desc)
+		ensureLogger(a.logger).Error(desc, "err_id", errID, "error", err)
 	}
 
 	a.jsonResponse(res, status, apiResponse{
@@ -189,8 +201,7 @@ func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error
 
 // handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
 func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	id := vars["id"]
+	id := r.PathValue("id")
 	if id == "" {
 		a.errorResponse(res, http.StatusBadRequest, errors.New("id missing"), "")
 		return
@@ -359,8 +370,7 @@ func (a *APIServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
 
 // handleRead retrieves and atomically destroys a stored secret by secret ID (one-time read).
 func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	id := vars["id"]
+	id := r.PathValue("id")
 	if id == "" {
 		a.errorResponse(res, http.StatusBadRequest, errors.New("id missing"), "")
 		return
@@ -396,7 +406,7 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 		res.Header().Set("X-Reads-Remaining", strconv.Itoa(readsRemaining))
 		res.WriteHeader(http.StatusOK)
 		if _, writeErr := res.Write(payloadBytes); writeErr != nil {
-			logrus.WithError(writeErr).Error("writing raw binary secret response")
+			ensureLogger(a.logger).Error("writing raw binary secret response", "error", writeErr)
 		}
 		return
 	}
@@ -421,10 +431,10 @@ func (a *APIServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 // jsonResponse helper writes JSON encoded responses with no-store cache headers.
-func (*APIServer) jsonResponse(res http.ResponseWriter, status int, response any) {
+func (a *APIServer) jsonResponse(res http.ResponseWriter, status int, response any) {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		logrus.WithError(err).Error("encoding JSON response")
+		ensureLogger(a.logger).Error("encoding JSON response", "error", err)
 		http.Error(res, `{"error":"could not encode response"}`, http.StatusInternalServerError)
 		return
 	}
@@ -433,7 +443,7 @@ func (*APIServer) jsonResponse(res http.ResponseWriter, status int, response any
 	res.Header().Set("Cache-Control", "no-store, max-age=0")
 	res.WriteHeader(status)
 	if _, err := buf.WriteTo(res); err != nil {
-		logrus.WithError(err).Error("writing JSON response")
+		ensureLogger(a.logger).Error("writing JSON response", "error", err)
 	}
 }
 

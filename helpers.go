@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -13,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/sirupsen/logrus"
 
 	"github.com/edsilegxrepo/ots/pkg/metrics"
 	"github.com/edsilegxrepo/ots/pkg/storage"
@@ -135,15 +134,23 @@ func (c CSP) ToHeaderValue() string {
 	return c.String()
 }
 
-func parseCIDRs(subnets []string) []*net.IPNet {
+func ensureLogger(logger *slog.Logger) *slog.Logger {
+	if logger == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return logger
+}
+
+func parseCIDRs(subnets []string, logger *slog.Logger) []*net.IPNet {
 	if len(subnets) == 0 {
 		return nil
 	}
+	log := ensureLogger(logger)
 	nets := make([]*net.IPNet, 0, len(subnets))
 	for _, sn := range subnets {
 		_, netw, err := net.ParseCIDR(strings.TrimSpace(sn))
 		if err != nil {
-			logrus.WithError(err).WithField("subnet", sn).Warn("invalid subnet specified")
+			log.Warn("invalid subnet specified", "subnet", sn, "error", err)
 			continue
 		}
 		nets = append(nets, netw)
@@ -151,20 +158,21 @@ func parseCIDRs(subnets []string) []*net.IPNet {
 	return nets
 }
 
-func requestInParsedSubnets(r *http.Request, nets []*net.IPNet) bool {
+func requestInParsedSubnets(r *http.Request, nets []*net.IPNet, logger *slog.Logger) bool {
 	if len(nets) == 0 {
 		return false
 	}
 
+	log := ensureLogger(logger)
 	remote, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		logrus.WithError(err).Error("parsing remote address")
+		log.Error("parsing remote address", "error", err)
 		return false
 	}
 
 	remoteIP := net.ParseIP(remote)
 	if remoteIP == nil {
-		logrus.Error("parsing remote IP address")
+		log.Error("parsing remote IP address")
 		return false
 	}
 
@@ -178,13 +186,13 @@ func requestInParsedSubnets(r *http.Request, nets []*net.IPNet) bool {
 }
 
 func requestInSubnetList(r *http.Request, subnets []string) bool {
-	return requestInParsedSubnets(r, parseCIDRs(subnets))
+	return requestInParsedSubnets(r, parseCIDRs(subnets, nil), nil)
 }
 
-func updateStoredSecretsCount(store storage.Storage, collector *metrics.Collector) {
+func updateStoredSecretsCount(store storage.Storage, collector *metrics.Collector, logger *slog.Logger) {
 	n, err := store.Count()
 	if err != nil {
-		logrus.WithError(err).Error("counting stored secrets")
+		ensureLogger(logger).Error("counting stored secrets", "error", err)
 		return
 	}
 	collector.UpdateSecretsCount(n)
@@ -225,19 +233,20 @@ func gzipMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func httpLoggerMiddleware(next http.Handler) http.Handler {
+func httpLoggerMiddleware(next http.Handler, logger *slog.Logger) http.Handler {
+	log := ensureLogger(logger)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(rw, r)
-		logrus.WithFields(logrus.Fields{
-			"method":     r.Method,
-			"path":       r.URL.Path,
-			"remote":     r.RemoteAddr,
-			"status":     rw.statusCode,
-			"duration":   time.Since(start).String(),
-			"user_agent": r.UserAgent(),
-		}).Info("HTTP Request")
+		log.Info("HTTP Request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"remote", r.RemoteAddr,
+			"status", rw.statusCode,
+			"duration", time.Since(start).String(),
+			"user_agent", r.UserAgent(),
+		)
 	})
 }
 

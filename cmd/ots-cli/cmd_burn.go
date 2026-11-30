@@ -5,7 +5,6 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/edsilegxrepo/ots/pkg/client"
@@ -42,7 +41,7 @@ func burnRunE(cmd *cobra.Command, args []string) error {
 	cmd.SilenceUsage = true
 	secretURL := args[0]
 
-	logrus.WithField("url", redactSecretURL(secretURL)).Info("burning/destroying secret...")
+	cliLogger.Info("burning/destroying secret...", "url", redactSecretURL(secretURL))
 
 	var err error
 	if client.HTTPClient, err = constructHTTPClient(cmd); err != nil {
@@ -53,7 +52,7 @@ func burnRunE(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("burning secret: %w", err)
 	}
 
-	logrus.Info("secret permanently burned from OTS instance")
+	cliLogger.Info("secret permanently burned from OTS instance")
 	fmt.Println("Secret permanently burned.") //nolint:forbidigo // Output intended for STDOUT
 
 	return nil

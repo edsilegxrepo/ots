@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/edsilegxrepo/ots/pkg/client"
@@ -109,7 +108,7 @@ func fetchRunE(cmd *cobra.Command, args []string) error {
 
 	decryptionKey, _ := cmd.Flags().GetString("key")
 
-	logrus.Info("fetching secret...")
+	cliLogger.Info("fetching secret...")
 	var secret client.Secret
 	if decryptionKey != "" {
 		secret, err = client.FetchWithKey(args[0], decryptionKey)
@@ -125,7 +124,7 @@ func fetchRunE(cmd *cobra.Command, args []string) error {
 		if nameErr != nil {
 			baseName = "<invalid>"
 		}
-		logrus.WithField("file", baseName).Info("storing file...")
+		cliLogger.Info("storing file...", "file", baseName)
 		if err = storeAttachment(fileDir, f); err != nil {
 			return fmt.Errorf("saving file to disk: %w", err)
 		}

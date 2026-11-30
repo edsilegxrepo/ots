@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -199,7 +198,7 @@ func TestHandleReadAndDestroy(t *testing.T) {
 	// Read secret
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/get/"+id, nil)
 	w := httptest.NewRecorder()
-	r := mux.NewRouter()
+	r := http.NewServeMux()
 	r.HandleFunc("/api/get/{id}", api.handleRead)
 	r.ServeHTTP(w, req)
 
@@ -266,8 +265,8 @@ func TestLiveOTSServerFullLifecycleE2E(t *testing.T) {
 	// 1. Initialize live local OTS server engine with Gorilla Mux router
 	store := memory.New()
 	api := NewAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
+	r := http.NewServeMux()
+	api.MountAPI(r)
 
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
@@ -307,8 +306,8 @@ func TestLiveOTSServerFullLifecycleE2E(t *testing.T) {
 func TestLiveServerLargeAttachmentsE2E(t *testing.T) {
 	store := memory.New()
 	api := NewAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
+	r := http.NewServeMux()
+	api.MountAPI(r)
 
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
@@ -342,8 +341,8 @@ func TestLiveServerLargeAttachmentsE2E(t *testing.T) {
 func TestLiveServerExtensionFilteringE2E(t *testing.T) {
 	store := memory.New()
 	api := NewAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
+	r := http.NewServeMux()
+	api.MountAPI(r)
 
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
@@ -377,8 +376,8 @@ func TestLiveServerExtensionFilteringE2E(t *testing.T) {
 func TestLiveServerDualChannelSplitKeyE2E(t *testing.T) {
 	store := memory.New()
 	api := NewAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
+	r := http.NewServeMux()
+	api.MountAPI(r)
 
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
@@ -420,8 +419,8 @@ func TestLiveServerDualChannelSplitKeyE2E(t *testing.T) {
 func TestLiveServerConcurrencyAndAntiSpoofingE2E(t *testing.T) {
 	store := memory.New()
 	api := NewAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
+	r := http.NewServeMux()
+	api.MountAPI(r)
 
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
@@ -462,8 +461,8 @@ func TestLiveServerConcurrencyAndAntiSpoofingE2E(t *testing.T) {
 func TestLiveServerSanitizedErrorResponsesE2E(t *testing.T) {
 	store := memory.New()
 	api := NewAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
+	r := http.NewServeMux()
+	api.MountAPI(r)
 
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
@@ -503,8 +502,8 @@ func TestLiveServerSanitizedErrorResponsesE2E(t *testing.T) {
 func TestProductionMaxAttachmentBoundaryE2E(t *testing.T) {
 	store := memory.New()
 	api := NewAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
+	r := http.NewServeMux()
+	api.MountAPI(r)
 
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
@@ -721,7 +720,7 @@ func TestSecretReusabilityMultiRead(t *testing.T) {
 
 	// Read 1 (should leave 2 remaining)
 	readReq1 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/get/"+secretID, nil)
-	readReq1 = mux.SetURLVars(readReq1, map[string]string{"id": secretID})
+	readReq1.SetPathValue("id", secretID)
 	res1 := httptest.NewRecorder()
 	api.handleRead(res1, readReq1)
 	require.Equal(t, http.StatusOK, res1.Code)
@@ -732,7 +731,7 @@ func TestSecretReusabilityMultiRead(t *testing.T) {
 
 	// Read 2 (should leave 1 remaining)
 	readReq2 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/get/"+secretID, nil)
-	readReq2 = mux.SetURLVars(readReq2, map[string]string{"id": secretID})
+	readReq2.SetPathValue("id", secretID)
 	res2 := httptest.NewRecorder()
 	api.handleRead(res2, readReq2)
 	require.Equal(t, http.StatusOK, res2.Code)
@@ -742,7 +741,7 @@ func TestSecretReusabilityMultiRead(t *testing.T) {
 
 	// Read 3 (should reach 0 remaining)
 	readReq3 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/get/"+secretID, nil)
-	readReq3 = mux.SetURLVars(readReq3, map[string]string{"id": secretID})
+	readReq3.SetPathValue("id", secretID)
 	res3 := httptest.NewRecorder()
 	api.handleRead(res3, readReq3)
 	require.Equal(t, http.StatusOK, res3.Code)
@@ -752,7 +751,7 @@ func TestSecretReusabilityMultiRead(t *testing.T) {
 
 	// Read 4 (should return 404 secret not found)
 	readReq4 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/get/"+secretID, nil)
-	readReq4 = mux.SetURLVars(readReq4, map[string]string{"id": secretID})
+	readReq4.SetPathValue("id", secretID)
 	res4 := httptest.NewRecorder()
 	api.handleRead(res4, readReq4)
 	require.Equal(t, http.StatusNotFound, res4.Code)
@@ -773,8 +772,8 @@ func TestLiveServerPluggableStorageBackendsE2E(t *testing.T) {
 			require.NoError(t, err)
 
 			api := NewAPI(engine, testCollector)
-			r := mux.NewRouter()
-			api.Register(r.PathPrefix("/api").Subrouter())
+			r := http.NewServeMux()
+			api.MountAPI(r)
 
 			liveServer := httptest.NewServer(r)
 			defer liveServer.Close()
@@ -811,8 +810,8 @@ func TestHandleBurnSecretE2E(t *testing.T) {
 		t.Run(fmt.Sprintf("AllowedReads-%d", reads), func(t *testing.T) {
 			memStore := memory.New()
 			api := NewAPI(memStore, testCollector)
-			r := mux.NewRouter()
-			api.Register(r.PathPrefix("/api").Subrouter())
+			r := http.NewServeMux()
+			api.MountAPI(r)
 
 			server := httptest.NewServer(r)
 			defer server.Close()
@@ -882,7 +881,7 @@ func TestHandleBurnHandlerUnit(t *testing.T) {
 
 		// Direct HTTP handler test
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/burn/"+secretID, nil)
-		req = mux.SetURLVars(req, map[string]string{"id": secretID})
+		req.SetPathValue("id", secretID)
 		rec := httptest.NewRecorder()
 
 		api.handleBurn(rec, req)
@@ -903,7 +902,7 @@ func TestHandleBurnHandlerUnit(t *testing.T) {
 		api := NewAPI(memStore, testCollector)
 
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/burn/", nil)
-		req = mux.SetURLVars(req, map[string]string{"id": ""})
+		req.SetPathValue("id", "")
 		rec := httptest.NewRecorder()
 
 		api.handleBurn(rec, req)
@@ -964,8 +963,8 @@ func TestStorageQuotaRaceAndReconciliation(t *testing.T) {
 		api, _ := newTestAPI(t)
 		cust.MaxAttachmentSizeTotal = 100
 		cust.RateLimitCreate = 0
-		r := mux.NewRouter()
-		api.Register(r.PathPrefix("/api").Subrouter())
+		r := http.NewServeMux()
+		api.MountAPI(r)
 
 		const workers = 16
 		var created atomic.Int32
@@ -1051,8 +1050,8 @@ func TestStorageQuotaColdStartAndHealthPing(t *testing.T) {
 		sqlStore, err := sqlite.New("sqlite://" + dbPath)
 		require.NoError(t, err)
 		apiHealth := NewAPI(sqlStore, testCollector)
-		r := mux.NewRouter()
-		apiHealth.Register(r.PathPrefix("/api").Subrouter())
+		r := http.NewServeMux()
+		apiHealth.MountAPI(r)
 
 		w1 := httptest.NewRecorder()
 		r.ServeHTTP(w1, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/healthz", nil))

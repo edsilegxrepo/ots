@@ -3,10 +3,9 @@ package auth
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
-
-	log "github.com/sirupsen/logrus"
 )
 
 // UserIdentityContextKey is the request context key used to retrieve authenticated UserIdentity.
@@ -21,14 +20,24 @@ type AuthMiddleware struct {
 	config      IAMConfig
 	forwardAuth *ForwardAuthAuthenticator
 	localAuth   *LocalAuthenticator
+	logger      *slog.Logger
 	rbac        *RBACEvaluator
 }
 
-// NewAuthMiddleware initializes authentication middleware based on IAMConfig.
+// NewAuthMiddleware initializes authentication middleware based on IAMConfig using a discard logger.
 func NewAuthMiddleware(cfg IAMConfig, localAuth *LocalAuthenticator) (*AuthMiddleware, error) {
+	return NewAuthMiddlewareWithLogger(cfg, localAuth, nil)
+}
+
+// NewAuthMiddlewareWithLogger initializes authentication middleware with the supplied slog logger.
+func NewAuthMiddlewareWithLogger(cfg IAMConfig, localAuth *LocalAuthenticator, logger *slog.Logger) (*AuthMiddleware, error) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	am := &AuthMiddleware{
 		config:    cfg,
 		localAuth: localAuth,
+		logger:    logger,
 		rbac:      NewRBACEvaluator(cfg.Policy, cfg.ProtectedEndpoints),
 	}
 
@@ -92,12 +101,17 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 			identity, authErr = am.localAuth.AuthenticateBasic(r)
 		}
 
+		logger := am.logger
+		if logger == nil {
+			logger = slog.New(slog.DiscardHandler)
+		}
+
 		if identity == nil {
-			log.WithFields(log.Fields{
-				"path":       r.URL.Path,
-				"remoteAddr": r.RemoteAddr,
-				"error":      authErr,
-			}).Warn("Authentication failed on protected endpoint")
+			logger.Warn("Authentication failed on protected endpoint",
+				"path", r.URL.Path,
+				"remoteAddr", r.RemoteAddr,
+				"error", authErr,
+			)
 
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("WWW-Authenticate", `Basic realm="OTS Authentication Required"`)
@@ -108,11 +122,11 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 
 		// Evaluate RBAC authorization policy
 		if !am.rbac.IsAuthorized(identity) {
-			log.WithFields(log.Fields{
-				"username": identity.Username,
-				"groups":   identity.Groups,
-				"path":     r.URL.Path,
-			}).Warn("Authorization denied: user groups do not match allowedGroups policy")
+			logger.Warn("Authorization denied: user groups do not match allowedGroups policy",
+				"username", identity.Username,
+				"groups", identity.Groups,
+				"path", r.URL.Path,
+			)
 
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusForbidden)

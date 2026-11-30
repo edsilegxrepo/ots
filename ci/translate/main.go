@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	"github.com/mitchellh/hashstructure/v2"
-	"github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 
 	"github.com/edsilegxrepo/ots/pkg/tplfunc"
@@ -79,21 +79,35 @@ func getEnvOrDefaultBool(key string, fallback bool) bool {
 	return fallback
 }
 
-func initApp() error {
-	if err := parseFlags(os.Args[1:]); err != nil {
-		return err
+func parseLogLevel(level string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug", "trace":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error", "fatal", "panic":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("not a valid log level: %q", level)
 	}
-
-	l, err := logrus.ParseLevel(cfg.LogLevel)
-	if err != nil {
-		return fmt.Errorf("parsing log-level: %w", err)
-	}
-	logrus.SetLevel(l)
-
-	return nil
 }
 
-func buildCompleteRenderTF(tf translationFile) translationFile {
+func initApp() (*slog.Logger, error) {
+	if err := parseFlags(os.Args[1:]); err != nil {
+		return nil, err
+	}
+
+	level, err := parseLogLevel(cfg.LogLevel)
+	if err != nil {
+		return nil, fmt.Errorf("parsing log-level: %w", err)
+	}
+
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})), nil
+}
+
+func buildCompleteRenderTF(tf translationFile, logger *slog.Logger) translationFile {
 	// Omit incomplete (<100%) translations from JS output while preserving all languages in i18n.yaml
 	renderTF := translationFile{
 		Reference:    tf.Reference,
@@ -104,77 +118,87 @@ func buildCompleteRenderTF(tf translationFile) translationFile {
 		if len(missing) == 0 && len(extra) == 0 && len(wrongType) == 0 {
 			renderTF.Translations[lang] = tm
 		} else {
-			logrus.WithFields(logrus.Fields{
-				"lang":    lang,
-				"missing": len(missing),
-			}).Warn("omitting incomplete (<100%) translation from rendered JS")
+			logger.Warn("omitting incomplete (<100%) translation from rendered JS",
+				"lang", lang,
+				"missing", len(missing),
+			)
 		}
 	}
 	renderTF.Translations[tf.Reference.LanguageKey] = &tf.Reference
 	return renderTF
 }
 
-func main() {
-	var err error
-	if err = initApp(); err != nil {
-		logrus.WithError(err).Fatal("initializing app")
-	}
-
+func run(logger *slog.Logger) error {
 	if cfg.VersionAndExit {
-		logrus.WithField("version", version).Info("translate")
-		os.Exit(0)
+		logger.Info("translate", "version", version)
+		return nil
 	}
 
-	logrus.Info("loading translations...")
+	logger.Info("loading translations...")
 
 	tf, err := loadTranslationFile()
 	if err != nil {
-		logrus.WithError(err).Fatal("loading translation file")
+		return fmt.Errorf("loading translation file: %w", err)
 	}
 
 	tfHash, err := hashstructure.Hash(tf, hashstructure.FormatV2, nil)
 	if err != nil {
-		logrus.WithError(err).Fatal("hashing source translations")
+		return fmt.Errorf("hashing source translations: %w", err)
 	}
 
 	if cfg.AutoTranslate {
-		logrus.Info("auto-translating new strings...")
+		logger.Info("auto-translating new strings...")
 
-		if err = autoTranslate(&tf); err != nil {
-			logrus.WithError(err).Fatal("adding missing translations")
+		if err = autoTranslate(&tf, logger); err != nil {
+			return fmt.Errorf("adding missing translations: %w", err)
 		}
 	}
 
 	if cfg.Verify {
-		logrus.Info("verify translation file...")
+		logger.Info("verify translation file...")
 
-		if err = verify(tf); err != nil {
-			logrus.WithError(err).Fatal("verifying translations")
+		if err = verify(tf, logger); err != nil {
+			return fmt.Errorf("verifying translations: %w", err)
 		}
 	}
 
 	tfHashNew, err := hashstructure.Hash(tf, hashstructure.FormatV2, nil)
 	if err != nil {
-		logrus.WithError(err).Fatal("hashing processed translations")
+		return fmt.Errorf("hashing processed translations: %w", err)
 	}
 
 	if tfHash != tfHashNew {
-		logrus.Info("saving translation file...")
-		if err = saveTranslationFile(tf); err != nil {
-			logrus.WithError(err).Fatal("saving translation file")
+		logger.Info("saving translation file...")
+		if err = saveTranslationFile(tf, logger); err != nil {
+			return fmt.Errorf("saving translation file: %w", err)
 		}
 	}
 
-	logrus.Info("updating JS embedded translations...")
+	logger.Info("updating JS embedded translations...")
 
-	if err = renderJSFile(buildCompleteRenderTF(tf)); err != nil {
-		logrus.WithError(err).Fatal("rendering JS output")
+	if err = renderJSFile(buildCompleteRenderTF(tf, logger), logger); err != nil {
+		return fmt.Errorf("rendering JS output: %w", err)
+	}
+
+	return nil
+}
+
+func main() {
+	logger, err := initApp()
+	if err != nil {
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("initializing app", "error", err)
+		os.Exit(1)
+	}
+
+	if err = run(logger); err != nil {
+		logger.Error("translate command failed", "error", err)
+		os.Exit(1)
 	}
 }
 
-func autoTranslate(tf *translationFile) error {
+func autoTranslate(tf *translationFile, logger *slog.Logger) error {
 	if cfg.DeeplAPIKey == "" {
-		logrus.Warn("missing DeepL API key, skipping translation of new strings")
+		logger.Warn("missing DeepL API key, skipping translation of new strings")
 		return nil
 	}
 
@@ -186,12 +210,12 @@ func autoTranslate(tf *translationFile) error {
 
 	for lang := range tf.Translations {
 		if tf.Translations[lang].DeeplLanguage == "" {
-			logrus.WithField("lang", lang).Warn("missing DeepL language, skipping")
+			logger.Warn("missing DeepL language, skipping", "lang", lang)
 			continue
 		}
 
 		for _, key := range keys {
-			if err := autoTranslateKeyForLang(tf, lang, key); err != nil {
+			if err := autoTranslateKeyForLang(tf, lang, key, logger); err != nil {
 				return fmt.Errorf("translating %s:%s: %w", lang, key, err)
 			}
 		}
@@ -200,17 +224,14 @@ func autoTranslate(tf *translationFile) error {
 	return nil
 }
 
-func autoTranslateKeyForLang(tf *translationFile, lang, key string) (err error) {
+func autoTranslateKeyForLang(tf *translationFile, lang, key string, logger *slog.Logger) (err error) {
 	if tf.Translations[lang].Translations[key] != nil {
 		// There is something, we assume that's fine, might miss out newly
 		// added strings in a slice - we care about that when we need to
 		return nil
 	}
 
-	logrus.WithFields(logrus.Fields{
-		"lang": lang,
-		"key":  key,
-	}).Info("fetching translation...")
+	logger.Info("fetching translation...", "lang", lang, "key", key)
 
 	if tf.Translations[lang].Translations == nil {
 		tf.Translations[lang].Translations = make(map[string]any)
@@ -222,6 +243,7 @@ func autoTranslateKeyForLang(tf *translationFile, lang, key string) (err error) 
 			tf.Reference.DeeplLanguage,
 			tf.Translations[lang].DeeplLanguage,
 			typedSrc,
+			logger,
 		); err != nil {
 			return fmt.Errorf("translating %s:%s: %w", lang, key, err)
 		}
@@ -233,6 +255,7 @@ func autoTranslateKeyForLang(tf *translationFile, lang, key string) (err error) 
 				tf.Reference.DeeplLanguage,
 				tf.Translations[lang].DeeplLanguage,
 				str.(string),
+				logger,
 			)
 			if err != nil {
 				return fmt.Errorf("translating %s:%s: %w", lang, key, err)
@@ -248,7 +271,7 @@ func autoTranslateKeyForLang(tf *translationFile, lang, key string) (err error) 
 	return nil
 }
 
-func fetchTranslation(srcLang, destLang, text string) (string, error) {
+func fetchTranslation(srcLang, destLang, text string, logger *slog.Logger) (string, error) {
 	params := url.Values{}
 	params.Set("text", text)
 	params.Set("source_lang", strings.ToUpper(srcLang))
@@ -271,7 +294,7 @@ func fetchTranslation(srcLang, destLang, text string) (string, error) {
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			logrus.WithError(err).Error("closing response body (leaked fd)")
+			logger.Error("closing response body (leaked fd)", "error", err)
 		}
 	}()
 
@@ -310,7 +333,7 @@ func loadTranslationFile() (translationFile, error) {
 	return tf, nil
 }
 
-func renderJSFile(tf translationFile) error {
+func renderJSFile(tf translationFile, logger *slog.Logger) error {
 	jsTemplate, err := os.ReadFile(cfg.Template)
 	if err != nil {
 		return fmt.Errorf("reading template file: %w", err)
@@ -328,7 +351,7 @@ func renderJSFile(tf translationFile) error {
 
 	if err = tpl.Execute(f, tf); err != nil {
 		if closeErr := f.Close(); closeErr != nil {
-			logrus.WithError(closeErr).Warn("closing temp js output file")
+			logger.Warn("closing temp js output file", "error", closeErr)
 		}
 		return fmt.Errorf("rendering js template: %w", err)
 	}
@@ -344,7 +367,7 @@ func renderJSFile(tf translationFile) error {
 	return nil
 }
 
-func saveTranslationFile(tf translationFile) error {
+func saveTranslationFile(tf translationFile, logger *slog.Logger) error {
 	f, err := os.Create(cfg.TranslationFile + ".tmp")
 	if err != nil {
 		return fmt.Errorf("creating tempfile: %w", err)
@@ -355,7 +378,7 @@ func saveTranslationFile(tf translationFile) error {
 
 	if err = encoder.Encode(tf); err != nil {
 		if closeErr := f.Close(); closeErr != nil {
-			logrus.WithError(closeErr).Warn("closing temp translation file")
+			logger.Warn("closing temp translation file", "error", closeErr)
 		}
 		return fmt.Errorf("encoding translation file: %w", err)
 	}

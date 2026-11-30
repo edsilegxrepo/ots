@@ -3,6 +3,18 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.6] - 2026-11-24
+
+### Changed
+- **Stdlib `net/http.ServeMux` Routing (`api.go`, `main.go`, root `*_test.go`):**
+  - Replaced `github.com/gorilla/mux` with Go 1.22+ `net/http.ServeMux` method-and-path routing (`"GET /get/{id}"`, `"POST /create/raw"`, `"POST /burn/{id}"`, `"GET /settings"`, `r.PathValue("id")`, and `APIServer.MountAPI` / `APIServer.Register(r *http.ServeMux)`).
+  - Updated `(s *Server) handler()` to mount `/api/`, `"GET /metrics"` (with subnet `403 Forbidden` enforcement), `"GET /robots.txt"`, `"GET /{$}"`, and `"/"` static asset fallback (`assetDelivery` returning `405` + `Allow: GET, HEAD` without `ServeMux` pattern collisions), and migrated routing unit/E2E tests to `http.NewServeMux()` and `req.SetPathValue`.
+- **Stdlib `log/slog` Migration & Dependency Removal (All 6 Go Modules):**
+  - Replaced `github.com/sirupsen/logrus` with stdlib `log/slog` (`TextHandler` / `JSONHandler` matching `--log-format`, `--log-level`, and `--log-file-path`) via injected `*slog.Logger` (`slog.DiscardHandler` default in quiet library/CLI/test contexts) across the root server (`main.go`, `api.go`, `helpers.go`), shared packages (`pkg/auth.NewAuthMiddlewareWithLogger`, `pkg/customization.LoadWithLogger` / `ApplyFixesWithLogger`, `pkg/client.Logger`), `cmd/ots-cli`, and `ci/translate`.
+  - Pruned `github.com/gorilla/mux` and `github.com/sirupsen/logrus` from all six `go.mod` / `go.sum` files and verified `golangci-lint` (`0 issues`), `go test -race -count=1 ./...` (`-tags=e2e` on root), Vitest (`17/17`), and Playwright E2E (`5/5`).
+
+---
+
 ## [v1.50.5] - 2026-11-23
 
 ### Added

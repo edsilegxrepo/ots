@@ -28,6 +28,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -38,9 +39,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/gorilla/mux"
-	"github.com/sirupsen/logrus"
 
 	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/customization"
@@ -87,6 +85,7 @@ type Server struct {
 	assets      fsStack
 	indexTpl    *template.Template
 	api         *APIServer
+	logger      *slog.Logger
 	metricsNets []*net.IPNet
 }
 
@@ -121,19 +120,48 @@ func defaultCSP() CSP {
 	return c
 }
 
+func parseLogLevel(level string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug", "trace":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error", "fatal", "panic":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("not a valid log level: %q", level)
+	}
+}
+
+func newSlogLogger(w io.Writer, format string, level slog.Level) *slog.Logger {
+	if w == nil {
+		w = os.Stderr
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json", "ndjson":
+		return slog.New(slog.NewJSONHandler(w, opts))
+	default:
+		return slog.New(slog.NewTextHandler(w, opts))
+	}
+}
+
 //nolint:revive // enableTLS parameter is a deliberate configuration control flag for socket hardening
-func hardenListener(listen string, enableTLS bool) string {
+func hardenListener(listen string, enableTLS bool, logger *slog.Logger) string {
+	log := ensureLogger(logger)
 	if !enableTLS {
 		if listen != ":3000" {
 			// User explicitly specified custom --listen (e.g. for Docker, K8s, or external reverse proxy)
 			host, _, err := net.SplitHostPort(listen)
 			if err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
-				logrus.WithField("listen", listen).Warn("TLS is disabled while listening on a wildcard interface. Ensure an upstream reverse proxy terminates HTTPS.")
+				log.Warn("TLS is disabled while listening on a wildcard interface. Ensure an upstream reverse proxy terminates HTTPS.", "listen", listen)
 			}
 			return listen
 		}
 		// Unset/default listener: harden to loopback 127.0.0.1:3000 by default
-		logrus.WithField("listen", "127.0.0.1:3000").Info("TLS not enabled: hardening default HTTP listener to loopback 127.0.0.1:3000")
+		log.Info("TLS not enabled: hardening default HTTP listener to loopback 127.0.0.1:3000", "listen", "127.0.0.1:3000")
 		return "127.0.0.1:3000"
 	}
 	return listen
@@ -188,56 +216,45 @@ func getEnvOrDefaultInt64(key string, fallback int64) int64 {
 	return fallback
 }
 
-func initApp() (*os.File, error) {
+func initApp() (*os.File, *slog.Logger, error) {
 	if err := parseFlags(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	l, err := logrus.ParseLevel(cfg.LogLevel)
+	level, err := parseLogLevel(cfg.LogLevel)
 	if err != nil {
-		return nil, fmt.Errorf("parsing log-level: %w", err)
-	}
-	logrus.SetLevel(l)
-
-	switch strings.ToLower(cfg.LogFormat) {
-	case "json", "ndjson":
-		logrus.SetFormatter(&logrus.JSONFormatter{
-			TimestampFormat: time.RFC3339,
-		})
-	default:
-		logrus.SetFormatter(&logrus.TextFormatter{
-			FullTimestamp: true,
-		})
+		return nil, nil, fmt.Errorf("parsing log-level: %w", err)
 	}
 
 	var logFile *os.File
+	logOut := io.Writer(os.Stderr)
 	if cfg.LogFilePath != "" {
 		// #nosec G302 -- Log file permissions 0644 are standard for server logging
 		logFile, err = os.OpenFile(cfg.LogFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, defaultLogFileMode)
 		if err != nil {
-			return nil, fmt.Errorf("%w: opening log-file-path %q: %w", errFileIO, cfg.LogFilePath, err)
+			return nil, nil, fmt.Errorf("%w: opening log-file-path %q: %w", errFileIO, cfg.LogFilePath, err)
 		}
-		logrus.SetOutput(logFile)
+		logOut = logFile
 	}
+
+	logger := newSlogLogger(logOut, cfg.LogFormat, level)
 
 	// Register .woff2 explicitly so FROM scratch containers serve web fonts cleanly under nosniff
 	_ = mime.AddExtensionType(".woff2", "font/woff2")
 
-	if cust, err = customization.Load(cfg.Customize); err != nil {
+	if cust, err = customization.LoadWithLogger(cfg.Customize, logger); err != nil {
 		if logFile != nil {
-			logrus.SetOutput(os.Stderr)
 			_ = logFile.Close()
 		}
-		return nil, fmt.Errorf("loading customizations: %w", err)
+		return nil, nil, fmt.Errorf("loading customizations: %w", err)
 	}
 
 	frontendFS, err := fs.Sub(embeddedAssets, "frontend")
 	if err != nil {
 		if logFile != nil {
-			logrus.SetOutput(os.Stderr)
 			_ = logFile.Close()
 		}
-		return nil, fmt.Errorf("creating sub-fs for assets: %w", err)
+		return nil, nil, fmt.Errorf("creating sub-fs for assets: %w", err)
 	}
 	assets = append(assets, frontendFS)
 
@@ -245,18 +262,17 @@ func initApp() (*os.File, error) {
 		overlayRoot, err := os.OpenRoot(cust.OverlayFSPath)
 		if err != nil {
 			if logFile != nil {
-				logrus.SetOutput(os.Stderr)
 				_ = logFile.Close()
 			}
-			return nil, fmt.Errorf("%w: opening overlay-fs path %q: %w", errFileIO, cust.OverlayFSPath, err)
+			return nil, nil, fmt.Errorf("%w: opening overlay-fs path %q: %w", errFileIO, cust.OverlayFSPath, err)
 		}
 		overlayRootHandle = overlayRoot
 		assets = append(fsStack{overlayRoot.FS()}, assets...)
 	}
 
-	cfg.Listen = hardenListener(cfg.Listen, cfg.EnableTLS)
+	cfg.Listen = hardenListener(cfg.Listen, cfg.EnableTLS, logger)
 
-	return logFile, nil
+	return logFile, logger, nil
 }
 
 func loadIndexTemplate() (*template.Template, error) {
@@ -272,9 +288,9 @@ func loadIndexTemplate() (*template.Template, error) {
 }
 
 func run() int {
-	logFile, err := initApp()
+	logFile, logger, err := initApp()
 	if err != nil {
-		logrus.WithError(err).Error("initializing app")
+		newSlogLogger(os.Stderr, cfg.LogFormat, slog.LevelInfo).Error("initializing app", "error", err)
 		if errors.Is(err, errFileIO) {
 			return ExitFileIOError
 		}
@@ -292,53 +308,53 @@ func run() int {
 	}
 
 	if cfg.VersionAndExit {
-		logrus.WithField("version", version).Info("ots")
+		logger.Info("ots", "version", version)
 		return ExitSuccess
 	}
 
 	if cfg.EnableTLS && (cfg.CertFile == "" || cfg.KeyFile == "") {
-		logrus.Error("TLS is enabled but cert-file or key-file is not provided")
+		logger.Error("TLS is enabled but cert-file or key-file is not provided")
 		return ExitConfigError
 	}
 
 	indexTpl, err = loadIndexTemplate()
 	if err != nil {
-		logrus.WithError(err).Error("loading index.html Go template")
+		logger.Error("loading index.html Go template", "error", err)
 		return ExitConfigError
 	}
 
-	return startAndServe()
+	return startAndServe(logger)
 }
 
 func closeLogFile(logFile *os.File) {
-	logrus.SetOutput(os.Stderr)
 	if closeErr := logFile.Close(); closeErr != nil {
-		logrus.WithError(closeErr).Error("closing log file")
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("closing log file", "error", closeErr)
 	}
 }
 
-func startAndServe() int {
+func startAndServe(logger *slog.Logger) int {
+	log := ensureLogger(logger)
 	collector := metrics.New()
 
 	store, err := getStorageByType(cfg.StorageType)
 	if err != nil {
-		logrus.WithError(err).Error("initializing storage")
+		log.Error("initializing storage", "error", err)
 		return ExitStorageError
 	}
 	defer func() {
 		if cl, ok := store.(io.Closer); ok {
 			if closeErr := cl.Close(); closeErr != nil {
-				logrus.WithError(closeErr).Error("closing storage backend")
+				log.Error("closing storage backend", "error", closeErr)
 			}
 		}
 	}()
 
-	api := NewAPI(store, collector)
+	api := NewAPIWithLogger(store, collector, log)
 	defer func() { _ = api.Close() }()
 
 	hdl, exitCode, err := setupHTTPHandler(api)
 	if err != nil {
-		logrus.WithError(err).Error("configuring HTTP handler and IAM auth")
+		log.Error("configuring HTTP handler and IAM auth", "error", err)
 		return exitCode
 	}
 
@@ -363,7 +379,7 @@ func startAndServe() int {
 			case <-rootCtx.Done():
 				return
 			case <-ticker.C:
-				updateStoredSecretsCount(store, collector)
+				updateStoredSecretsCount(store, collector, log)
 				api.reconcileStorageBytes()
 			}
 		}
@@ -373,23 +389,24 @@ func startAndServe() int {
 		bgWG.Wait()
 	}()
 
-	return serveAndShutdown(rootCtx, server, stopSignals)
+	return serveAndShutdown(rootCtx, server, stopSignals, log)
 }
 
-func serveAndShutdown(rootCtx context.Context, server *http.Server, stopSignals context.CancelFunc) int {
+func serveAndShutdown(rootCtx context.Context, server *http.Server, stopSignals context.CancelFunc, logger *slog.Logger) int {
+	log := ensureLogger(logger)
 	serveErrCh := make(chan error, 1)
 	go func() {
-		logrus.WithFields(logrus.Fields{
-			"secret_expiry": time.Duration(cfg.SecretExpiry) * time.Second,
-			"version":       version,
-		}).Info("ots started")
+		log.Info("ots started",
+			"secret_expiry", time.Duration(cfg.SecretExpiry)*time.Second,
+			"version", version,
+		)
 
 		var serveErr error
 		if cfg.EnableTLS {
-			logrus.Infof("Starting HTTPS server on %s", cfg.Listen)
+			log.Info("Starting HTTPS server", "listen", cfg.Listen)
 			serveErr = server.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile)
 		} else {
-			logrus.Infof("Starting HTTP server on %s", cfg.Listen)
+			log.Info("Starting HTTP server", "listen", cfg.Listen)
 			serveErr = server.ListenAndServe()
 		}
 
@@ -400,22 +417,22 @@ func serveAndShutdown(rootCtx context.Context, server *http.Server, stopSignals 
 
 	select {
 	case serveErr := <-serveErrCh:
-		logrus.WithError(serveErr).Error("HTTP server quit unexpectedly")
+		log.Error("HTTP server quit unexpectedly", "error", serveErr)
 		stopSignals()
 		return ExitNetworkError
 	case <-rootCtx.Done():
-		logrus.Info("Shutting down server gracefully...")
+		log.Info("Shutting down server gracefully...")
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(rootCtx), serverShutdownGrace)
 	defer cancel()
 
 	if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
-		logrus.WithError(shutdownErr).Error("Server forced to shutdown")
+		log.Error("Server forced to shutdown", "error", shutdownErr)
 		return ExitNetworkError
 	}
 
-	logrus.Info("Server stopped cleanly")
+	log.Info("Server stopped cleanly")
 	return ExitSuccess
 }
 
@@ -424,13 +441,19 @@ func main() {
 }
 
 func newDefaultServer(api *APIServer) *Server {
+	var logger *slog.Logger
+	if api != nil {
+		logger = api.logger
+	}
+	logger = ensureLogger(logger)
 	return &Server{
 		cfg:         cfg,
 		cust:        cust,
 		assets:      assets,
 		indexTpl:    indexTpl,
 		api:         api,
-		metricsNets: parseCIDRs(cust.MetricsAllowedSubnets),
+		logger:      logger,
+		metricsNets: parseCIDRs(cust.MetricsAllowedSubnets, logger),
 	}
 }
 
@@ -458,6 +481,12 @@ func handleRemoveAcceptEncoding(next http.Handler) http.Handler {
 }
 
 func (s *Server) assetDelivery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "405 method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	assetName := strings.TrimLeft(r.URL.Path, "/")
 
 	dot := strings.LastIndex(assetName, ".")
@@ -480,14 +509,14 @@ func (s *Server) assetDelivery(w http.ResponseWriter, r *http.Request) {
 	// Safe: Serving static binary/text frontend asset bytes read from embedded filesystem
 	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	if _, err = w.Write(assetData); err != nil { //#nosec:G705 // False positive
-		logrus.WithError(err).Error("writing asset data")
+		ensureLogger(s.logger).Error("writing asset data", "error", err)
 	}
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	inlineContentNonce := make([]byte, scriptNonceSize)
 	if _, err := rand.Read(inlineContentNonce); err != nil {
-		logrus.WithError(err).Error("generating script nonce")
+		ensureLogger(s.logger).Error("generating script nonce", "error", err)
 		http.Error(w, "something went wrong", http.StatusInternalServerError)
 		return
 	}
@@ -519,7 +548,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 		MaxSecretExpiry:    s.cfg.SecretExpiry,
 		Version:            version,
 	}); err != nil {
-		logrus.WithError(err).Error("executing index template")
+		ensureLogger(s.logger).Error("executing index template", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
@@ -539,27 +568,24 @@ func (s *Server) handleRobots(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handler() (http.Handler, int, error) {
-	r := mux.NewRouter()
+	r := http.NewServeMux()
 
 	if s.api != nil {
-		s.api.Register(r.PathPrefix("/api").Subrouter())
+		s.api.MountAPI(r)
 
 		metricsHandler := handleRemoveAcceptEncoding(s.api.collector.Handler())
-		r.HandleFunc("/metrics", func(w http.ResponseWriter, req *http.Request) {
-			if !requestInParsedSubnets(req, s.metricsNets) {
+		r.HandleFunc("GET /metrics", func(w http.ResponseWriter, req *http.Request) {
+			if !requestInParsedSubnets(req, s.metricsNets, s.logger) {
 				http.Error(w, "403 forbidden", http.StatusForbidden)
 				return
 			}
 			metricsHandler.ServeHTTP(w, req)
-		}).Methods(http.MethodGet)
+		})
 	}
 
-	r.HandleFunc("/robots.txt", s.handleRobots).
-		Methods(http.MethodGet)
-	r.HandleFunc("/", s.handleIndex).
-		Methods(http.MethodGet)
-	r.PathPrefix("/").HandlerFunc(s.assetDelivery).
-		Methods(http.MethodGet)
+	r.HandleFunc("GET /robots.txt", s.handleRobots)
+	r.HandleFunc("GET /{$}", s.handleIndex)
+	r.HandleFunc("/", s.assetDelivery)
 
 	hdl := http.NewCrossOriginProtection().Handler(r)
 
@@ -579,24 +605,24 @@ func (s *Server) handler() (http.Handler, int, error) {
 				return nil, ExitAuthError, fmt.Errorf("loading local users file '%s': %w", iamCfg.UsersFilePath, err)
 			}
 			if err != nil {
-				logrus.WithError(err).Warnf("failed to load local users file '%s'", iamCfg.UsersFilePath)
+				ensureLogger(s.logger).Warn("failed to load local users file", "path", iamCfg.UsersFilePath, "error", err)
 			}
 		}
-		authMW, err := auth.NewAuthMiddleware(iamCfg, localAuth)
+		authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, s.logger)
 		if err != nil {
 			return nil, ExitAuthError, fmt.Errorf("initializing IAM auth middleware: %w", err)
 		}
 		hdl = authMW.Handler(hdl)
-		logrus.WithFields(logrus.Fields{
-			"iam_config": s.cfg.IAMConfigFile,
-			"connector":  iamCfg.Connector,
-		}).Info("IAM Authentication middleware enabled")
+		ensureLogger(s.logger).Info("IAM Authentication middleware enabled",
+			"iam_config", s.cfg.IAMConfigFile,
+			"connector", iamCfg.Connector,
+		)
 	}
 
 	hdl = s.securityHeadersMiddleware(hdl)
 	hdl = gzipMiddleware(hdl)
 	if s.cfg.LogRequests {
-		hdl = httpLoggerMiddleware(hdl)
+		hdl = httpLoggerMiddleware(hdl, s.logger)
 	}
 
 	return hdl, ExitSuccess, nil

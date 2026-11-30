@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/edsilegxrepo/ots/pkg/client"
@@ -66,7 +65,7 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 	}
 
 	// Read the secret content
-	logrus.Info("reading secret content...")
+	cliLogger.Info("reading secret content...")
 	if secret.Secret, err = getSecretContent(cmd, args); err != nil {
 		return fmt.Errorf("getting secret content: %w", err)
 	}
@@ -77,7 +76,7 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 		return fmt.Errorf("getting file flag: %w", err)
 	}
 	for _, f := range files {
-		logrus.WithField("file", f).Info("attaching file...")
+		cliLogger.Info("attaching file...", "file", f)
 		content, err := os.ReadFile(f) //#nosec:G304 // Opening user specified file is intended
 		if err != nil {
 			return fmt.Errorf("reading attachment %q: %w", f, err)
@@ -96,7 +95,7 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 	}
 
 	// Get flags for creation
-	logrus.Info("creating the secret...")
+	cliLogger.Info("creating the secret...")
 	instanceURL, err := cmd.Flags().GetString("instance")
 	if err != nil {
 		return fmt.Errorf("getting instance flag: %w", err)
@@ -139,9 +138,9 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 
 	// Tell them where to find the secret
 	if expiresAt.IsZero() {
-		logrus.Info("secret created, see URL below")
+		cliLogger.Info("secret created, see URL below")
 	} else {
-		logrus.WithField("expires-at", expiresAt).Info("secret created, see URL below")
+		cliLogger.Info("secret created, see URL below", "expires-at", expiresAt)
 	}
 	fmt.Println(secretURL) //nolint:forbidigo // Output intended for STDOUT
 
@@ -176,7 +175,7 @@ func constructHTTPClient(cmd *cobra.Command) (*http.Client, error) {
 	for _, hdr := range headers {
 		key, value, ok := strings.Cut(hdr, ":")
 		if !ok {
-			logrus.WithField("header", hdr).Warn("invalid header format, skipping")
+			cliLogger.Warn("invalid header format, skipping", "header", hdr)
 			continue
 		}
 		t.headers.Add(key, strings.TrimSpace(value))

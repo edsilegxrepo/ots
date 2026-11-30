@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/edsilegxrepo/ots/pkg/client"
@@ -50,7 +49,7 @@ func infoRunE(cmd *cobra.Command, args []string) error {
 
 	jsonOutput, _ := cmd.Flags().GetBool("json")
 
-	logrus.WithField("instance", instanceURL).Info("fetching server settings...")
+	cliLogger.Info("fetching server settings...", "instance", instanceURL)
 	settings, err := client.LoadSettings(instanceURL)
 	if err != nil {
 		return fmt.Errorf("loading settings for %s: %w", instanceURL, err)

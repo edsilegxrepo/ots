@@ -435,13 +435,13 @@ All 6 Go modules and container/CI build environments **require Go `1.27.x`** as 
 #### Phase 5: Optional Stdlib Modernization (`net/http.ServeMux` & `log/slog`)
 *Goal: Eliminate the last two maintenance-mode Go dependencies once Phases 1–4 tests and CI gates are green (note: minor breaking change to exported `APIServer.Register` and `client.Logger` signatures).*
 
-- [ ] **5.1 Migrate HTTP Routing to Stdlib `net/http.ServeMux` (`main.go`, `api.go`, root `*_test.go`)**
-  - [ ] Replace `mux.NewRouter()` and `APIServer.Register(r *mux.Router)` with `http.NewServeMux()` method+path patterns (`"GET /api/get/{id}"`, `"POST /api/create/raw"`, `r.PathValue("id")`).
-  - [ ] Replace `/metrics` `mux.MatcherFunc` with explicit middleware returning `403 Forbidden` cleanly and route static fallback cleanly without method-matching collisions.
-  - [ ] Remove `github.com/gorilla/mux` from root `go.mod` / `go.sum`.
-- [ ] **5.2 Migrate Logging to Stdlib `log/slog` (All 6 Go Modules)**
-  - [ ] Replace `sirupsen/logrus` with `log/slog` (`TextHandler` / `JSONHandler` matching `--log-format` & `--log-level`) across server, `pkg/*`, `cmd/ots-cli`, and `ci/translate`, passing injected `*slog.Logger` (and `slog.DiscardHandler` in quiet CLI/tests) instead of global logger state.
-  - [ ] Remove `github.com/sirupsen/logrus` from all `go.mod` / `go.sum` files and verify `go test -race ./...` + `golangci-lint` across every module.
+- [x] **5.1 Migrate HTTP Routing to Stdlib `net/http.ServeMux` (`main.go`, `api.go`, root `*_test.go`)**
+  - [x] Replace `mux.NewRouter()` and `APIServer.Register(r *mux.Router)` with `http.NewServeMux()` method+path patterns (`"GET /api/get/{id}"`, `"POST /api/create/raw"`, `r.PathValue("id")`).
+  - [x] Replace `/metrics` `mux.MatcherFunc` with explicit middleware returning `403 Forbidden` cleanly and route static fallback cleanly without method-matching collisions.
+  - [x] Remove `github.com/gorilla/mux` from root `go.mod` / `go.sum`.
+- [x] **5.2 Migrate Logging to Stdlib `log/slog` (All 6 Go Modules)**
+  - [x] Replace `sirupsen/logrus` with `log/slog` (`TextHandler` / `JSONHandler` matching `--log-format` & `--log-level`) across server, `pkg/*`, `cmd/ots-cli`, and `ci/translate`, passing injected `*slog.Logger` (and `slog.DiscardHandler` in quiet CLI/tests) instead of global logger state.
+  - [x] Remove `github.com/sirupsen/logrus` from all `go.mod` / `go.sum` files and verify `go test -race ./...` + `golangci-lint` across every module.
 
 ---
 

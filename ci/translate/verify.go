@@ -2,15 +2,14 @@ package main
 
 import (
 	"errors"
+	"log/slog"
 	"regexp"
 	"sort"
-
-	"github.com/sirupsen/logrus"
 )
 
 var langKeyFormat = regexp.MustCompile(`^[a-z]{2}(-[A-Z]{2})?$`)
 
-func verify(tf translationFile) error {
+func verify(tf translationFile, logger *slog.Logger) error {
 	if !langKeyFormat.MatchString(tf.Reference.LanguageKey) {
 		return errors.New("reference contains invalid languageKey")
 	}
@@ -19,11 +18,11 @@ func verify(tf translationFile) error {
 		return errors.New("reference does not contain translations")
 	}
 
-	logrus.Infof("found %d translation keys in reference", len(tf.Reference.Translations))
+	logger.Info("found translation keys in reference", "count", len(tf.Reference.Translations))
 
 	if tf.Reference.FormalTranslations != nil {
 		if verifyTranslationKeys(
-			logrus.NewEntry(logrus.StandardLogger()),
+			logger,
 			tf.Reference.FormalTranslations,
 			tf.Reference.Translations,
 			false,
@@ -34,26 +33,26 @@ func verify(tf translationFile) error {
 
 	var hadErrors bool
 	for lk, tm := range tf.Translations {
-		logger := logrus.WithField("lang", lk)
-		logger.Info("validating language...")
+		langLogger := logger.With("lang", lk)
+		langLogger.Info("validating language...")
 
 		if !langKeyFormat.MatchString(lk) {
 			hadErrors = true
-			logger.Error("language key is invalid")
+			langLogger.Error("language key is invalid")
 		}
 
 		if tm.DeeplLanguage == "" {
-			logger.Info("no deeplLanguage is set")
+			langLogger.Info("no deeplLanguage is set")
 		}
 
 		hadErrors = hadErrors || verifyTranslationKeys(
-			logger,
+			langLogger,
 			tm.Translations,
 			tf.Reference.Translations,
 			true,
 		)
 		hadErrors = hadErrors || verifyTranslationKeys(
-			logger,
+			langLogger,
 			tm.FormalTranslations,
 			tf.Reference.Translations,
 			false,
@@ -67,7 +66,7 @@ func verify(tf translationFile) error {
 }
 
 //revive:disable-next-line:flag-parameter // just enables logging
-func verifyTranslationKeys(logger *logrus.Entry, t, ref translation, warnMissing bool) (hadErrors bool) {
+func verifyTranslationKeys(logger *slog.Logger, t, ref translation, warnMissing bool) (hadErrors bool) {
 	missing, extra, wrongType := t.GetErrorKeys(ref)
 
 	sort.Strings(extra)
@@ -75,16 +74,16 @@ func verifyTranslationKeys(logger *logrus.Entry, t, ref translation, warnMissing
 	sort.Strings(wrongType)
 
 	for _, k := range extra {
-		logger.WithField("translation_key", k).Error("extra key found")
+		logger.Error("extra key found", "translation_key", k)
 	}
 
 	for _, k := range wrongType {
-		logger.WithField("translation_key", k).Error("key has invalid type")
+		logger.Error("key has invalid type", "translation_key", k)
 	}
 
 	if warnMissing {
 		for _, k := range missing {
-			logger.WithField("translation_key", k).Warn("missing translation")
+			logger.Warn("missing translation", "translation_key", k)
 		}
 	}
 

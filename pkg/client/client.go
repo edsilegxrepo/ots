@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -31,8 +32,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/sirupsen/logrus"
 )
 
 type (
@@ -65,7 +64,7 @@ var HTTPClient HTTPClientIntf = http.DefaultClient
 
 // Logger can be set to enable logging from the library. By default
 // all log-messages will be discarded.
-var Logger *logrus.Entry
+var Logger = slog.New(slog.DiscardHandler)
 
 // PasswordLength defines the length of the generated encryption password
 var PasswordLength = 32
@@ -81,10 +80,6 @@ var RequestTimeout = 30 * time.Second
 var UserAgent = "ots-client/1.x +https://github.com/edsilegxrepo/ots"
 
 func init() {
-	l := logrus.New()
-	l.SetOutput(io.Discard)
-	Logger = logrus.NewEntry(l)
-
 	if env := os.Getenv("OTS_CLIENT_TIMEOUT"); env != "" {
 		if d, err := time.ParseDuration(env); err == nil && d > 0 {
 			RequestTimeout = d

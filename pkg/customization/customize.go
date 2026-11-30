@@ -19,11 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
 
@@ -82,26 +82,35 @@ type (
 	}
 )
 
-// Load retrieves the Customization file from filesystem
+// Load retrieves the Customization file from filesystem using a discard logger.
 func Load(filename string) (cust Customize, err error) {
+	return LoadWithLogger(filename, nil)
+}
+
+// LoadWithLogger retrieves the Customization file from filesystem using the provided slog logger.
+func LoadWithLogger(filename string, logger *slog.Logger) (cust Customize, err error) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
 	if filename == "" {
 		// None given, take a shortcut
-		cust.ApplyFixes()
+		cust.ApplyFixesWithLogger(logger)
 		return cust, nil
 	}
 
 	cf, err := os.Open(filename) //#nosec:G304 // Loading a custom file is the intention here
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			logrus.Warn("customize file given but not found")
-			cust.ApplyFixes()
+			logger.Warn("customize file given but not found")
+			cust.ApplyFixesWithLogger(logger)
 			return cust, nil
 		}
 		return cust, fmt.Errorf("opening customize file: %w", err)
 	}
 	defer func() {
 		if err := cf.Close(); err != nil {
-			logrus.WithError(err).Error("closing customize file (leaked fd)")
+			logger.Error("closing customize file (leaked fd)", "error", err)
 		}
 	}()
 
@@ -109,13 +118,23 @@ func Load(filename string) (cust Customize, err error) {
 		return cust, fmt.Errorf("decoding customize file: %w", err)
 	}
 
-	cust.ApplyFixes()
+	cust.ApplyFixesWithLogger(logger)
 
 	return cust, nil
 }
 
 // ApplyFixes normalizes customization fields, enforces defaults, and expands file groups.
 func (c *Customize) ApplyFixes() {
+	c.ApplyFixesWithLogger(nil)
+}
+
+// ApplyFixesWithLogger normalizes customization fields, enforces defaults, and expands file groups,
+// logging warnings to logger.
+func (c *Customize) ApplyFixesWithLogger(logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
 	if len(c.AppTitle) == 0 {
 		c.AppTitle = "OTS - One Time Secrets"
 	}
@@ -145,7 +164,7 @@ func (c *Customize) ApplyFixes() {
 	if c.FileGroupsPath != "" {
 		var err error
 		if customGroups, err = LoadCustomFileGroups(c.FileGroupsPath); err != nil {
-			logrus.WithError(err).Warn("failed to load custom file groups file")
+			logger.Warn("failed to load custom file groups file", "error", err)
 		}
 	}
 	c.ResolvedAcceptedExtensions = ExpandAcceptedFileTypes(c.AcceptedFileTypes, customGroups)
@@ -158,24 +177,7 @@ func (c *Customize) ApplyFixes() {
 	}
 	c.MetricsAllowedSubnets = cleanedSubnets
 
-	c.ResolvedTrustedCIDRs = nil
-	c.ResolvedTrustedIPs = nil
-	for _, rawEntry := range c.TrustedProxies {
-		entry := strings.TrimSpace(rawEntry)
-		if entry == "" {
-			continue
-		}
-		_, cidr, err := net.ParseCIDR(entry)
-		if err == nil {
-			c.ResolvedTrustedCIDRs = append(c.ResolvedTrustedCIDRs, cidr)
-			continue
-		}
-		if ip := net.ParseIP(entry); ip != nil {
-			c.ResolvedTrustedIPs = append(c.ResolvedTrustedIPs, ip)
-			continue
-		}
-		logrus.WithField("proxy", entry).Warn("invalid trusted proxy entry in customization file")
-	}
+	c.resolveTrustedProxies(logger)
 }
 
 // IsSearchIndexDisabled returns true if search index is disabled (defaults to true for privacy).
@@ -195,4 +197,25 @@ func (c Customize) ToJSON() (string, error) {
 	}
 
 	return string(j), nil
+}
+
+func (c *Customize) resolveTrustedProxies(logger *slog.Logger) {
+	c.ResolvedTrustedCIDRs = nil
+	c.ResolvedTrustedIPs = nil
+	for _, rawEntry := range c.TrustedProxies {
+		entry := strings.TrimSpace(rawEntry)
+		if entry == "" {
+			continue
+		}
+		_, cidr, err := net.ParseCIDR(entry)
+		if err == nil {
+			c.ResolvedTrustedCIDRs = append(c.ResolvedTrustedCIDRs, cidr)
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			c.ResolvedTrustedIPs = append(c.ResolvedTrustedIPs, ip)
+			continue
+		}
+		logger.Warn("invalid trusted proxy entry in customization file", "proxy", entry)
+	}
 }
