@@ -20,6 +20,8 @@ type (
 		sync.RWMutex
 		store           map[string]memStorageSecret
 		storePruneTimer *time.Ticker
+		closeOnce       sync.Once
+		stopChan        chan struct{}
 	}
 )
 
@@ -28,6 +30,7 @@ func New() storage.Storage {
 	store := &storageMem{
 		store:           make(map[string]memStorageSecret),
 		storePruneTimer: time.NewTicker(time.Minute),
+		stopChan:        make(chan struct{}),
 	}
 
 	go store.storePruner()
@@ -35,11 +38,45 @@ func New() storage.Storage {
 	return store
 }
 
+// Close stops the background expiration pruning goroutine.
+func (s *storageMem) Close() error {
+	s.closeOnce.Do(func() {
+		s.storePruneTimer.Stop()
+		close(s.stopChan)
+	})
+	return nil
+}
+
+// StorageBytes returns the sum of live non-expired payload bytes stored in memory.
+func (s *storageMem) StorageBytes() (int64, error) {
+	s.RLock()
+	defer s.RUnlock()
+
+	var total int64
+	for _, entry := range s.store {
+		if !entry.hasExpired() {
+			total += int64(len(entry.Payload))
+		}
+	}
+	return total, nil
+}
+
+// Ping verifies in-memory storage readiness.
+func (*storageMem) Ping() error {
+	return nil
+}
+
 func (s *storageMem) Count() (int64, error) {
 	s.RLock()
 	defer s.RUnlock()
 
-	return int64(len(s.store)), nil
+	var n int64
+	for _, entry := range s.store {
+		if !entry.hasExpired() {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *storageMem) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
@@ -70,6 +107,9 @@ func (s *storageMem) Purge(id string) ([]byte, error) {
 	}
 
 	delete(s.store, id)
+	if entry.hasExpired() {
+		return nil, storage.ErrSecretNotFound
+	}
 	return entry.Payload, nil
 }
 
@@ -112,8 +152,13 @@ func (s *storageMem) pruneStore() {
 }
 
 func (s *storageMem) storePruner() {
-	for range s.storePruneTimer.C {
-		s.pruneStore()
+	for {
+		select {
+		case <-s.stopChan:
+			return
+		case <-s.storePruneTimer.C:
+			s.pruneStore()
+		}
 	}
 }
 

@@ -20,10 +20,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -41,44 +39,37 @@ type Storage struct {
 
 // New initializes a pure Go SQLite storage instance (e.g. "sqlite:///path/to/ots.db" or "sqlite://:memory:")
 func New(connStr string) (*Storage, error) {
-	dbPath := ":memory:"
-	if connStr != "" {
-		trimmed := strings.TrimPrefix(connStr, "sqlite://")
-		trimmed = strings.TrimPrefix(trimmed, "sqlite:")
-		if trimmed != "" {
-			u, err := url.Parse(trimmed)
-			if err == nil && u.Path != "" {
-				dbPath = u.Path
-			} else {
-				dbPath = trimmed
-			}
+	dbPath, inMemory := storage.ParseStorageURIPath(connStr, "sqlite")
+
+	pragmas := "_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-64000)&_txlock=immediate"
+	var dsn string
+	if inMemory {
+		dsn = "file::memory:?" + pragmas
+	} else {
+		pragmas += "&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+		if runtime.GOOS == "windows" {
+			pragmas += "&_pragma=locking_mode(NORMAL)"
+		} else {
+			pragmas += "&_pragma=mmap_size(268435456)"
 		}
+		dsn = filepath.ToSlash(dbPath) + "?" + pragmas
 	}
 
-	if dbPath != ":memory:" {
-		dbPath = filepath.Clean(dbPath)
-	}
-
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite open database: %w", err)
 	}
 
-	db.SetMaxOpenConns(10)
-	db.SetMaxIdleConns(5)
-
-	// Apply WAL mode, busy timeout, and memory cache PRAGMAs for concurrent safety
-	_, _ = db.Exec("PRAGMA journal_mode=WAL;")
-	_, _ = db.Exec("PRAGMA busy_timeout=5000;")
-	_, _ = db.Exec("PRAGMA synchronous=NORMAL;")
-	_, _ = db.Exec("PRAGMA temp_store=MEMORY;")
-	_, _ = db.Exec("PRAGMA cache_size=-64000;") // 64MB Page Cache RAM
-
-	if runtime.GOOS == "windows" {
-		db.SetMaxIdleConns(2)
-		_, _ = db.Exec("PRAGMA locking_mode=NORMAL;")
+	if inMemory {
+		// Single pooled connection keeps in-memory DB state consistent across concurrent queries
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
 	} else {
-		_, _ = db.Exec("PRAGMA mmap_size=268435456;") // 256MB Memory Mapped I/O on Linux/Unix
+		db.SetMaxOpenConns(10)
+		db.SetMaxIdleConns(5)
+		if runtime.GOOS == "windows" {
+			db.SetMaxIdleConns(2)
+		}
 	}
 
 	// Initialize table schema
@@ -128,16 +119,34 @@ func (s *Storage) startExpirationTicker() {
 			return
 		case <-ticker.C:
 			now := time.Now().Unix()
-			_, _ = s.db.Exec("DELETE FROM secrets WHERE expires_at > 0 AND expires_at < ?;", now)
+			_, _ = s.db.Exec("DELETE FROM secrets WHERE expires_at > 0 AND expires_at <= ?;", now)
 		}
 	}
+}
+
+// Ping verifies SQLite database connectivity.
+func (s *Storage) Ping() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return s.db.PingContext(ctx)
+}
+
+// StorageBytes returns the sum of live non-expired payload bytes in SQLite.
+func (s *Storage) StorageBytes() (int64, error) {
+	now := time.Now().Unix()
+	var total int64
+	err := s.db.QueryRow("SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM secrets WHERE expires_at = 0 OR expires_at > ?;", now).Scan(&total)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite storage bytes query: %w", err)
+	}
+	return total, nil
 }
 
 // Count returns the total number of unexpired secrets
 func (s *Storage) Count() (int64, error) {
 	now := time.Now().Unix()
 	var count int64
-	err := s.db.QueryRow("SELECT COUNT(*) FROM secrets WHERE expires_at = 0 OR expires_at >= ?;", now).Scan(&count)
+	err := s.db.QueryRow("SELECT COUNT(*) FROM secrets WHERE expires_at = 0 OR expires_at > ?;", now).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("sqlite count query: %w", err)
 	}
@@ -225,8 +234,12 @@ func (s *Storage) Purge(id string) ([]byte, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var payload []byte
-	err = tx.QueryRowContext(ctx, "SELECT payload FROM secrets WHERE id = ?;", id).Scan(&payload)
+	now := time.Now().Unix()
+	var (
+		payload   []byte
+		expiresAt int64
+	)
+	err = tx.QueryRowContext(ctx, "SELECT payload, expires_at FROM secrets WHERE id = ?;", id).Scan(&payload, &expiresAt)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, storage.ErrSecretNotFound
@@ -241,6 +254,10 @@ func (s *Storage) Purge(id string) ([]byte, error) {
 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("sqlite commit purge: %w", err)
+	}
+
+	if expiresAt > 0 && expiresAt <= now {
+		return nil, storage.ErrSecretNotFound
 	}
 
 	return payload, nil

@@ -122,11 +122,27 @@ func TestSQLitePurgeAndCleanup(t *testing.T) {
 	_, err = store.Purge("missing-id")
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 
-	// Test Expired Secret via ReadAndDestroy
+	// Test Expired Secret via ReadAndDestroy & Purge
 	expID, err := store.Create([]byte("expired_payload"), time.Millisecond, 1)
 	require.NoError(t, err)
-	time.Sleep(5 * time.Millisecond)
+	expPurgeID, err := store.Create([]byte("expired_purge_payload"), time.Millisecond, 1)
+	require.NoError(t, err)
+	time.Sleep(1100 * time.Millisecond)
 
 	_, _, err = store.ReadAndDestroy(expID)
 	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	_, err = store.Purge(expPurgeID)
+	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	c, err := store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), c)
+
+	// Test URI path parsing for relative and drive paths
+	relPath, mem := storage.ParseStorageURIPath("sqlite://./sub/ots.db", "sqlite")
+	assert.False(t, mem)
+	assert.Contains(t, relPath, "sub")
+	winPath, mem := storage.ParseStorageURIPath("sqlite:///C:/temp/ots.db", "sqlite")
+	assert.False(t, mem)
+	assert.Contains(t, winPath, "C:")
 }

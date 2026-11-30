@@ -776,29 +776,30 @@ export default defineComponent({
 							"content-type": "application/json",
 						},
 						method: "POST",
-					})
-						.then((resp) => {
-							if (resp.status !== 201) {
-								// Server says "no"
-								this.$emit("error", this.$t("alert-something-went-wrong"));
-								return;
-							}
-
-							resp.json().then((data) => {
-								this.$emit("navigate", {
-									path: "/display-secret-url",
-									query: {
-										expiresAt: data.expires_at,
-										secretId: data.secret_id,
-										securePassword: this.securePassword,
-									},
-								});
-							});
-						})
-						.catch(() => {
-							// Network error
+					}).then((resp) => {
+						if (resp.status !== 201) {
+							// Server says "no"
 							this.$emit("error", this.$t("alert-something-went-wrong"));
+							return;
+						}
+
+						return resp.json().then((data) => {
+							this.$emit("navigate", {
+								path: "/display-secret-url",
+								query: {
+									expiresAt: data.expires_at,
+									secretId: data.secret_id,
+									securePassword: this.securePassword,
+								},
+							});
 						});
+					});
+				})
+				.catch(() => {
+					this.$emit("error", this.$t("alert-something-went-wrong"));
+				})
+				.finally(() => {
+					this.createRunning = false;
 				});
 		},
 

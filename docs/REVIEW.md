@@ -344,40 +344,40 @@ All 6 Go modules and container/CI build environments **require Go `1.27.x`** as 
 #### Phase 2: P1 Concurrency, Data Integrity, Resource Leaks & Cross-Platform Hardening
 *Goal: Eliminate race conditions, memory/goroutine leaks, storage-cap drift, and Windows/Linux operational hazards.*
 
-- [ ] **2.1 Eliminate Lock Contention in Local Auth (`pkg/auth/local.go`)**
-  - [ ] Refactor `AuthenticateBasic` to reload/read user record under `RWMutex`, copy the `UserRecord`, release the lock, and execute Argon2id `VerifyPassword` lock-free.
-  - [ ] Add cross-platform file locking or reload retry for concurrent `users.yaml` updates.
-- [ ] **2.2 Fix `storageBytes` Drift, Underflow & TOCTOU (`api.go`, `pkg/storage/*`)**
-  - [ ] Replace ad-hoc `storageBytes` arithmetic in `api.go` with reservation/release semantics (`reserveStorage(n)` atomically using CAS loop before `store.Create`, rolling back on failure) and periodic/backend-accurate byte accounting (or expiration callback / SQL `SUM(LENGTH(payload))` / Badger/Memory byte tracking) so TTL expirations and restarts never drift or underflow below `0`.
-- [ ] **2.3 Harden Storage Backends & Lifecycle (`pkg/storage/*`, `main.go`)**
-  - [ ] Extend `storage.Storage` (or require `io.Closer`) with `Close() error` and invoke it during graceful shutdown in `main.go`, alongside closing `logFile`.
-  - [ ] **Memcached:** Check `s.client.Delete(id)` error (`ErrCacheMiss`) on final read to close the concurrent double-read race; convert TTLs `> 30 days` (`2592000s`) into Unix timestamps per Memcached protocol spec.
-  - [ ] **SQLite:** Fix URI path parsing (`file:` / Windows drive letters / relative paths); pass `PRAGMA`s and `_txlock=immediate` in the DSN so every pooled connection inherits them (or use `SetMaxOpenConns(1)` for writes); align `Count`/`ReadAndDestroy`/`Purge`/ticker expiration comparisons (`<= now` uniformly).
-  - [ ] **BadgerDB:** Fix URI path parsing; move `countTracker` updates *outside* `db.Update` closures (after commit succeeds); decrement `countTracker` on `Purge`; loop `RunValueLogGC(0.5)` until `ErrNoRewrite`; initialize `countTracker` from DB key scan at startup; retry on `ErrConflict`.
-  - [ ] **Memory:** Add `Close()` stopping `storePruneTimer`, filter expired entries in `Count()`, and enforce expiration checks in `Purge()`.
-  - [ ] **Expiration in `Purge()`, Storage Health & Factory (`sqlite`, `badger`, `api.go`, `factory.go`):** Ensure `Purge()` skips expired records cleanly; wire `/api/healthz` and `/api/isWritable` to real storage readiness/ping checks rather than static no-ops; handle multi-host `memcached://` and special-character `redis://` URIs in `factory.CreateStorageEngine`.
-- [ ] **2.4 Graceful Server Lifecycle & Goroutine Cleanup (`main.go`, `ratelimit.go`)**
-  - [ ] Pass shutdown `context.Context` to metrics ticker and `ipRateLimiter.Close()`, and track background goroutines cleanly via `sync.WaitGroup.Go` so tickers terminate cleanly.
-  - [ ] Configure `http.Server` timeouts (`ReadHeaderTimeout: 5s`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`) appropriately for large attachment uploads.
-  - [ ] Ensure `ListenAndServe` errors trigger clean resource teardown before exiting (no bare `os.Exit` in goroutine skipping cleanup).
-- [ ] **2.5 Frontend State, Blob Memory & SHA-256 Fixes (`src/components/*`, `src/i18n.ts`, `src/app.vue`)**
-  - [ ] Ensure `createRunning` (`create.vue`) and `secretLoading` (`secret-display.vue`) always reset in `.finally()` / error paths.
-  - [ ] Delay `history.replaceState` in `secret-display.vue` until after fetch/decryption succeeds (or keep `#secretId` intact on wrong dual-channel passphrase), and cache `fetchedCiphertext` in component memory so a mistyped key in 2-phase mode can be retried locally without losing the already-burned secret.
-  - [ ] Use `Promise.all` when reading attachment `arrayBuffer()`s before clearing `secretLoading`.
-  - [ ] Revoke all `blobURL`s in `secret-display.vue` on `unmounted()` and `confirmBurnSecret()`, distinguish `secret === null` from empty secret reveal state, surface UI errors on failed `confirmBurnSecret()` (`secret-display.vue`, `display-url.vue`), and guard `window.crypto.subtle` availability in `computeSHA256()`.
-  - [ ] Fix `computeSHA256(item.bytes)` (pass `Uint8Array`, not `.buffer`).
-  - [ ] Move `DOMPurify.addHook` to module initialization (register once) instead of inside `computed` `renderedFormattedMessage`, and HTML-escape plain text before Markdown regex transforms.
-  - [ ] Wrap `decodeURIComponent` in `try/catch` in `src/app.vue` and `src/i18n.ts`; fix cookie `=` splitting in `src/i18n.ts`.
-- [ ] **2.6 Granular Exit Codes & Typed Client Errors (`pkg/client`, `cmd/ots-cli`, `main.go`)**
-  - [ ] Define typed sentinel errors in `pkg/client` (`ErrInvalidURL`, `ErrNetwork`, `ErrSecretNotFound`, `ErrUnauthorized`, `ErrForbidden`, `ErrRateLimited`, `ErrPayloadTooLarge`, `ErrStorageFull`, `ErrDecryptionFailed`, etc.).
-  - [ ] Map `errors.Is` / `errors.As` in `cmd/ots-cli/main.go` to the standardized exit code table (`0..7`), eliminating `strings.Contains` heuristics.
-  - [ ] Align `main.go` exit codes (`ExitConfigError`, `ExitStorageError`, `ExitNetworkError`, `ExitAuthError`, `ExitFileIOError`) and eliminate `template.Must` / `logrus.Fatalf` panics/exit-1s.
-- [ ] **2.7 Cross-Platform OS Fixes & Container Hardening (Windows & Linux)**
-  - [ ] Shared `parseStorageURIPath` helper handling `file://`, Windows drive letters (`C:\...`, `/C:/...`), and relative `./` paths cleanly.
-  - [ ] Register `.woff2` (`font/woff2`) via `mime.AddExtensionType` at startup so `FROM scratch` containers serve fonts cleanly under `X-Content-Type-Options: nosniff`.
-  - [ ] Use `os.CreateTemp` in `checkDirWritable` (`cmd_fetch.go`) and `O_CREATE|O_EXCL` for attachment writes.
-  - [ ] Return explicit `403 Forbidden` when `/metrics` subnet check fails, and validate/trim `Customize` fields (`MaxSecretSize >= 0`, `RateLimitCreate >= 0`, `TrustedProxies`, `MetricsAllowedSubnets`).
-  - [ ] Windows/Linux packaging: ensure clean DB handle close on shutdown and configure `ci/packager.sh` to emit `.zip` for `windows/*` targets.
+- [x] **2.1 Eliminate Lock Contention in Local Auth (`pkg/auth/local.go`)**
+  - [x] Refactor `AuthenticateBasic` to reload/read user record under `RWMutex`, copy the `UserRecord`, release the lock, and execute Argon2id `VerifyPassword` lock-free.
+  - [x] Add cross-platform file locking or reload retry for concurrent `users.yaml` updates.
+- [x] **2.2 Fix `storageBytes` Drift, Underflow & TOCTOU (`api.go`, `pkg/storage/*`)**
+  - [x] Replace ad-hoc `storageBytes` arithmetic in `api.go` with reservation/release semantics (`reserveStorage(n)` atomically using CAS loop before `store.Create`, rolling back on failure) and periodic/backend-accurate byte accounting (or expiration callback / SQL `SUM(LENGTH(payload))` / Badger/Memory byte tracking) so TTL expirations and restarts never drift or underflow below `0`.
+- [x] **2.3 Harden Storage Backends & Lifecycle (`pkg/storage/*`, `main.go`)**
+  - [x] Extend `storage.Storage` (or require `io.Closer`) with `Close() error` and invoke it during graceful shutdown in `main.go`, alongside closing `logFile`.
+  - [x] **Memcached:** Check `s.client.Delete(id)` error (`ErrCacheMiss`) on final read to close the concurrent double-read race; convert TTLs `> 30 days` (`2592000s`) into Unix timestamps per Memcached protocol spec.
+  - [x] **SQLite:** Fix URI path parsing (`file:` / Windows drive letters / relative paths); pass `PRAGMA`s and `_txlock=immediate` in the DSN so every pooled connection inherits them (or use `SetMaxOpenConns(1)` for writes); align `Count`/`ReadAndDestroy`/`Purge`/ticker expiration comparisons (`<= now` uniformly).
+  - [x] **BadgerDB:** Fix URI path parsing; move `countTracker` updates *outside* `db.Update` closures (after commit succeeds); decrement `countTracker` on `Purge`; loop `RunValueLogGC(0.5)` until `ErrNoRewrite`; initialize `countTracker` from DB key scan at startup; retry on `ErrConflict`.
+  - [x] **Memory:** Add `Close()` stopping `storePruneTimer`, filter expired entries in `Count()`, and enforce expiration checks in `Purge()`.
+  - [x] **Expiration in `Purge()`, Storage Health & Factory (`sqlite`, `badger`, `api.go`, `factory.go`):** Ensure `Purge()` skips expired records cleanly; wire `/api/healthz` and `/api/isWritable` to real storage readiness/ping checks rather than static no-ops; handle multi-host `memcached://` and special-character `redis://` URIs in `factory.CreateStorageEngine`.
+- [x] **2.4 Graceful Server Lifecycle & Goroutine Cleanup (`main.go`, `ratelimit.go`)**
+  - [x] Pass shutdown `context.Context` to metrics ticker and `ipRateLimiter.Close()`, and track background goroutines cleanly via `sync.WaitGroup.Go` so tickers terminate cleanly.
+  - [x] Configure `http.Server` timeouts (`ReadHeaderTimeout: 5s`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`) appropriately for large attachment uploads.
+  - [x] Ensure `ListenAndServe` errors trigger clean resource teardown before exiting (no bare `os.Exit` in goroutine skipping cleanup).
+- [x] **2.5 Frontend State, Blob Memory & SHA-256 Fixes (`src/components/*`, `src/i18n.ts`, `src/app.vue`)**
+  - [x] Ensure `createRunning` (`create.vue`) and `secretLoading` (`secret-display.vue`) always reset in `.finally()` / error paths.
+  - [x] Delay `history.replaceState` in `secret-display.vue` until after fetch/decryption succeeds (or keep `#secretId` intact on wrong dual-channel passphrase), and cache `fetchedCiphertext` in component memory so a mistyped key in 2-phase mode can be retried locally without losing the already-burned secret.
+  - [x] Use `Promise.all` when reading attachment `arrayBuffer()`s before clearing `secretLoading`.
+  - [x] Revoke all `blobURL`s in `secret-display.vue` on `unmounted()` and `confirmBurnSecret()`, distinguish `secret === null` from empty secret reveal state, surface UI errors on failed `confirmBurnSecret()` (`secret-display.vue`, `display-url.vue`), and guard `window.crypto.subtle` availability in `computeSHA256()`.
+  - [x] Fix `computeSHA256(item.bytes)` (pass `Uint8Array`, not `.buffer`).
+  - [x] Move `DOMPurify.addHook` to module initialization (register once) instead of inside `computed` `renderedFormattedMessage`, and HTML-escape plain text before Markdown regex transforms.
+  - [x] Wrap `decodeURIComponent` in `try/catch` in `src/app.vue` and `src/i18n.ts`; fix cookie `=` splitting in `src/i18n.ts`.
+- [x] **2.6 Granular Exit Codes & Typed Client Errors (`pkg/client`, `cmd/ots-cli`, `main.go`)**
+  - [x] Define typed sentinel errors in `pkg/client` (`ErrInvalidURL`, `ErrNetwork`, `ErrSecretNotFound`, `ErrUnauthorized`, `ErrForbidden`, `ErrRateLimited`, `ErrPayloadTooLarge`, `ErrStorageFull`, `ErrDecryptionFailed`, etc.).
+  - [x] Map `errors.Is` / `errors.As` in `cmd/ots-cli/main.go` to the standardized exit code table (`0..7`), eliminating `strings.Contains` heuristics.
+  - [x] Align `main.go` exit codes (`ExitConfigError`, `ExitStorageError`, `ExitNetworkError`, `ExitAuthError`, `ExitFileIOError`) and eliminate `template.Must` / `logrus.Fatalf` panics/exit-1s.
+- [x] **2.7 Cross-Platform OS Fixes & Container Hardening (Windows & Linux)**
+  - [x] Shared `parseStorageURIPath` helper handling `file://`, Windows drive letters (`C:\...`, `/C:/...`), and relative `./` paths cleanly.
+  - [x] Register `.woff2` (`font/woff2`) via `mime.AddExtensionType` at startup so `FROM scratch` containers serve fonts cleanly under `X-Content-Type-Options: nosniff`.
+  - [x] Use `os.CreateTemp` in `checkDirWritable` (`cmd_fetch.go`) and `O_CREATE|O_EXCL` for attachment writes.
+  - [x] Return explicit `403 Forbidden` when `/metrics` subnet check fails, and validate/trim `Customize` fields (`MaxSecretSize >= 0`, `RateLimitCreate >= 0`, `TrustedProxies`, `MetricsAllowedSubnets`).
+  - [x] Windows/Linux packaging: ensure clean DB handle close on shutdown and configure `ci/packager.sh` to emit `.zip` for `windows/*` targets.
 
 ---
 

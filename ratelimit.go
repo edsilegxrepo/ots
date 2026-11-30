@@ -28,17 +28,21 @@ type ipRateLimiterShard struct {
 
 // ipRateLimiter manages sharded in-memory sliding window request counts for client IP addresses.
 type ipRateLimiter struct {
-	shards []*ipRateLimiterShard
-	limit  int
-	window time.Duration
+	shards    []*ipRateLimiterShard
+	limit     int
+	window    time.Duration
+	closeOnce sync.Once
+	stopChan  chan struct{}
+	wg        sync.WaitGroup
 }
 
 // newIPRateLimiter constructs an ipRateLimiter and launches a background cleanup goroutine.
 func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 	limiter := &ipRateLimiter{
-		shards: make([]*ipRateLimiterShard, numRateLimiterShards),
-		limit:  limit,
-		window: window,
+		shards:   make([]*ipRateLimiterShard, numRateLimiterShards),
+		limit:    limit,
+		window:   window,
+		stopChan: make(chan struct{}),
 	}
 
 	for i := range numRateLimiterShards {
@@ -47,13 +51,31 @@ func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 		}
 	}
 
-	go func() {
-		for t := time.NewTicker(5 * time.Minute); ; <-t.C {
-			limiter.cleanup()
+	limiter.wg.Go(func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-limiter.stopChan:
+				return
+			case <-ticker.C:
+				limiter.cleanup()
+			}
 		}
-	}()
+	})
 
 	return limiter
+}
+
+// Close stops the background cleanup goroutine and waits for exit.
+func (l *ipRateLimiter) Close() {
+	if l == nil {
+		return
+	}
+	l.closeOnce.Do(func() {
+		close(l.stopChan)
+		l.wg.Wait()
+	})
 }
 
 // Allow checks whether the specified IP has exceeded the allowed request limit in the current sliding window.

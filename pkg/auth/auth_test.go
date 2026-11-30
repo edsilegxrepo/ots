@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -327,4 +328,44 @@ func TestAuthExtendedConnectorAndPolicyValidation(t *testing.T) {
 
 	// Test RBAC Nil User
 	assert.False(t, eval.IsAuthorized(nil))
+}
+
+func TestLocalAuthenticatorConcurrencyAndReload(t *testing.T) {
+	tmpDir := t.TempDir()
+	usersFile := filepath.Join(tmpDir, "users.yaml")
+
+	passHash, err := HashPassword("ParallelPass123!")
+	require.NoError(t, err)
+
+	la, err := NewLocalAuthenticator(usersFile)
+	require.NoError(t, err)
+
+	require.NoError(t, la.AddUser(UserRecord{
+		Username: "alice",
+		Provider: "local",
+		Hash:     passHash,
+		Groups:   []string{"Users"},
+	}))
+	require.NoError(t, la.SaveUsers())
+
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/create", nil)
+			req.SetBasicAuth("alice", "ParallelPass123!")
+			id, authErr := la.AuthenticateBasic(req)
+			assert.NoError(t, authErr)
+			if id != nil {
+				assert.Equal(t, "alice", id.Username)
+			}
+		})
+	}
+	for range 4 {
+		wg.Go(func() {
+			users := la.ListUsers()
+			assert.NotEmpty(t, users)
+			assert.NoError(t, la.SaveUsers())
+		})
+	}
+	wg.Wait()
 }

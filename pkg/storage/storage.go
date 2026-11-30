@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -20,6 +22,16 @@ type (
 		ReadAndDestroy(id string) (payload []byte, readsRemaining int, err error)
 		// Purge immediately destroys a secret entry in a single atomic operation without looping decrements
 		Purge(id string) (payload []byte, err error)
+	}
+
+	// ByteSizeProvider is optionally implemented by backends able to report total live non-expired payload bytes.
+	ByteSizeProvider interface {
+		StorageBytes() (int64, error)
+	}
+
+	// PingChecker is optionally implemented by backends supporting connection/liveness verification.
+	PingChecker interface {
+		Ping() error
 	}
 )
 
@@ -60,4 +72,36 @@ func CalculateExpiryUnix(expireIn time.Duration) int64 {
 		return time.Now().Add(expireIn).Unix()
 	}
 	return 0
+}
+
+// ParseStorageURIPath parses scheme-prefixed local file or ":memory:" storage URIs cross-platform,
+// preserving relative paths ("./data.db"), Unix paths ("/var/data"), and Windows drive letters ("C:\data").
+func ParseStorageURIPath(connStr, scheme string) (path string, inMemory bool) {
+	trimmed := strings.TrimSpace(connStr)
+	if trimmed == "" {
+		return "", true
+	}
+
+	prefixSlash := scheme + "://"
+	prefixColon := scheme + ":"
+	if len(trimmed) >= len(prefixSlash) && strings.EqualFold(trimmed[:len(prefixSlash)], prefixSlash) {
+		trimmed = trimmed[len(prefixSlash):]
+	} else if len(trimmed) >= len(prefixColon) && strings.EqualFold(trimmed[:len(prefixColon)], prefixColon) {
+		trimmed = trimmed[len(prefixColon):]
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		trimmed = trimmed[len("file://"):]
+	}
+
+	if trimmed == "" || trimmed == ":memory:" {
+		return "", true
+	}
+
+	// Normalize "/C:/..." URI form into "C:/..." before filepath.Clean
+	if len(trimmed) >= 3 && trimmed[0] == '/' && trimmed[2] == ':' &&
+		((trimmed[1] >= 'A' && trimmed[1] <= 'Z') || (trimmed[1] >= 'a' && trimmed[1] <= 'z')) {
+		trimmed = trimmed[1:]
+	}
+
+	return filepath.Clean(filepath.FromSlash(trimmed)), false
 }

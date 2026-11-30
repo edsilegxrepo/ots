@@ -153,7 +153,13 @@ export default defineComponent({
 
 		// hashLoad reacts on a changed window hash an starts the diplaying of the secret
 		hashLoad() {
-			const hash = decodeURIComponent(window.location.hash);
+			let hash: string;
+			try {
+				hash = decodeURIComponent(window.location.hash);
+			} catch {
+				this.error = this.$t("alert-something-went-wrong");
+				return;
+			}
 			if (hash.length === 0) {
 				return;
 			}

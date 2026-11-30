@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -76,11 +75,15 @@ func assembleDownloadFileName(baseName string, iteration int) string {
 }
 
 func checkDirWritable(dir string) error {
-	tmpFile := filepath.Join(dir, ".ots-cli.tmp")
-	if err := os.WriteFile(tmpFile, []byte(""), storeFileMode); err != nil {
+	f, err := os.CreateTemp(dir, ".ots-cli-*.tmp")
+	if err != nil {
 		return fmt.Errorf("writing tmp-file: %w", err)
 	}
-	defer os.Remove(tmpFile) //nolint:errcheck // We don't really care
+	tmpName := f.Name()
+	defer os.Remove(tmpName) //nolint:errcheck // We don't really care
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing tmp-file: %w", err)
+	}
 
 	return nil
 }

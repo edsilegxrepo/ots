@@ -105,6 +105,7 @@ import appQrButton from "./qr-button.vue";
 
 export default defineComponent({
 	components: { appBurnModal, appBurnedDisplay, appClipboardButton, appMessageModalButton, appQrButton },
+	emits: ["error"],
 
 	computed: {
 		burnTime(): string {
@@ -152,15 +153,20 @@ export default defineComponent({
 		confirmBurnSecret(): Promise<void> {
 			return fetch(`/api/burn/${this.secretId}`, { method: "POST" })
 				.then((resp) => {
-					if (resp.ok) {
-						this.burned = true;
-						this.showBurnModal = false;
+					if (!resp.ok) {
+						this.$emit("error", this.$t("alert-something-went-wrong"));
+						return;
 					}
+					this.burned = true;
+					this.showBurnModal = false;
+				})
+				.catch(() => {
+					this.$emit("error", this.$t("alert-something-went-wrong"));
 				});
 		},
 
 		selectURL(): void {
-			this.$refs.secretUrl.select();
+			(this.$refs.secretUrl as HTMLInputElement | undefined)?.select();
 		},
 
 		updateCountdown(): void {
@@ -189,7 +195,7 @@ export default defineComponent({
 
 	mounted(): void {
 		// Give the interface a moment to transistion and focus
-		window.setTimeout(() => this.$refs.secretUrl.focus(), 100);
+		window.setTimeout(() => (this.$refs.secretUrl as HTMLInputElement | undefined)?.focus(), 100);
 		this.updateCountdown();
 		this.timerId = window.setInterval(() => this.updateCountdown(), 1000);
 	},

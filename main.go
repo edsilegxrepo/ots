@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"mime"
 	"net"
@@ -34,6 +35,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -48,12 +50,17 @@ import (
 const (
 	scriptNonceSize    = 32
 	defaultLogFileMode = 0o644
-	ExitSuccess        = 0
-	ExitConfigError    = 2
-	ExitNetworkError   = 3
-	ExitStorageError   = 4
-	ExitAuthError      = 5
-	ExitFileIOError    = 6
+	serverHeaderTimeout = 5 * time.Second
+	serverIOTimeout     = 2 * time.Minute
+	serverIdleTimeout   = 120 * time.Second
+	serverShutdownGrace = 10 * time.Second
+	maxHTTPHeaderBytes  = 1 << 20 // 1 MiB
+	ExitSuccess         = 0
+	ExitConfigError     = 2
+	ExitNetworkError    = 3
+	ExitStorageError    = 4
+	ExitAuthError       = 5
+	ExitFileIOError     = 6
 )
 
 var (
@@ -161,12 +168,12 @@ func getEnvOrDefaultInt64(key string, fallback int64) int64 {
 	return fallback
 }
 
-func initApp() error {
+func initApp() (*os.File, error) {
 	parseFlags()
 
 	l, err := logrus.ParseLevel(cfg.LogLevel)
 	if err != nil {
-		return fmt.Errorf("parsing log-level: %w", err)
+		return nil, fmt.Errorf("parsing log-level: %w", err)
 	}
 	logrus.SetLevel(l)
 
@@ -181,22 +188,34 @@ func initApp() error {
 		})
 	}
 
+	var logFile *os.File
 	if cfg.LogFilePath != "" {
 		// #nosec G302 -- Log file permissions 0644 are standard for server logging
-		logFile, err := os.OpenFile(cfg.LogFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, defaultLogFileMode)
+		logFile, err = os.OpenFile(cfg.LogFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, defaultLogFileMode)
 		if err != nil {
-			return fmt.Errorf("opening log-file-path %q: %w", cfg.LogFilePath, err)
+			return nil, fmt.Errorf("%w: opening log-file-path %q: %w", errFileIO, cfg.LogFilePath, err)
 		}
 		logrus.SetOutput(logFile)
 	}
 
+	// Register .woff2 explicitly so FROM scratch containers serve web fonts cleanly under nosniff
+	_ = mime.AddExtensionType(".woff2", "font/woff2")
+
 	if cust, err = customization.Load(cfg.Customize); err != nil {
-		return fmt.Errorf("loading customizations: %w", err)
+		if logFile != nil {
+			logrus.SetOutput(os.Stderr)
+			_ = logFile.Close()
+		}
+		return nil, fmt.Errorf("loading customizations: %w", err)
 	}
 
 	frontendFS, err := fs.Sub(embeddedAssets, "frontend")
 	if err != nil {
-		return fmt.Errorf("creating sub-fs for assets: %w", err)
+		if logFile != nil {
+			logrus.SetOutput(os.Stderr)
+			_ = logFile.Close()
+		}
+		return nil, fmt.Errorf("creating sub-fs for assets: %w", err)
 	}
 	assets = append(assets, frontendFS)
 
@@ -206,19 +225,37 @@ func initApp() error {
 
 	cfg.Listen = hardenListener(cfg.Listen, cfg.EnableTLS)
 
-	return nil
+	return logFile, nil
 }
 
-func main() {
-	var err error
-	if err = initApp(); err != nil {
+var errFileIO = errors.New("file I/O error")
+
+func run() int {
+	logFile, err := initApp()
+	if err != nil {
 		logrus.WithError(err).Error("initializing app")
-		os.Exit(ExitConfigError)
+		if errors.Is(err, errFileIO) {
+			return ExitFileIOError
+		}
+		return ExitConfigError
+	}
+	if logFile != nil {
+		defer func() {
+			logrus.SetOutput(os.Stderr)
+			if closeErr := logFile.Close(); closeErr != nil {
+				logrus.WithError(closeErr).Error("closing log file")
+			}
+		}()
 	}
 
 	if cfg.VersionAndExit {
 		logrus.WithField("version", version).Info("ots")
-		os.Exit(ExitSuccess)
+		return ExitSuccess
+	}
+
+	if cfg.EnableTLS && (cfg.CertFile == "" || cfg.KeyFile == "") {
+		logrus.Error("TLS is enabled but cert-file or key-file is not provided")
+		return ExitConfigError
 	}
 
 	// Initialize metrics collector
@@ -228,52 +265,70 @@ func main() {
 	source, err := assets.ReadFile("index.html")
 	if err != nil {
 		logrus.WithError(err).Error("frontend folder should contain index.html Go template")
-		os.Exit(ExitConfigError)
+		return ExitConfigError
 	}
 	indexTpl, err = template.New("index.html").Funcs(tplFuncs).Parse(string(source))
 	if err != nil {
 		logrus.WithError(err).Error("parsing index.html Go template")
-		os.Exit(ExitConfigError)
+		return ExitConfigError
 	}
 
 	// Initialize storage
 	store, err := getStorageByType(cfg.StorageType)
 	if err != nil {
 		logrus.WithError(err).Error("initializing storage")
-		os.Exit(ExitStorageError)
+		return ExitStorageError
 	}
+	defer func() {
+		if cl, ok := store.(io.Closer); ok {
+			if closeErr := cl.Close(); closeErr != nil {
+				logrus.WithError(closeErr).Error("closing storage backend")
+			}
+		}
+	}()
+
 	api := NewAPI(store, collector)
+	defer func() { _ = api.Close() }()
 
 	hdl, exitCode, err := setupHTTPHandler(api)
 	if err != nil {
 		logrus.WithError(err).Error("configuring HTTP handler and IAM auth")
-		os.Exit(exitCode)
+		return exitCode
 	}
 
 	server := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           hdl,
-		ReadHeaderTimeout: time.Second,
+		ReadHeaderTimeout: serverHeaderTimeout,
+		ReadTimeout:       serverIOTimeout,
+		WriteTimeout:      serverIOTimeout,
+		IdleTimeout:       serverIdleTimeout,
+		MaxHeaderBytes:    maxHTTPHeaderBytes,
 	}
 
-	// Start periodic stored metrics update (required for multi-instance
-	// OTS hosting as other instances will create / delete secrets and
-	// we need to keep up with that)
-	go func() {
-		for t := time.NewTicker(time.Minute); ; <-t.C {
-			updateStoredSecretsCount(store, collector)
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+	// Start periodic stored metrics update tracked by WaitGroup for clean shutdown
+	var bgWG sync.WaitGroup
+	bgWG.Go(func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-ticker.C:
+				updateStoredSecretsCount(store, collector)
+				api.reconcileStorageBytes()
+			}
 		}
+	})
+	defer func() {
+		stopSignals()
+		bgWG.Wait()
 	}()
 
-	if cfg.EnableTLS && (cfg.CertFile == "" || cfg.KeyFile == "") {
-		logrus.Error("TLS is enabled but cert-file or key-file is not provided")
-		os.Exit(ExitConfigError)
-	}
-
-	// Channel to listen for signal interrupt / termination
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-
+	serveErrCh := make(chan error, 1)
 	go func() {
 		logrus.WithFields(logrus.Fields{
 			"secret_expiry": time.Duration(cfg.SecretExpiry) * time.Second,
@@ -290,25 +345,33 @@ func main() {
 		}
 
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			logrus.WithError(serveErr).Error("HTTP server quit unexpectedly")
-			os.Exit(ExitNetworkError)
+			serveErrCh <- serveErr
 		}
 	}()
 
-	<-stop
-	logrus.Info("Shutting down server gracefully...")
+	select {
+	case serveErr := <-serveErrCh:
+		logrus.WithError(serveErr).Error("HTTP server quit unexpectedly")
+		stopSignals()
+		return ExitNetworkError
+	case <-rootCtx.Done():
+		logrus.Info("Shutting down server gracefully...")
+	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownGrace)
+	defer cancel()
 
 	if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
-		cancel()
 		logrus.WithError(shutdownErr).Error("Server forced to shutdown")
-		os.Exit(ExitNetworkError)
+		return ExitNetworkError
 	}
-	cancel()
 
 	logrus.Info("Server stopped cleanly")
-	os.Exit(ExitSuccess)
+	return ExitSuccess
+}
+
+func main() {
+	os.Exit(run())
 }
 
 func setupHTTPHandler(api *APIServer) (http.Handler, int, error) {
@@ -316,11 +379,14 @@ func setupHTTPHandler(api *APIServer) (http.Handler, int, error) {
 
 	api.Register(r.PathPrefix("/api").Subrouter())
 
-	r.Handle("/metrics", handleRemoveAcceptEncoding(metrics.Handler())).
-		Methods(http.MethodGet).
-		MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
-			return requestInSubnetList(r, cust.MetricsAllowedSubnets)
-		})
+	metricsHandler := handleRemoveAcceptEncoding(metrics.Handler())
+	r.HandleFunc("/metrics", func(w http.ResponseWriter, req *http.Request) {
+		if !requestInSubnetList(req, cust.MetricsAllowedSubnets) {
+			http.Error(w, "403 forbidden", http.StatusForbidden)
+			return
+		}
+		metricsHandler.ServeHTTP(w, req)
+	}).Methods(http.MethodGet)
 
 	r.HandleFunc("/robots.txt", handleRobots).
 		Methods(http.MethodGet)

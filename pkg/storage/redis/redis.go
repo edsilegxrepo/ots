@@ -127,6 +127,13 @@ func (s storageRedis) Close() error {
 	return s.conn.Close()
 }
 
+// Ping verifies live Redis connectivity for readiness/health checks.
+func (s storageRedis) Ping() error {
+	ctx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
+	defer cancel()
+	return s.conn.Ping(ctx).Err()
+}
+
 func (s storageRedis) Count() (n int64, err error) {
 	var cursor uint64
 

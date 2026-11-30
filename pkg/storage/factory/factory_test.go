@@ -92,15 +92,16 @@ func TestCreateStorageEngineFactory(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, storeBadger)
 
-	// Memcached
-	storeMC, err := CreateStorageEngine("memcached://127.0.0.1:11211")
+	// Memcached (including comma-separated multi-host cluster URIs)
+	storeMC, err := CreateStorageEngine("memcached://127.0.0.1:11211,127.0.0.1:11212")
 	require.NoError(t, err)
 	assert.NotNil(t, storeMC)
 
-	// Redis scheme (verify storageURL is passed directly without relying on REDIS_URL)
+	// Redis scheme with special characters and password passed through cleanly
 	t.Setenv("REDIS_URL", "")
 	redisStubURL := startPingableRedisStub(t)
-	storeRedis, err := CreateStorageEngine(redisStubURL)
+	redisWithAuth := strings.Replace(redisStubURL, "redis://", "redis://ots:p@ss%23word@", 1)
+	storeRedis, err := CreateStorageEngine(redisWithAuth)
 	require.NoError(t, err)
 	assert.NotNil(t, storeRedis)
 	if cl, ok := storeRedis.(interface{ Close() error }); ok {

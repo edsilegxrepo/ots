@@ -8,6 +8,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/edsilegxrepo/ots/pkg/client"
+	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
 func TestCLICreateAndFetchE2EAgainstLiveServer(t *testing.T) {
@@ -352,4 +354,20 @@ func TestCLIBurnRunEMultiReadSecret(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+}
+
+func TestMapExitCode(t *testing.T) {
+	assert.Equal(t, ExitSuccess, mapExitCode(nil))
+	assert.Equal(t, ExitGeneralError, mapExitCode(errors.New("unknown failure")))
+	assert.Equal(t, ExitInvalidArgs, mapExitCode(fmt.Errorf("wrapped: %w", client.ErrInvalidURL)))
+	assert.Equal(t, ExitInvalidArgs, mapExitCode(client.ErrAttachmentTypeNotAllowed))
+	assert.Equal(t, ExitNetworkError, mapExitCode(fmt.Errorf("wrapped: %w", client.ErrNetwork)))
+	assert.Equal(t, ExitSecretNotFound, mapExitCode(storage.ErrSecretNotFound))
+	assert.Equal(t, ExitSecretNotFound, mapExitCode(fmt.Errorf("wrapped: %w", client.ErrSecretNotFound)))
+	assert.Equal(t, ExitDecryptionFailed, mapExitCode(fmt.Errorf("wrapped: %w", client.ErrDecryptionFailed)))
+	assert.Equal(t, ExitAuthError, mapExitCode(client.ErrUnauthorized))
+	assert.Equal(t, ExitAuthError, mapExitCode(client.ErrForbidden))
+	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrRateLimited))
+	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrPayloadTooLarge))
+	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrStorageFull))
 }

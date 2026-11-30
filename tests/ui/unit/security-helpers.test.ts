@@ -82,4 +82,61 @@ describe("Frontend security helpers & Phase 1.5 fixes", () => {
     expect(preview.html()).not.toContain("<script");
     expect(preview.find("a").attributes("href")).toBe("#");
   });
+
+  it("handles malformed URI encoding and '=' inside cookies cleanly in i18n parser", async () => {
+    const { parseCookieString } = await import("../../../src/i18n");
+    const parsed = parseCookieString("bad=%ZZ; token=abc=def==; lang=fr");
+    expect(parsed.bad).toBe("%ZZ");
+    expect(parsed.token).toBe("abc=def==");
+    expect(parsed.lang).toBe("fr");
+  });
+
+  it("escapes HTML in Markdown sender notes and revokes blob URLs on unmount in SecretDisplay", async () => {
+    const origCreate = window.URL.createObjectURL;
+    const origRevoke = window.URL.revokeObjectURL;
+    const revoked: string[] = [];
+    window.URL.createObjectURL = () => "blob:mock-secret-url";
+    window.URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+
+    try {
+      const SecretDisplay = (await import("../../../src/components/secret-display.vue")).default;
+      const wrapper = mount(SecretDisplay, {
+        global: {
+          mocks: {
+            $t: (key: string) => key,
+          },
+          stubs: {
+            "app-burn-modal": true,
+            "app-burned-display": true,
+            "app-clipboard-button": true,
+            "app-qr-button": true,
+            FilesDisplay: true,
+            GrowArea: true,
+          },
+        },
+        props: {
+          secretId: "deadbeef",
+        },
+      });
+
+      await wrapper.setData({
+        secret: "revealed",
+        senderMessageFormat: "md",
+        senderNote: "**bold** <script>xss</script> <img src=x>",
+      });
+
+      const rendered = wrapper.find(".formatted-note-content").html();
+      expect(rendered).toContain("<strong>bold</strong>");
+      expect(rendered).not.toContain("<script>");
+      expect(rendered).not.toContain("<img");
+
+      wrapper.unmount();
+      expect(revoked).toContain("blob:mock-secret-url");
+    } finally {
+      window.URL.createObjectURL = origCreate;
+      window.URL.revokeObjectURL = origRevoke;
+    }
+  });
 });

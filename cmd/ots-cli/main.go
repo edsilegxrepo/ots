@@ -18,8 +18,8 @@ package main
 import (
 	"errors"
 	"os"
-	"strings"
 
+	"github.com/edsilegxrepo/ots/pkg/client"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
@@ -30,24 +30,43 @@ const (
 	ExitNetworkError     = 3
 	ExitSecretNotFound   = 4
 	ExitDecryptionFailed = 5
+	ExitAuthError        = 6
+	ExitQuotaError       = 7
 )
 
 var version = "dev"
 
+// mapExitCode maps typed client/storage errors to standardized diagnostic CLI exit codes (0..7).
+func mapExitCode(err error) int {
+	if err == nil {
+		return ExitSuccess
+	}
+
+	switch {
+	case errors.Is(err, storage.ErrSecretNotFound), errors.Is(err, client.ErrSecretNotFound):
+		return ExitSecretNotFound
+	case errors.Is(err, client.ErrDecryptionFailed):
+		return ExitDecryptionFailed
+	case errors.Is(err, client.ErrInvalidURL),
+		errors.Is(err, client.ErrAttachmentsDisabled),
+		errors.Is(err, client.ErrAttachmentsTooLarge),
+		errors.Is(err, client.ErrAttachmentTypeNotAllowed):
+		return ExitInvalidArgs
+	case errors.Is(err, client.ErrNetwork):
+		return ExitNetworkError
+	case errors.Is(err, client.ErrUnauthorized), errors.Is(err, client.ErrForbidden):
+		return ExitAuthError
+	case errors.Is(err, client.ErrRateLimited),
+		errors.Is(err, client.ErrPayloadTooLarge),
+		errors.Is(err, client.ErrStorageFull):
+		return ExitQuotaError
+	default:
+		return ExitGeneralError
+	}
+}
+
 func main() {
 	if err := rootCmd.Execute(); err != nil {
-		errStr := strings.ToLower(err.Error())
-		switch {
-		case errors.Is(err, storage.ErrSecretNotFound) || strings.Contains(errStr, "404") || strings.Contains(errStr, "not found"):
-			os.Exit(ExitSecretNotFound)
-		case strings.Contains(errStr, "decrypt") || strings.Contains(errStr, "password"):
-			os.Exit(ExitDecryptionFailed)
-		case strings.Contains(errStr, "argument") || strings.Contains(errStr, "url"):
-			os.Exit(ExitInvalidArgs)
-		case strings.Contains(errStr, "connection") || strings.Contains(errStr, "dial") || strings.Contains(errStr, "timeout"):
-			os.Exit(ExitNetworkError)
-		default:
-			os.Exit(ExitGeneralError)
-		}
+		os.Exit(mapExitCode(err))
 	}
 }

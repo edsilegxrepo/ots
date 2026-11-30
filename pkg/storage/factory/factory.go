@@ -32,33 +32,36 @@ import (
 
 // CreateStorageEngine instantiates a storage.Storage provider based on a connection URI scheme
 func CreateStorageEngine(storageURL string) (storage.Storage, error) {
-	if storageURL == "" || storageURL == "memory" || storageURL == "memory://" {
+	trimmed := strings.TrimSpace(storageURL)
+	if trimmed == "" || trimmed == "memory" || trimmed == "memory://" {
 		return memory.New(), nil
 	}
 
-	u, err := url.Parse(storageURL)
-	if err != nil {
-		if strings.HasPrefix(storageURL, "sqlite:") {
-			return sqlite.New(storageURL)
+	scheme := ""
+	if s, _, ok := strings.Cut(trimmed, "://"); ok {
+		scheme = strings.ToLower(s)
+	} else if s, _, ok := strings.Cut(trimmed, ":"); ok {
+		scheme = strings.ToLower(s)
+	} else {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid storage URL: %w", err)
 		}
-		if strings.HasPrefix(storageURL, "badger:") {
-			return badger.New(storageURL)
-		}
-		return nil, fmt.Errorf("invalid storage URL: %w", err)
+		scheme = strings.ToLower(u.Scheme)
 	}
 
-	switch u.Scheme {
+	switch scheme {
 	case "memory":
 		return memory.New(), nil
 	case "redis", "rediss":
-		return redis.New(storageURL)
+		return redis.New(trimmed)
 	case "memcached":
-		return memcached.New(storageURL)
+		return memcached.New(trimmed)
 	case "sqlite":
-		return sqlite.New(storageURL)
+		return sqlite.New(trimmed)
 	case "badger":
-		return badger.New(storageURL)
+		return badger.New(trimmed)
 	default:
-		return nil, fmt.Errorf("unsupported storage scheme: %s", u.Scheme)
+		return nil, fmt.Errorf("unsupported storage scheme: %s", scheme)
 	}
 }

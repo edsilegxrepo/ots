@@ -278,4 +278,39 @@ func TestLoadSettingsSuccessAndRequestFailure(t *testing.T) {
 
 	_, err = LoadSettings("http://127.0.0.1:0/unreachable")
 	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrNetwork)
+}
+
+func TestClientTypedErrors(t *testing.T) {
+	statusCases := []struct {
+		status int
+		want   error
+	}{
+		{http.StatusNotFound, ErrSecretNotFound},
+		{http.StatusUnauthorized, ErrUnauthorized},
+		{http.StatusForbidden, ErrForbidden},
+		{http.StatusTooManyRequests, ErrRateLimited},
+		{http.StatusRequestEntityTooLarge, ErrPayloadTooLarge},
+		{http.StatusInsufficientStorage, ErrStorageFull},
+	}
+
+	for _, tc := range statusCases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+		}))
+		_, _, err := Create(srv.URL, Secret{Secret: "hello"}, time.Minute)
+		srv.Close()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, tc.want)
+
+		var statusErr *HTTPStatusError
+		assert.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, tc.status, statusErr.StatusCode)
+	}
+
+	_, err := Fetch(":%invalid_url")
+	assert.ErrorIs(t, err, ErrInvalidURL)
+
+	_, err = FetchWithKey("http://localhost:3000/#secret123", "")
+	assert.ErrorIs(t, err, ErrDecryptionFailed)
 }

@@ -139,6 +139,14 @@ func (c *Customize) ApplyFixes() {
 		c.MaxSecretSize = defaultMaxSecretSize
 	}
 
+	if c.MaxAttachmentSizeTotal < 0 {
+		c.MaxAttachmentSizeTotal = 0
+	}
+
+	if c.MaxSecretReads < 0 {
+		c.MaxSecretReads = 0
+	}
+
 	if c.RateLimitCreate <= 0 {
 		c.RateLimitCreate = 30
 	}
@@ -156,6 +164,14 @@ func (c *Customize) ApplyFixes() {
 		}
 	}
 	c.ResolvedAcceptedExtensions = ExpandAcceptedFileTypes(c.AcceptedFileTypes, customGroups)
+
+	cleanedSubnets := make([]string, 0, len(c.MetricsAllowedSubnets))
+	for _, rawSubnet := range c.MetricsAllowedSubnets {
+		if trimmed := strings.TrimSpace(rawSubnet); trimmed != "" {
+			cleanedSubnets = append(cleanedSubnets, trimmed)
+		}
+	}
+	c.MetricsAllowedSubnets = cleanedSubnets
 
 	c.ResolvedTrustedCIDRs = nil
 	c.ResolvedTrustedIPs = nil

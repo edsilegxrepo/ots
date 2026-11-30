@@ -59,6 +59,9 @@ func (m *mockMemcachedClient) Delete(key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if _, ok := m.items[key]; !ok {
+		return memcache.ErrCacheMiss
+	}
 	delete(m.items, key)
 	return nil
 }
@@ -152,4 +155,35 @@ func TestMockMemcachedStorageLifecycle(t *testing.T) {
 	// Purge non-existent secret
 	_, err = store.Purge("missing-mc-id")
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	// TTL > 30 days converts to absolute Unix timestamp
+	idLong, err := store.Create([]byte("long_ttl"), 40*24*time.Hour, 1)
+	require.NoError(t, err)
+	rawItem, err := mock.Get(idLong)
+	require.NoError(t, err)
+	assert.Greater(t, int64(rawItem.Expiration), time.Now().Unix())
+	_, _, err = store.ReadAndDestroy(idLong)
+	require.NoError(t, err)
+
+	// Concurrent final-read race: Delete ErrCacheMiss ensures only one caller reads the secret
+	raceID, err := store.Create([]byte("one_time_only"), time.Hour, 1)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	var winners, misses int
+	var mu sync.Mutex
+	for range 8 {
+		wg.Go(func() {
+			_, _, readErr := store.ReadAndDestroy(raceID)
+			mu.Lock()
+			defer mu.Unlock()
+			if readErr == nil {
+				winners++
+			} else if readErr == storage.ErrSecretNotFound {
+				misses++
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, 1, winners)
+	assert.Equal(t, 7, misses)
 }

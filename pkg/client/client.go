@@ -132,7 +132,7 @@ func CreateRawWithOptsContext(ctx context.Context, instanceURL string, secret Se
 func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts, raw bool) (string, time.Time, error) {
 	u, err := url.Parse(instanceURL)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("parsing instance URL: %w", err)
+		return "", time.Time{}, fmt.Errorf("%w: parsing instance URL: %w", ErrInvalidURL, err)
 	}
 
 	pass, err := genPass()
@@ -186,7 +186,7 @@ func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts 
 
 	resp, err := HTTPClient.Do(req)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("executing request: %w", err)
+		return "", time.Time{}, fmt.Errorf("%w: executing request: %w", ErrNetwork, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck // possible leaked-fd, lib should not log, potential short-lived leak
 
@@ -197,9 +197,9 @@ func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts 
 		}
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("http error: status %d", resp.StatusCode)
+			return "", time.Time{}, newHTTPStatusError("http error: status", resp.StatusCode, "")
 		}
-		return "", time.Time{}, fmt.Errorf("http error: status %d: %s", resp.StatusCode, string(respBody))
+		return "", time.Time{}, newHTTPStatusError("http error: status", resp.StatusCode, string(respBody))
 	}
 
 	var res struct {
@@ -245,12 +245,12 @@ func FetchWithKey(secretURL, decryptionKey string) (s Secret, err error) {
 func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (s Secret, err error) {
 	u, err := url.Parse(secretURL)
 	if err != nil {
-		return s, fmt.Errorf("parsing secret URL: %w", err)
+		return s, fmt.Errorf("%w: parsing secret URL: %w", ErrInvalidURL, err)
 	}
 
 	fragment, err := url.QueryUnescape(u.Fragment)
 	if err != nil {
-		return s, fmt.Errorf("unescaping fragment: %w", err)
+		return s, fmt.Errorf("%w: unescaping fragment: %w", ErrInvalidURL, err)
 	}
 	fragmentParts := strings.SplitN(fragment, "|", 2)
 
@@ -260,25 +260,25 @@ func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (
 	}
 
 	if key == "" {
-		return s, fmt.Errorf("decryption key missing from URL fragment and parameter")
+		return s, fmt.Errorf("%w: decryption key missing from URL fragment and parameter", ErrDecryptionFailed)
 	}
 
 	fetchURL := u.JoinPath(strings.Join([]string{".", "api", "get", fragmentParts[0]}, "/")).String()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
 	if err != nil {
-		return s, fmt.Errorf("creating request: %w", err)
+		return s, fmt.Errorf("%w: creating request: %w", ErrInvalidURL, err)
 	}
 	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := HTTPClient.Do(req)
 	if err != nil {
-		return s, fmt.Errorf("executing request: %w", err)
+		return s, fmt.Errorf("%w: executing request: %w", ErrNetwork, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck // possible leaked-fd, lib should not log, potential short-lived leak
 
 	if resp.StatusCode != http.StatusOK {
-		return s, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		return s, newHTTPStatusError("unexpected HTTP status", resp.StatusCode, "")
 	}
 
 	var payload struct {
@@ -290,7 +290,7 @@ func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (
 	}
 
 	if err = s.read([]byte(payload.Secret), key); err != nil {
-		return s, fmt.Errorf("decoding secret: %w", err)
+		return s, fmt.Errorf("%w: decoding secret: %w", ErrDecryptionFailed, err)
 	}
 
 	return s, nil
@@ -352,17 +352,17 @@ func Burn(secretURL string) error {
 func BurnWithContext(ctx context.Context, secretURL string) error {
 	u, err := url.Parse(secretURL)
 	if err != nil {
-		return fmt.Errorf("parsing secret URL: %w", err)
+		return fmt.Errorf("%w: parsing secret URL: %w", ErrInvalidURL, err)
 	}
 
 	fragment, err := url.QueryUnescape(u.Fragment)
 	if err != nil {
-		return fmt.Errorf("unescaping fragment: %w", err)
+		return fmt.Errorf("%w: unescaping fragment: %w", ErrInvalidURL, err)
 	}
 
 	secretID := strings.SplitN(fragment, "|", 2)[0]
 	if secretID == "" {
-		return fmt.Errorf("invalid secret URL: missing secret ID")
+		return fmt.Errorf("%w: missing secret ID in secret URL", ErrInvalidURL)
 	}
 
 	u.Path = "/api/burn/" + secretID
@@ -370,18 +370,18 @@ func BurnWithContext(ctx context.Context, secretURL string) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("building request: %w", err)
+		return fmt.Errorf("%w: building request: %w", ErrInvalidURL, err)
 	}
 	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := HTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("sending request: %w", err)
+		return fmt.Errorf("%w: sending request: %w", ErrNetwork, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		return newHTTPStatusError("unexpected HTTP status", resp.StatusCode, "")
 	}
 
 	return nil

@@ -16,7 +16,7 @@
           {{ $t('text-message-received') }}
         </span>
       </div>
-      <div v-if="(secret || files.length > 0) && !burned" class="d-flex gap-2">
+      <div v-if="(secret !== null || files.length > 0 || senderNote) && !burned" class="d-flex gap-2">
         <button
           class="btn btn-sm btn-outline-primary shadow-sm"
           :disabled="isGeneratingBundle"
@@ -29,7 +29,7 @@
     </div>
     <app-burned-display v-if="burned" />
     <div v-else class="card-body">
-      <template v-if="!secret && files.length === 0">
+      <template v-if="secret === null && files.length === 0 && !senderNote">
         <!-- Safe: Trusted internal translation string from i18n.yaml -->
         <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
         <p v-html="$t('text-pre-reveal-hint')" />
@@ -180,7 +180,7 @@ import DOMPurify from "dompurify";
 import JSZip from "jszip";
 import { defineComponent } from "vue";
 import appCrypto from "../crypto.ts";
-import { sanitizeArchiveFilename } from "../helpers";
+import { escapeHTML, sanitizeArchiveFilename } from "../helpers";
 import OTSMeta from "../ots-meta";
 import appBurnModal from "./burn-modal.vue";
 import appBurnedDisplay from "./burned-display.vue";
@@ -188,6 +188,12 @@ import appClipboardButton from "./clipboard-button.vue";
 import FilesDisplay from "./fileDisplay.vue";
 import GrowArea from "./growarea.vue";
 import appQrButton from "./qr-button.vue";
+
+DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+	if ("target" in node && node.getAttribute("target") === "_blank") {
+		node.setAttribute("rel", "noopener noreferrer");
+	}
+});
 
 interface FileEntry {
 	buffer?: ArrayBuffer;
@@ -204,6 +210,7 @@ export default defineComponent({
 	data() {
 		return {
 			burned: false,
+			fetchedCiphertext: null as null | string,
 			files: [] as FileEntry[],
 			inputPassword: "",
 			isBurning: false,
@@ -234,12 +241,6 @@ export default defineComponent({
 		renderedFormattedMessage(): string {
 			if (!this.senderNote) return "";
 
-			DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-				if ("target" in node && node.getAttribute("target") === "_blank") {
-					node.setAttribute("rel", "noopener noreferrer");
-				}
-			});
-
 			const purifyOptions = {
 				ADD_ATTR: ["target"],
 				ALLOWED_ATTR: ["href", "title", "target", "rel", "class"],
@@ -257,7 +258,7 @@ export default defineComponent({
 			};
 
 			if (this.senderMessageFormat === "md") {
-				const convertedMD = this.senderNote
+				const convertedMD = escapeHTML(this.senderNote)
 					.replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
 					.replace(/\*(.*?)\*/g, "<em>$1</em>")
 					.replace(/`(.*?)`/g, "<code class='bg-body-tertiary px-1 rounded'>$1</code>")
@@ -281,32 +282,57 @@ export default defineComponent({
 	emits: ["error"],
 
 	methods: {
+		revokeAllBlobURLs(): void {
+			if (this.secretContentBlobURL) {
+				window.URL.revokeObjectURL(this.secretContentBlobURL);
+				this.secretContentBlobURL = null;
+			}
+			for (const f of this.files) {
+				if (f.url) {
+					window.URL.revokeObjectURL(f.url);
+				}
+			}
+		},
+
 		confirmBurnSecret(): void {
 			if (this.isBurning || !this.secretId) return;
 			this.isBurning = true;
 
 			fetch(`/api/burn/${this.secretId}`, { method: "POST" })
-				.then((resp) => resp.json())
+				.then((resp) => {
+					if (!resp.ok) {
+						throw new Error(`HTTP ${resp.status}`);
+					}
+					return resp.json();
+				})
 				.then((data) => {
 					if (data && data.success) {
+						this.revokeAllBlobURLs();
 						this.readsRemaining = 0;
 						this.secret = null;
+						this.fetchedCiphertext = null;
 						this.senderNote = "";
 						this.files = [];
 						this.showBurnModal = false;
 						this.burned = true;
+						return;
 					}
+					this.$emit("error", this.$t("alert-something-went-wrong"));
 				})
 				.catch((err) => {
 					console.error("Failed to burn secret:", err);
+					this.$emit("error", this.$t("alert-something-went-wrong"));
 				})
 				.finally(() => {
 					this.isBurning = false;
 				});
 		},
 
-		async computeSHA256(buffer: ArrayBuffer): Promise<string> {
-			const hashBuffer = await window.crypto.subtle.digest("SHA-256", buffer);
+		async computeSHA256(data: BufferSource): Promise<string> {
+			if (!window.crypto || !window.crypto.subtle) {
+				throw new Error("Web Crypto API is unavailable in this browser context");
+			}
+			const hashBuffer = await window.crypto.subtle.digest("SHA-256", data);
 			const bytes = new Uint8Array(hashBuffer);
 			let hex = "";
 			for (let i = 0; i < bytes.length; i++) {
@@ -365,7 +391,7 @@ export default defineComponent({
 				// 3. Compute hardware SHA-256 hashes IN PARALLEL via Web Crypto API
 				const hashResults = await Promise.all(
 					itemsToHash.map(async (item) => {
-						const hash = await this.computeSHA256(item.bytes.buffer);
+						const hash = await this.computeSHA256(item.bytes);
 						return `${hash}  ${item.name}`;
 					}),
 				);
@@ -404,68 +430,80 @@ export default defineComponent({
 			}
 		},
 
-		// requestSecret requests the encrypted secret from the backend
-		requestSecret(): void {
-			this.secretLoading = true;
-			const keyToUse = this.securePassword || this.inputPassword;
+		async decryptAndDisplay(ciphertext: string, keyToUse: string): Promise<void> {
+			const decrypted = await appCrypto.dec(ciphertext, keyToUse);
+			const meta = new OTSMeta(decrypted);
+			const fileEntries = await Promise.all(
+				meta.files.map(async (file) => {
+					const ab = await file.arrayBuffer();
+					const blobURL = window.URL.createObjectURL(
+						new Blob([ab], { type: file.type }),
+					);
+					return {
+						buffer: ab,
+						id: window.crypto.randomUUID(),
+						name: file.name,
+						size: ab.byteLength,
+						type: file.type,
+						url: blobURL,
+					};
+				}),
+			);
+
+			this.secret = meta.secret;
+			this.senderNote = meta.message;
+			this.senderMessageFormat = meta.messageFormat || "text";
+			this.files = fileEntries;
+			this.fetchedCiphertext = null;
 			window.history.replaceState({}, "", window.location.href.split("#")[0]);
-			fetch(`/api/get/${this.secretId}`)
-				.then((resp) => {
-					if (resp.status === 404) {
-						// Secret has already been consumed
-						this.$emit("error", this.$t("alert-secret-not-found"));
-						return;
-					}
-
-					if (resp.status !== 200) {
-						// Some other non-200: Something(tm) was wrong
-						this.$emit("error", this.$t("alert-something-went-wrong"));
-						return;
-					}
-
-					resp.json().then((data) => {
-						this.readsRemaining = data.reads_remaining || 0;
-						const secret = data.secret;
-						if (!keyToUse) {
-							this.secret = secret;
-							return;
-						}
-
-						appCrypto
-							.dec(secret, keyToUse)
-							.then((secret) => {
-								const meta = new OTSMeta(secret);
-								this.secret = meta.secret;
-								this.senderNote = meta.message;
-								this.senderMessageFormat = meta.messageFormat || "text";
-
-								meta.files.forEach((file) => {
-									file.arrayBuffer().then((ab) => {
-										const blobURL = window.URL.createObjectURL(
-											new Blob([ab], { type: file.type }),
-										);
-										this.files.push({
-											buffer: ab,
-											id: window.crypto.randomUUID(),
-											name: file.name,
-											size: ab.byteLength,
-											type: file.type,
-											url: blobURL,
-										});
-									});
-								});
-								this.secretLoading = false;
-							})
-							.catch(() =>
-								this.$emit("error", this.$t("alert-something-went-wrong")),
-							);
-					});
-				})
-				.catch(() => {
-					// Network error
-					this.$emit("error", this.$t("alert-something-went-wrong"));
-				});
 		},
+
+		// requestSecret requests the encrypted secret from the backend (or retries locally if already fetched)
+		async requestSecret(): Promise<void> {
+			this.secretLoading = true;
+			this.$emit("error", "");
+			const keyToUse = this.securePassword || this.inputPassword;
+
+			try {
+				if (this.fetchedCiphertext !== null) {
+					await this.decryptAndDisplay(this.fetchedCiphertext, keyToUse);
+					return;
+				}
+
+				const resp = await fetch(`/api/get/${this.secretId}`);
+				if (resp.status === 404) {
+					this.$emit("error", this.$t("alert-secret-not-found"));
+					return;
+				}
+
+				if (resp.status !== 200) {
+					this.$emit("error", this.$t("alert-something-went-wrong"));
+					return;
+				}
+
+				const data = await resp.json();
+				this.readsRemaining = data.reads_remaining || 0;
+				const ciphertext = data.secret;
+
+				if (!keyToUse) {
+					this.secret = ciphertext;
+					window.history.replaceState({}, "", window.location.href.split("#")[0]);
+					return;
+				}
+
+				// Retain fetchedCiphertext in memory until decryption succeeds so mistyped manual passphrases can retry
+				this.fetchedCiphertext = ciphertext;
+				await this.decryptAndDisplay(ciphertext, keyToUse);
+			} catch {
+				this.$emit("error", this.$t("alert-something-went-wrong"));
+			} finally {
+				this.secretLoading = false;
+			}
+		},
+	},
+
+	unmounted(): void {
+		this.revokeAllBlobURLs();
 	},
 
 	name: "AppSecretDisplay",
@@ -486,10 +524,13 @@ export default defineComponent({
 		secret(to) {
 			if (this.secretContentBlobURL) {
 				window.URL.revokeObjectURL(this.secretContentBlobURL);
+				this.secretContentBlobURL = null;
 			}
-			this.secretContentBlobURL = window.URL.createObjectURL(
-				new Blob([to], { type: "text/plain" }),
-			);
+			if (to !== null) {
+				this.secretContentBlobURL = window.URL.createObjectURL(
+					new Blob([to], { type: "text/plain" }),
+				);
+			}
 		},
 	},
 });

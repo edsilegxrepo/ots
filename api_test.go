@@ -13,10 +13,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/client"
 	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
+	"github.com/edsilegxrepo/ots/pkg/storage/sqlite"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 	"github.com/edsilegxrepo/ots/pkg/storage/factory"
 	"github.com/edsilegxrepo/ots/pkg/storage/memory"
@@ -155,16 +159,21 @@ func newTestAPI(t *testing.T) (*apiServer, storage.Storage) {
 
 	oldCfg := cfg
 	oldCust := cust
-	t.Cleanup(func() {
-		cfg = oldCfg
-		cust = oldCust
-	})
-
 	cfg.SecretExpiry = 3600
 	cust = customization.Customize{}
 
 	store := memory.New()
-	return newAPI(store, testCollector), store
+	api := newAPI(store, testCollector)
+	t.Cleanup(func() {
+		_ = api.Close()
+		if cl, ok := store.(io.Closer); ok {
+			_ = cl.Close()
+		}
+		cfg = oldCfg
+		cust = oldCust
+	})
+
+	return api, store
 }
 
 func TestHandleSettings(t *testing.T) {
@@ -1035,4 +1044,132 @@ func TestAPIExtendedErrorHandlingAndSettings(t *testing.T) {
 	wForm := httptest.NewRecorder()
 	api.handleCreate(wForm, formReq)
 	assert.Equal(t, http.StatusCreated, wForm.Code)
+}
+
+func TestStorageQuotaRaceAndReconciliation(t *testing.T) {
+	origMaxTotal := cust.MaxAttachmentSizeTotal
+	origRate := cust.RateLimitCreate
+	cust.MaxAttachmentSizeTotal = 100
+	cust.RateLimitCreate = 0
+	t.Cleanup(func() {
+		cust.MaxAttachmentSizeTotal = origMaxTotal
+		cust.RateLimitCreate = origRate
+	})
+
+	t.Run("Release Never Underflows Zero", func(t *testing.T) {
+		api, _ := newTestAPI(t)
+		api.storageBytes.Store(10)
+		api.releaseStorage(500)
+		assert.Equal(t, int64(0), api.storageBytes.Load())
+	})
+
+	t.Run("Concurrent Burst Respects MaxAttachmentSizeTotal Without TOCTOU", func(t *testing.T) {
+		api, _ := newTestAPI(t)
+		cust.MaxAttachmentSizeTotal = 100
+		cust.RateLimitCreate = 0
+		r := mux.NewRouter()
+		api.Register(r.PathPrefix("/api").Subrouter())
+
+		const workers = 16
+		var created atomic.Int32
+		var rejected atomic.Int32
+		var wg sync.WaitGroup
+
+		for range workers {
+			wg.Go(func() {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create/raw", strings.NewReader(strings.Repeat("A", 30)))
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, req)
+				switch w.Code {
+				case http.StatusCreated:
+					created.Add(1)
+				case http.StatusInsufficientStorage:
+					rejected.Add(1)
+				default:
+					t.Errorf("unexpected status code: %d", w.Code)
+				}
+			})
+		}
+		wg.Wait()
+
+		// 3 * 30 = 90 <= 100, 4th = 120 > 100
+		assert.Equal(t, int32(3), created.Load())
+		assert.Equal(t, int32(workers-3), rejected.Load())
+		assert.LessOrEqual(t, api.storageBytes.Load(), cust.MaxAttachmentSizeTotal)
+	})
+
+	t.Run("Cold Start Sync And TTL Expiration Reclaim Quota", func(t *testing.T) {
+		dbFile := t.TempDir() + "/quota.db"
+		store1, err := sqlite.New("sqlite://" + dbFile)
+		require.NoError(t, err)
+
+		_, err = store1.Create([]byte(strings.Repeat("B", 80)), time.Hour, 1)
+		require.NoError(t, err)
+		require.NoError(t, store1.Close())
+
+		store2, err := sqlite.New("sqlite://" + dbFile)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store2.Close() })
+
+		api := NewAPI(store2, testCollector)
+		assert.Equal(t, int64(80), api.storageBytes.Load())
+
+		// Expired entry created directly in backend should be reclaimed when quota is hit
+		memStore := api.store
+		_, err = memStore.Create([]byte(strings.Repeat("C", 15)), 50*time.Millisecond, 1)
+		require.NoError(t, err)
+		api.reconcileStorageBytes()
+
+		// Insert short-lived entry directly via API and verify 507 is avoided when expired entry is reclaimed
+		memAPI, mStore := newTestAPI(t)
+		cust.MaxAttachmentSizeTotal = 100
+		cust.RateLimitCreate = 0
+		_, err = mStore.Create([]byte(strings.Repeat("D", 90)), 50*time.Millisecond, 1)
+		require.NoError(t, err)
+		memAPI.reconcileStorageBytes()
+		assert.Equal(t, int64(90), memAPI.storageBytes.Load())
+
+		// Before expiry, 90+90=180 > 100 must return 507
+		reqBlocked := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create/raw", strings.NewReader(strings.Repeat("X", 90)))
+		wBlocked := httptest.NewRecorder()
+		memAPI.handleCreateRaw(wBlocked, reqBlocked)
+		assert.Equal(t, http.StatusInsufficientStorage, wBlocked.Code)
+
+		time.Sleep(80 * time.Millisecond)
+
+		// After expiry, reconcileStorageBytes reclaims the expired 90B so 90B succeeds cleanly!
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create/raw", strings.NewReader(strings.Repeat("E", 90)))
+		w := httptest.NewRecorder()
+		memAPI.handleCreateRaw(w, req)
+		assert.Equal(t, http.StatusCreated, w.Code)
+	})
+
+	// Verify /api/healthz and /api/isWritable surface storage Ping errors as 503
+	t.Run("Healthz And IsWritable Check Storage Ping", func(t *testing.T) {
+		dbPath := t.TempDir() + "/health.db"
+		sqlStore, err := sqlite.New("sqlite://" + dbPath)
+		require.NoError(t, err)
+		apiHealth := NewAPI(sqlStore, testCollector)
+		r := mux.NewRouter()
+		apiHealth.Register(r.PathPrefix("/api").Subrouter())
+
+		// Healthy initially
+		w1 := httptest.NewRecorder()
+		r.ServeHTTP(w1, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/healthz", nil))
+		assert.Equal(t, http.StatusOK, w1.Code)
+
+		w2 := httptest.NewRecorder()
+		r.ServeHTTP(w2, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/isWritable", nil))
+		assert.Equal(t, http.StatusNoContent, w2.Code)
+
+		// Unhealthy after DB Close
+		require.NoError(t, sqlStore.Close())
+		w3 := httptest.NewRecorder()
+		r.ServeHTTP(w3, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/healthz", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, w3.Code)
+
+		w4 := httptest.NewRecorder()
+		r.ServeHTTP(w4, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/isWritable", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, w4.Code)
+	})
 }

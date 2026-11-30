@@ -3,6 +3,30 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.3] - 2026-11-21
+
+### Fixed
+- **Lock-Free Local Auth Verification & Concurrent Reloads (`pkg/auth/local.go`):**
+  - Refactored `AuthenticateBasic` to reload on file mtime change, copy matching `UserRecord` (and cloned `Groups`) under `RLock`, and run Argon2id `VerifyPassword` completely lock-free, eliminating global login contention.
+  - Replaced fixed `.tmp` filename in `SaveUsers` with `os.CreateTemp`, explicit `0o600` permissions, and bounded retry backoff on transient Windows/POSIX rename and reload races.
+- **`storageBytes` Quota Drift, Underflow & TOCTOU (`api.go`, `pkg/storage/`):**
+  - Introduced atomic CAS `reserveStorage` / `releaseStorage` (clamped at `0`) via shared `reserveAndCreate`, plus optional `ByteSizeProvider` (`StorageBytes()`) across `memory`, `sqlite`, and `badger` for cold-start sync and automatic TTL expiration reclamation.
+- **Storage Backend Hardening, Readiness Checks & Factory (`pkg/storage/`, `api.go`):**
+  - Added cross-platform `ParseStorageURIPath` (`file://`, relative `./`, `/C:/...`, `C:\...`), multi-host `memcached://` and special-char `redis://` URI routing in `factory.CreateStorageEngine`, and wired `/api/healthz` and `/api/isWritable` to real `PingChecker` checks (`503` on failure).
+  - Hardened Memcached (`Delete` `ErrCacheMiss` final-read race check, `> 30` day Unix TTL conversion, `Close`/`Ping`), SQLite (pooled DSN PRAGMAs + `_txlock=immediate`, uniform `<= now` expiration across ticker/`Count`/`ReadAndDestroy`/`Purge`), BadgerDB (startup `initCount()`, `ErrConflict` retry loop, post-commit `countTracker`, `Purge` expiration check/decrement, `RunValueLogGC` drain loop), and Memory (`Close()`, expired `Count()`/`Purge()` checks).
+- **Graceful Server Lifecycle & Goroutine Cleanup (`main.go`, `ratelimit.go`):**
+  - Added `ipRateLimiter.Close()` and `APIServer.Close()`, refactored `main()` into `run() int` with `signal.NotifyContext` and `sync.WaitGroup.Go` cleanly stopping background tickers and closing storage engines (`io.Closer`) and `logFile` on exit/errors, and configured full `http.Server` timeouts (`ReadHeaderTimeout: 5s`, `ReadTimeout: 2m`, `WriteTimeout: 2m`, `IdleTimeout: 120s`, `MaxHeaderBytes: 1 MiB`).
+- **Frontend State, Blob Revocation & WebCrypto Guards (`src/`):**
+  - Ensured `createRunning`/`secretLoading` resets in `.finally()`, cached `fetchedCiphertext` and deferred `history.replaceState` for local dual-channel key retries, loaded attachment buffers via `Promise.all`, revoked blob URLs in `unmounted()`/`confirmBurnSecret()`, surfaced failed burn errors, guarded `window.crypto.subtle` and passed `Uint8Array` to `computeSHA256`, registered `DOMPurify.addHook` once at module init with Markdown HTML escaping, and guarded `decodeURIComponent` / `=` cookie parsing.
+
+### Added
+- **Typed Client Errors & Granular Exit Codes (`pkg/client/errors.go`, `cmd/ots-cli/main.go`, `main.go`):**
+  - Added typed sentinel errors (`ErrInvalidURL`, `ErrNetwork`, `ErrSecretNotFound`, `ErrUnauthorized`, `ErrForbidden`, `ErrRateLimited`, `ErrPayloadTooLarge`, `ErrStorageFull`) and `HTTPStatusError`, mapped `errors.Is` cleanly to CLI exit codes `0..7`, and routed server log-file I/O errors to `ExitFileIOError`.
+- **Cross-Platform OS & Container Hardening (`main.go`, `pkg/customization/`, `cmd_fetch.go`, `ci/packager.sh`):**
+  - Registered `.woff2` (`font/woff2`) MIME type for `FROM scratch` containers, switched `checkDirWritable` to `os.CreateTemp`, returned explicit `403 Forbidden` on unauthorized `/metrics` requests, clamped/trimmed `Customize` limits and `MetricsAllowedSubnets`, and updated `ci/packager.sh` to emit `.zip` archives for `windows/*` builds.
+
+---
+
 ## [v1.50.2] - 2026-11-20
 
 ### Security

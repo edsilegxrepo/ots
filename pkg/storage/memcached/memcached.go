@@ -31,8 +31,9 @@ import (
 )
 
 const (
-	defaultMemcachedTTLSeconds int32 = 86400 // Default 24h fallback TTL
-	maxCASRetries              int32 = 5     // Maximum Compare-And-Swap retry attempts
+	defaultMemcachedTTLSeconds int32 = 86400   // Default 24h fallback TTL
+	maxCASRetries              int32 = 5       // Maximum Compare-And-Swap retry attempts
+	memcachedMaxRelativeTTL    int64 = 2592000 // 30 days in seconds per Memcached protocol spec
 )
 
 type memcachedSecretEntry struct {
@@ -86,6 +87,19 @@ func NewWithClient(client MemcachedClient) *Storage {
 	}
 }
 
+// Close satisfies io.Closer for uniform server shutdown cleanup.
+func (*Storage) Close() error {
+	return nil
+}
+
+// Ping verifies connectivity to configured Memcached servers when supported by the underlying client.
+func (s *Storage) Ping() error {
+	if p, ok := s.client.(interface{ Ping() error }); ok {
+		return p.Ping()
+	}
+	return nil
+}
+
 // Count returns the estimated number of active secrets
 func (s *Storage) Count() (int64, error) {
 	c := s.countTracker.Load()
@@ -110,13 +124,20 @@ func (s *Storage) Create(payload []byte, expireIn time.Duration, reads int) (str
 		return "", fmt.Errorf("marshalling memcached entry: %w", err)
 	}
 
-	ttlSeconds := int32(expireIn.Seconds())
-	if ttlSeconds <= 0 {
-		ttlSeconds = defaultMemcachedTTLSeconds
+	var expiration int32
+	if expireIn <= 0 {
+		expiration = defaultMemcachedTTLSeconds
+	} else if ttlSec := int64(expireIn.Seconds()); ttlSec <= 0 {
+		expiration = 1
+	} else if ttlSec > memcachedMaxRelativeTTL {
+		// Per Memcached protocol, expirations > 30 days (2592000s) must be absolute Unix timestamps
+		expiration = int32(time.Now().Add(expireIn).Unix()) //#nosec:G115 // Memcached protocol uses 32-bit Expiration field
+	} else {
+		expiration = int32(ttlSec) //#nosec:G115 // Bounded <= 2592000s above
 	}
 
 	err = s.client.Set(&memcache.Item{
-		Expiration: ttlSeconds,
+		Expiration: expiration,
 		Key:        id,
 		Value:      data,
 	})
@@ -144,6 +165,9 @@ func (s *Storage) Purge(id string) ([]byte, error) {
 	}
 
 	if err := s.client.Delete(id); err != nil {
+		if errors.Is(err, memcache.ErrCacheMiss) {
+			return nil, storage.ErrSecretNotFound
+		}
 		return nil, fmt.Errorf("memcached delete purge: %w", err)
 	}
 
@@ -170,8 +194,13 @@ func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
 		entry.ReadsRemaining--
 
 		if entry.ReadsRemaining <= 0 {
-			// Delete key completely
-			_ = s.client.Delete(id)
+			// Delete atomically and check ErrCacheMiss to prevent concurrent final-read double retrieval
+			if err := s.client.Delete(id); err != nil {
+				if errors.Is(err, memcache.ErrCacheMiss) {
+					return nil, 0, storage.ErrSecretNotFound
+				}
+				return nil, 0, fmt.Errorf("deleting memcached key: %w", err)
+			}
 			s.countTracker.Add(-1)
 			return entry.Content, 0, nil
 		}

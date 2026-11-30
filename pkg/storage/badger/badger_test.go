@@ -106,11 +106,50 @@ func TestBadgerPurgeAndExpiredFallback(t *testing.T) {
 	_, err = store.Purge("non-existent-badger-id")
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 
-	// Test Expired Fallback in ReadAndDestroy
+	// Count decrements accurately on Purge
+	countID, err := store.Create([]byte("count_purge"), time.Hour, 1)
+	require.NoError(t, err)
+	c, err := store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), c)
+
+	_, err = store.Purge(countID)
+	require.NoError(t, err)
+	c, err = store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), c)
+
+	// Test Expired Fallback in ReadAndDestroy & Purge
 	expID, err := store.Create([]byte("expired_payload"), 1*time.Millisecond, 1)
 	require.NoError(t, err)
-	time.Sleep(5 * time.Millisecond)
+	expPurgeID, err := store.Create([]byte("expired_purge_payload"), 1*time.Millisecond, 1)
+	require.NoError(t, err)
+	time.Sleep(10 * time.Millisecond)
 
 	_, _, err = store.ReadAndDestroy(expID)
 	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	_, err = store.Purge(expPurgeID)
+	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+}
+
+func TestBadgerDiskRestartInitializesCount(t *testing.T) {
+	dir := t.TempDir()
+	s1, err := New("badger://" + dir)
+	require.NoError(t, err)
+
+	_, err = s1.Create([]byte("persisted_one"), time.Hour, 1)
+	require.NoError(t, err)
+	require.NoError(t, s1.Close())
+
+	s2, err := New("badger://" + dir)
+	require.NoError(t, err)
+	defer func() { _ = s2.Close() }()
+
+	c, err := s2.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), c)
+
+	bytesTotal, err := s2.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("persisted_one")), bytesTotal)
 }

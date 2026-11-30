@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"html/template"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -279,7 +280,10 @@ func TestDefaultCSP(t *testing.T) {
 
 func TestInitAppValidation(t *testing.T) {
 	t.Setenv("LOG_LEVEL", "invalid_level")
-	err := initApp()
+	lf, err := initApp()
+	if lf != nil {
+		_ = lf.Close()
+	}
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "parsing log-level")
 }
@@ -307,4 +311,32 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 	recTLS := httptest.NewRecorder()
 	mw.ServeHTTP(recTLS, req)
 	assert.Equal(t, "max-age=31536000; includeSubDomains", recTLS.Header().Get("Strict-Transport-Security"))
+}
+
+func TestMetricsSubnetForbiddenAndWoff2MIME(t *testing.T) {
+	require.NoError(t, mime.AddExtensionType(".woff2", "font/woff2"))
+	assert.Equal(t, "font/woff2", mime.TypeByExtension(".woff2"))
+
+	api, _ := newTestAPI(t)
+	cust.MetricsAllowedSubnets = []string{" 10.10.0.0/16 "}
+	cust.ApplyFixes()
+	assert.Equal(t, []string{"10.10.0.0/16"}, cust.MetricsAllowedSubnets)
+
+	hdl, exitCode, err := setupHTTPHandler(api)
+	require.NoError(t, err)
+	assert.Equal(t, ExitSuccess, exitCode)
+
+	// Disallowed client IP receives explicit 403 Forbidden (not 404 fallback)
+	reqDenied := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+	reqDenied.RemoteAddr = "192.0.2.50:12345"
+	recDenied := httptest.NewRecorder()
+	hdl.ServeHTTP(recDenied, reqDenied)
+	assert.Equal(t, http.StatusForbidden, recDenied.Code)
+
+	// Allowed client IP receives 200 OK
+	reqAllowed := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+	reqAllowed.RemoteAddr = "10.10.1.5:12345"
+	recAllowed := httptest.NewRecorder()
+	hdl.ServeHTTP(recAllowed, reqAllowed)
+	assert.Equal(t, http.StatusOK, recAllowed.Code)
 }

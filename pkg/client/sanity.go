@@ -89,21 +89,21 @@ func LoadSettings(instanceURL string) (c customization.Customize, err error) {
 func LoadSettingsWithContext(ctx context.Context, instanceURL string) (c customization.Customize, err error) {
 	u, err := url.Parse(instanceURL)
 	if err != nil {
-		return c, fmt.Errorf("parsing instance URL: %w", err)
+		return c, fmt.Errorf("%w: parsing instance URL: %w", ErrInvalidURL, err)
 	}
 
 	createURL := u.JoinPath(strings.Join([]string{".", "api", "settings"}, "/"))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, createURL.String(), nil)
 	if err != nil {
-		return c, fmt.Errorf("creating request: %w", err)
+		return c, fmt.Errorf("%w: creating request: %w", ErrInvalidURL, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := HTTPClient.Do(req)
 	if err != nil {
-		return c, fmt.Errorf("executing request: %w", err)
+		return c, fmt.Errorf("%w: executing request: %w", ErrNetwork, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck // possible leaked-fd, lib should not log, potential short-lived leak
 
@@ -114,9 +114,9 @@ func LoadSettingsWithContext(ctx context.Context, instanceURL string) (c customi
 	if resp.StatusCode != http.StatusOK {
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return c, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+			return c, newHTTPStatusError("unexpected HTTP status", resp.StatusCode, "")
 		}
-		return c, fmt.Errorf("unexpected HTTP status %d (%s)", resp.StatusCode, respBody)
+		return c, newHTTPStatusError("unexpected HTTP status", resp.StatusCode, fmt.Sprintf("(%s)", respBody))
 	}
 
 	if err = json.NewDecoder(resp.Body).Decode(&c); err != nil {

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -50,6 +51,7 @@ const (
 
 // APIServer encapsulates storage backends, rate limiting engines, atomic storage tracking, and Prometheus metrics.
 type APIServer struct {
+	byteSyncMu   sync.RWMutex
 	collector    *metrics.Collector
 	rateLimiter  *ipRateLimiter
 	store        storage.Storage
@@ -77,13 +79,95 @@ type apiRequest struct {
 	Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
 }
 
+// Close releases background API server resources such as the IP rate limiter ticker.
+func (a *APIServer) Close() error {
+	if a.rateLimiter != nil {
+		a.rateLimiter.Close()
+	}
+	return nil
+}
+
 // NewAPI initializes an APIServer instance with rate limiting, storage, and metric collection capabilities.
 func NewAPI(s storage.Storage, c *metrics.Collector) *APIServer {
-	return &APIServer{
+	a := &APIServer{
 		collector:   c,
 		rateLimiter: newIPRateLimiter(cust.RateLimitCreate, time.Minute),
 		store:       s,
 	}
+	a.reconcileStorageBytes()
+	return a
+}
+
+// reconcileStorageBytes resynchronizes storageBytes from backends that track live byte usage.
+func (a *APIServer) reconcileStorageBytes() {
+	bp, ok := a.store.(storage.ByteSizeProvider)
+	if !ok {
+		return
+	}
+	a.byteSyncMu.Lock()
+	defer a.byteSyncMu.Unlock()
+
+	if liveBytes, err := bp.StorageBytes(); err == nil {
+		a.storageBytes.Store(max(0, liveBytes))
+	}
+}
+
+// reserveStorage atomically reserves n bytes against MaxAttachmentSizeTotal via CAS.
+func (a *APIServer) reserveStorage(n int64) bool {
+	limit := cust.MaxAttachmentSizeTotal
+	for {
+		cur := a.storageBytes.Load()
+		next := cur + n
+		if limit > 0 && next > limit {
+			return false
+		}
+		if a.storageBytes.CompareAndSwap(cur, next) {
+			return true
+		}
+	}
+}
+
+// releaseStorage atomically releases n bytes while clamping at zero to prevent underflow.
+func (a *APIServer) releaseStorage(n int64) {
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := a.storageBytes.Load()
+		next := max(0, cur-n)
+		if a.storageBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// errStorageLimitReached is returned internally when instance storage quota is exceeded.
+var errStorageLimitReached = errors.New("total instance attachment storage limit reached")
+
+// reserveAndCreate atomically reserves storage quota, creates the secret, and rolls back on failure.
+func (a *APIServer) reserveAndCreate(payload []byte, expireIn time.Duration, reads int) (string, error) {
+	n := int64(len(payload))
+	a.byteSyncMu.RLock()
+	reserved := a.reserveStorage(n)
+	if !reserved && cust.MaxAttachmentSizeTotal > 0 {
+		a.byteSyncMu.RUnlock()
+		a.reconcileStorageBytes()
+		a.byteSyncMu.RLock()
+		reserved = a.reserveStorage(n)
+	}
+	if !reserved {
+		a.byteSyncMu.RUnlock()
+		return "", errStorageLimitReached
+	}
+
+	id, err := a.store.Create(payload, expireIn, reads)
+	if err != nil {
+		a.releaseStorage(n)
+		a.byteSyncMu.RUnlock()
+		return "", err
+	}
+	a.byteSyncMu.RUnlock()
+	return id, nil
 }
 
 //nolint:revive // Legacy internal helper constructor
@@ -97,9 +181,32 @@ func (a *APIServer) Register(r *mux.Router) {
 	r.HandleFunc("/create/raw", a.handleCreateRaw).Methods(http.MethodPost)
 	r.HandleFunc("/get/{id}", a.handleRead)
 	r.HandleFunc("/burn/{id}", a.handleBurn)
-	r.HandleFunc("/isWritable", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	r.HandleFunc("/isWritable", a.handleIsWritable)
 	r.HandleFunc("/settings", a.handleSettings).Methods(http.MethodGet)
-	r.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	r.HandleFunc("/healthz", a.handleHealthz)
+}
+
+func (a *apiServer) checkStorageReady() error {
+	if pc, ok := a.store.(storage.PingChecker); ok {
+		return pc.Ping()
+	}
+	return nil
+}
+
+func (a *apiServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	if err := a.checkStorageReady(); err != nil {
+		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage health check failed")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (a *apiServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
+	if err := a.checkStorageReady(); err != nil {
+		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage writability check failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // errorResponse logs the internal error details with a tracking UUID and returns a sanitized JSON error.
@@ -232,25 +339,19 @@ func (a *apiServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cust.MaxAttachmentSizeTotal > 0 {
-		currentBytes := a.storageBytes.Load()
-		if currentBytes+int64(len(secret)) > cust.MaxAttachmentSizeTotal {
-			a.collector.CountSecretCreateError(errorReasonSecretSize)
-			a.errorResponse(res, http.StatusInsufficientStorage, errors.New("total instance attachment storage limit reached"), "storage limit reached")
-			return
-		}
-	}
-
 	payloadBytes := []byte(secret)
 
-	id, err := a.store.Create(payloadBytes, time.Duration(expiry)*time.Second, requestedReads)
+	id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, requestedReads)
 	if err != nil {
+		if errors.Is(err, errStorageLimitReached) {
+			a.collector.CountSecretCreateError(errorReasonSecretSize)
+			a.errorResponse(res, http.StatusInsufficientStorage, err, "storage limit reached")
+			return
+		}
 		a.collector.CountSecretCreateError(errorReasonStorageError)
 		a.errorResponse(res, http.StatusInternalServerError, err, "creating secret")
 		return
 	}
-
-	a.storageBytes.Add(int64(len(payloadBytes)))
 
 	var expiresAt *time.Time
 	if expiry > 0 {
@@ -306,23 +407,18 @@ func (a *apiServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cust.MaxAttachmentSizeTotal > 0 {
-		currentBytes := a.storageBytes.Load()
-		if currentBytes+int64(len(payloadBytes)) > cust.MaxAttachmentSizeTotal {
+	id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, 1)
+	if err != nil {
+		if errors.Is(err, errStorageLimitReached) {
 			a.collector.CountSecretCreateError(errorReasonSecretSize)
-			a.errorResponse(res, http.StatusInsufficientStorage, errors.New("total instance attachment storage limit reached"), "storage limit reached")
+			a.errorResponse(res, http.StatusInsufficientStorage, err, "storage limit reached")
 			return
 		}
-	}
-
-	id, err := a.store.Create(payloadBytes, time.Duration(expiry)*time.Second, 1)
-	if err != nil {
 		a.collector.CountSecretCreateError(errorReasonStorageError)
 		a.errorResponse(res, http.StatusInternalServerError, err, "creating raw secret")
 		return
 	}
 
-	a.storageBytes.Add(int64(len(payloadBytes)))
 	a.collector.CountSecretCreated()
 
 	a.jsonResponse(res, http.StatusCreated, apiResponse{
@@ -340,8 +436,10 @@ func (a *apiServer) handleRead(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.byteSyncMu.RLock()
 	payloadBytes, readsRemaining, err := a.store.ReadAndDestroy(id)
 	if err != nil {
+		a.byteSyncMu.RUnlock()
 		status := http.StatusInternalServerError
 		if errors.Is(err, storage.ErrSecretNotFound) {
 			a.collector.CountSecretReadError(errorReasonSecretNotFound)
@@ -354,8 +452,9 @@ func (a *apiServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	}
 
 	if readsRemaining <= 0 {
-		a.storageBytes.Add(-int64(len(payloadBytes)))
+		a.releaseStorage(int64(len(payloadBytes)))
 	}
+	a.byteSyncMu.RUnlock()
 
 	a.collector.CountSecretRead()
 
@@ -395,8 +494,10 @@ func (a *apiServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.byteSyncMu.RLock()
 	payloadBytes, err := a.store.Purge(id)
 	if err != nil {
+		a.byteSyncMu.RUnlock()
 		if errors.Is(err, storage.ErrSecretNotFound) {
 			a.jsonResponse(res, http.StatusOK, apiResponse{
 				ReadsRemaining: 0,
@@ -409,8 +510,9 @@ func (a *apiServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(payloadBytes) > 0 {
-		a.storageBytes.Add(-int64(len(payloadBytes)))
+		a.releaseStorage(int64(len(payloadBytes)))
 	}
+	a.byteSyncMu.RUnlock()
 
 	a.jsonResponse(res, http.StatusOK, apiResponse{
 		ReadsRemaining: 0,

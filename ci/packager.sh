@@ -19,14 +19,25 @@ function compress_archive() {
   local archive_base="$2"
   local binary_name="$3"
 
+  if [[ "${target_os}" == "windows" ]]; then
+    if command -v zip &> /dev/null; then
+      zip -q "${archive_base}.zip" "${binary_name}"
+      return 0
+    elif command -v powershell &> /dev/null; then
+      powershell -NoProfile -Command "Compress-Archive -Path '${binary_name}' -DestinationPath '${archive_base}.zip' -Force"
+      return 0
+    else
+      log "ERR: No zip compression utility (zip/powershell) available for ${archive_base}"
+      return 1
+    fi
+  fi
+
   if command -v tar &> /dev/null; then
     tar -czf "${archive_base}.tgz" "${binary_name}"
   elif command -v zip &> /dev/null; then
     zip -q "${archive_base}.zip" "${binary_name}"
-  elif command -v powershell &> /dev/null; then
-    powershell -NoProfile -Command "Compress-Archive -Path '${binary_name}' -DestinationPath '${archive_base}.zip' -Force"
   else
-    log "ERR: No compression utility (tar/zip/powershell) available for ${archive_base}"
+    log "ERR: No compression utility (tar/zip) available for ${archive_base}"
     return 1
   fi
 }
