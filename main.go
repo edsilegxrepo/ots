@@ -50,8 +50,10 @@ const (
 	defaultLogFileMode = 0o644
 	ExitSuccess        = 0
 	ExitConfigError    = 2
-	ExitStorageError   = 3
-	ExitNetworkError   = 4
+	ExitNetworkError   = 3
+	ExitStorageError   = 4
+	ExitAuthError      = 5
+	ExitFileIOError    = 6
 )
 
 var (
@@ -228,7 +230,11 @@ func main() {
 		logrus.WithError(err).Error("frontend folder should contain index.html Go template")
 		os.Exit(ExitConfigError)
 	}
-	indexTpl = template.Must(template.New("index.html").Funcs(tplFuncs).Parse(string(source)))
+	indexTpl, err = template.New("index.html").Funcs(tplFuncs).Parse(string(source))
+	if err != nil {
+		logrus.WithError(err).Error("parsing index.html Go template")
+		os.Exit(ExitConfigError)
+	}
 
 	// Initialize storage
 	store, err := getStorageByType(cfg.StorageType)
@@ -238,7 +244,11 @@ func main() {
 	}
 	api := NewAPI(store, collector)
 
-	hdl := setupHTTPHandler(api)
+	hdl, exitCode, err := setupHTTPHandler(api)
+	if err != nil {
+		logrus.WithError(err).Error("configuring HTTP handler and IAM auth")
+		os.Exit(exitCode)
+	}
 
 	server := &http.Server{
 		Addr:              cfg.Listen,
@@ -301,7 +311,7 @@ func main() {
 	os.Exit(ExitSuccess)
 }
 
-func setupHTTPHandler(api *APIServer) http.Handler {
+func setupHTTPHandler(api *APIServer) (http.Handler, int, error) {
 	r := mux.NewRouter()
 
 	api.Register(r.PathPrefix("/api").Subrouter())
@@ -324,19 +334,25 @@ func setupHTTPHandler(api *APIServer) http.Handler {
 	if cfg.IAMConfigFile != "" {
 		iamData, err := os.ReadFile(cfg.IAMConfigFile)
 		if err != nil {
-			logrus.WithError(err).Fatalf("failed to read iam-config file '%s'", cfg.IAMConfigFile)
+			return nil, ExitConfigError, fmt.Errorf("reading iam-config file '%s': %w", cfg.IAMConfigFile, err)
 		}
 		iamCfg, err := auth.LoadIAMConfig(iamData)
 		if err != nil {
-			logrus.WithError(err).Fatalf("failed to parse iam-config YAML '%s'", cfg.IAMConfigFile)
+			return nil, ExitConfigError, fmt.Errorf("parsing iam-config YAML '%s': %w", cfg.IAMConfigFile, err)
 		}
-		localAuth, err := auth.NewLocalAuthenticator(iamCfg.UsersFilePath)
-		if err != nil {
-			logrus.WithError(err).Warnf("failed to load local users file '%s'", iamCfg.UsersFilePath)
+		var localAuth *auth.LocalAuthenticator
+		if iamCfg.Connector == "local" || iamCfg.UsersFilePath != "" {
+			localAuth, err = auth.NewLocalAuthenticator(iamCfg.UsersFilePath)
+			if err != nil && iamCfg.Connector == "local" {
+				return nil, ExitAuthError, fmt.Errorf("loading local users file '%s': %w", iamCfg.UsersFilePath, err)
+			}
+			if err != nil {
+				logrus.WithError(err).Warnf("failed to load local users file '%s'", iamCfg.UsersFilePath)
+			}
 		}
 		authMW, err := auth.NewAuthMiddleware(iamCfg, localAuth)
 		if err != nil {
-			logrus.WithError(err).Fatalf("failed to initialize IAM auth middleware")
+			return nil, ExitAuthError, fmt.Errorf("initializing IAM auth middleware: %w", err)
 		}
 		hdl = authMW.Handler(hdl)
 		logrus.WithFields(logrus.Fields{
@@ -351,7 +367,7 @@ func setupHTTPHandler(api *APIServer) http.Handler {
 		hdl = httpLoggerMiddleware(hdl)
 	}
 
-	return hdl
+	return hdl, ExitSuccess, nil
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {

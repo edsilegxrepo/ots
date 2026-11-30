@@ -192,7 +192,7 @@
                   v-if="selectedFormat === 'html'"
                   id="preview-tab1"
                   class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="fullLinkTemplate"
+                  v-html="sanitizePreviewHTML(fullLinkTemplate)"
                 />
                 <div class="d-flex justify-content-end gap-2">
                   <button
@@ -248,7 +248,7 @@
                   v-if="selectedFormat === 'html'"
                   id="preview-tab2"
                   class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="dualLinkTemplate"
+                  v-html="sanitizePreviewHTML(dualLinkTemplate)"
                 />
                 <div class="d-flex justify-content-end gap-2">
                   <button
@@ -304,7 +304,7 @@
                   v-if="selectedFormat === 'html'"
                   id="preview-tab3"
                   class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="dualKeyTemplate"
+                  v-html="sanitizePreviewHTML(dualKeyTemplate)"
                 />
                 <div class="d-flex justify-content-end gap-2">
                   <button
@@ -360,7 +360,7 @@
                   v-if="selectedFormat === 'html'"
                   id="preview-tab4"
                   class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="combinedChatTemplate"
+                  v-html="sanitizePreviewHTML(combinedChatTemplate)"
                 />
                 <div class="d-flex justify-content-end gap-2">
                   <button
@@ -409,7 +409,9 @@
 </template>
 
 <script lang="ts">
+import DOMPurify from 'dompurify'
 import { defineComponent } from 'vue'
+import { escapeHTML, sanitizeURL } from '../helpers'
 import AppClipboardButton from './clipboard-button.vue'
 
 export default defineComponent({
@@ -453,13 +455,18 @@ export default defineComponent({
       }
 
       if (this.selectedFormat === 'html') {
+        const safeID = escapeHTML(this.secretId)
+        const safeNote = escapeHTML(expNote)
+        const safeHref = escapeHTML(sanitizeURL(this.shortUrl))
+        const safeLabel = escapeHTML(this.shortUrl)
+        const safeKey = escapeHTML(this.securePassword)
         return `<div style="font-family: Arial, sans-serif; border: 1px solid #0dcaf0; border-radius: 6px; padding: 15px; background-color: #f8f9fa;">
-  <h4 style="color: #055160; margin-top: 0;">DUAL-CHANNEL SECURE DELIVERY NOTICE [${this.secretId}]</h4>
+  <h4 style="color: #055160; margin-top: 0;">DUAL-CHANNEL SECURE DELIVERY NOTICE [${safeID}]</h4>
   <div style="background-color: #e7f1ff; border-left: 4px solid #0dcaf0; padding: 8px; margin-bottom: 10px; font-size: 13px;">
-    <strong>NOTE:</strong> ${expNote}
+    <strong>NOTE:</strong> ${safeNote}
   </div>
-  <p style="margin-bottom: 5px;"><strong>Link (Channel 1):</strong> <a href="${this.shortUrl}">${this.shortUrl}</a></p>
-  <p style="margin-bottom: 10px;"><strong>Key (Channel 2):</strong> <code>${this.securePassword}</code></p>
+  <p style="margin-bottom: 5px;"><strong>Link (Channel 1):</strong> <a href="${safeHref}">${safeLabel}</a></p>
+  <p style="margin-bottom: 10px;"><strong>Key (Channel 2):</strong> <code>${safeKey}</code></p>
   <p style="font-size: 12px; color: #6c757d; margin: 0;">NOTICE: Opening the link decrypts and burns the secret immediately.</p>
 </div>`
       }
@@ -494,14 +501,17 @@ export default defineComponent({
       }
 
       if (this.selectedFormat === 'html') {
+        const safeID = escapeHTML(this.secretId)
+        const safeNote = escapeHTML(expNote)
+        const safeKey = escapeHTML(this.securePassword)
         return `<div style="font-family: Arial, sans-serif; border: 1px solid #ffc107; border-radius: 6px; padding: 15px; background-color: #fff3cd;">
-  <h3 style="color: #664d03; margin-top: 0;">DECRYPTION KEY TRANSMISSION (PART 2 OF 2) [${this.secretId}]</h3>
+  <h3 style="color: #664d03; margin-top: 0;">DECRYPTION KEY TRANSMISSION (PART 2 OF 2) [${safeID}]</h3>
   <div style="background-color: #fff8e1; border-left: 4px solid #ffc107; padding: 8px; margin: 10px 0; font-size: 13px;">
-    <strong>NOTE:</strong> ${expNote}
+    <strong>NOTE:</strong> ${safeNote}
   </div>
   <p>Here is your decryption key for the secret link sent via email:</p>
   <div style="background: #ffffff; border: 1px solid #ffe69c; padding: 10px; font-family: monospace; font-size: 14px; margin: 10px 0;">
-    <strong>DECRYPTION KEY:</strong><br>${this.securePassword}
+    <strong>DECRYPTION KEY:</strong><br>${safeKey}
   </div>
   <p style="font-size: 12px; color: #664d03;">INSTRUCTIONS: Paste this key when prompted after opening your secret link.</p>
 </div>`
@@ -534,15 +544,19 @@ export default defineComponent({
       }
 
       if (this.selectedFormat === 'html') {
+        const safeID = escapeHTML(this.secretId)
+        const safeNote = escapeHTML(expNote)
+        const safeHref = escapeHTML(sanitizeURL(this.shortUrl))
+        const safeLabel = escapeHTML(this.shortUrl)
         return `<div style="font-family: Arial, sans-serif; border: 1px solid #198754; border-radius: 6px; padding: 15px; background-color: #ffffff;">
-  <h3 style="color: #0f5132; margin-top: 0;">DUAL-CHANNEL SECRET TRANSMISSION (PART 1 OF 2) [${this.secretId}]</h3>
+  <h3 style="color: #0f5132; margin-top: 0;">DUAL-CHANNEL SECRET TRANSMISSION (PART 1 OF 2) [${safeID}]</h3>
   <div style="background-color: #e8f5e9; border-left: 4px solid #198754; padding: 8px; margin: 10px 0; font-size: 13px;">
-    <strong>NOTE:</strong> ${expNote}
+    <strong>NOTE:</strong> ${safeNote}
   </div>
   <p>A secure, encrypted one-time secret has been created for you. For enhanced security, the decryption key is delivered via a separate channel (SMS, Slack, or Teams).</p>
   <div style="background-color: #f8f9fa; border-left: 4px solid #198754; padding: 10px; margin: 10px 0; word-break: break-all;">
     <strong>SECRET LINK (Without Decryption Key):</strong><br>
-    <a href="${this.shortUrl}" style="color: #0d6efd;">${this.shortUrl}</a>
+    <a href="${safeHref}" style="color: #0d6efd;">${safeLabel}</a>
   </div>
   <p style="font-size: 13px; color: #6c757d;">
     <strong>INSTRUCTIONS:</strong><br>
@@ -594,15 +608,19 @@ export default defineComponent({
       }
 
       if (this.selectedFormat === 'html') {
+        const safeID = escapeHTML(this.secretId)
+        const safeNote = escapeHTML(expNote)
+        const safeHref = escapeHTML(sanitizeURL(this.secretUrl))
+        const safeLabel = escapeHTML(this.secretUrl)
         return `<div style="font-family: Arial, sans-serif; border: 1px solid #198754; border-radius: 6px; padding: 15px; background-color: #ffffff;">
-  <h3 style="color: #0f5132; margin-top: 0;">CONFIDENTIAL ONE-TIME SECRET [${this.secretId}]</h3>
+  <h3 style="color: #0f5132; margin-top: 0;">CONFIDENTIAL ONE-TIME SECRET [${safeID}]</h3>
   <div style="background-color: #e8f5e9; border-left: 4px solid #198754; padding: 8px; margin: 10px 0; font-size: 13px;">
-    <strong>NOTE:</strong> ${expNote}
+    <strong>NOTE:</strong> ${safeNote}
   </div>
   <p>A secure, encrypted one-time secret has been generated for you.</p>
   <div style="background-color: #f8f9fa; border-left: 4px solid #198754; padding: 10px; margin: 10px 0; word-break: break-all;">
     <strong>SECRET URL:</strong><br>
-    <a href="${this.secretUrl}" style="color: #0d6efd;">${this.secretUrl}</a>
+    <a href="${safeHref}" style="color: #0d6efd;">${safeLabel}</a>
   </div>
   <p style="font-size: 13px; color: #6c757d;">
     <strong>IMPORTANT INSTRUCTIONS:</strong><br>
@@ -633,6 +651,10 @@ export default defineComponent({
   },
 
   methods: {
+    sanitizePreviewHTML(html: string): string {
+      return DOMPurify.sanitize(html || '')
+    },
+
     async copyFormattedHTML(templateText: string): Promise<void> {
       let success = false
 

@@ -3,6 +3,7 @@ package redis
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 const (
 	redisDefaultPrefix = "io.ots.secret"
 	redisScanCount     = 10
+	redisPingTimeout   = 5 * time.Second
 )
 
 type (
@@ -41,30 +43,59 @@ end
 
 local secret = data
 local reads_remaining = 0
+local encoding = "raw"
 
 if string.sub(data, 1, 1) == "{" then
     local ok, secretObj = pcall(cjson.decode, data)
-    if ok and secretObj then
-        secret = secretObj.p or secretObj.secret
-        reads_remaining = (secretObj.reads_remaining or 1) - 1
+    if ok and type(secretObj) == "table" then
+        reads_remaining = (tonumber(secretObj.reads_remaining) or 1) - 1
+        if reads_remaining <= 0 then
+            redis.call("DEL", key)
+        else
+            secretObj.reads_remaining = reads_remaining
+            local pttl = redis.call("PTTL", key)
+            if pttl > 0 then
+                redis.call("SET", key, cjson.encode(secretObj), "PX", pttl)
+            else
+                redis.call("SET", key, cjson.encode(secretObj))
+            end
+        end
+
+        if type(secretObj.p) == "string" then
+            secret = secretObj.p
+            encoding = "b64"
+        elseif type(secretObj.secret) == "string" then
+            secret = secretObj.secret
+            encoding = "raw"
+        end
+        return { secret, reads_remaining, encoding }
     end
-if reads_remaining <= 0 then
-    redis.call("DEL", key)
-else
-    local secretObj = cjson.decode(data)
-    secretObj.reads_remaining = reads_remaining
-    local ttl = redis.call("TTL", key)
-    if ttl > 0 then
-        redis.call("SET", key, cjson.encode(secretObj), "EX", ttl)
-    else
-        redis.call("SET", key, cjson.encode(secretObj))
-    end
-return { secret, reads_remaining }
+end
+
+redis.call("DEL", key)
+return { secret, reads_remaining, encoding }
 `)
 
-// New returns a new Redis backed storage
-func New() (storage.Storage, error) {
-	if os.Getenv("REDIS_URL") == "" {
+var luaPurge = redis.NewScript(`
+local key = KEYS[1]
+local data = redis.call("GET", key)
+if not data then
+    return nil
+end
+redis.call("DEL", key)
+return data
+`)
+
+// New returns a new Redis backed storage using storageURL when provided or REDIS_URL fallback.
+func New(storageURL ...string) (storage.Storage, error) {
+	rawURL := ""
+	if len(storageURL) > 0 {
+		rawURL = strings.TrimSpace(storageURL[0])
+	}
+	if rawURL == "" {
+		rawURL = strings.TrimSpace(os.Getenv("REDIS_URL"))
+	}
+	if rawURL == "" {
 		return nil, fmt.Errorf("REDIS_URL environment variable not set")
 	}
 
@@ -73,16 +104,27 @@ func New() (storage.Storage, error) {
 	// with the new one
 	//		redis://<user>:<password>@<host>:<port>/<db_number>
 	// in order to maintain backwards compatibility
-	opt, err := redis.ParseURL(strings.Replace(os.Getenv("REDIS_URL"), "tcp://", "redis://", 1))
+	opt, err := redis.ParseURL(strings.Replace(rawURL, "tcp://", "redis://", 1))
 	if err != nil {
 		return nil, fmt.Errorf("parsing REDIS_URL: %w", err)
 	}
 
-	s := &storageRedis{
-		conn: redis.NewClient(opt),
+	conn := redis.NewClient(opt)
+	ctx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
+	defer cancel()
+	if err := conn.Ping(ctx).Err(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("pinging redis server: %w", err)
 	}
 
-	return s, nil
+	return &storageRedis{
+		conn: conn,
+	}, nil
+}
+
+// Close closes the underlying Redis client connection pool.
+func (s storageRedis) Close() error {
+	return s.conn.Close()
 }
 
 func (s storageRedis) Count() (n int64, err error) {
@@ -106,6 +148,9 @@ func (s storageRedis) Count() (n int64, err error) {
 }
 
 func (s storageRedis) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
+	if payload == nil {
+		payload = []byte{}
+	}
 	reads = storage.NormalizeReads(reads)
 	id := storage.GenerateUUID()
 	// #nosec G117 -- Storage engine payload serialization for encrypted zero-knowledge blob persistence
@@ -125,6 +170,17 @@ func (s storageRedis) Create(payload []byte, expireIn time.Duration, reads int) 
 	return id, nil
 }
 
+func decodeLuaString(v any) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case []byte:
+		return string(s)
+	default:
+		return ""
+	}
+}
+
 func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
 	res, err := luaReadAndDestroy.Run(context.Background(), s.conn, []string{s.redisKey(id)}).Result()
 	if err != nil {
@@ -139,12 +195,20 @@ func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
 		return nil, 0, storage.ErrSecretNotFound
 	}
 
+	rawSecret := decodeLuaString(arr[0])
+	encoding := "raw"
+	if len(arr) >= 3 {
+		encoding = decodeLuaString(arr[2])
+	}
+
 	var secBytes []byte
-	switch v := arr[0].(type) {
-	case string:
-		secBytes = []byte(v)
-	case []byte:
-		secBytes = v
+	if encoding == "b64" {
+		secBytes, err = base64.StdEncoding.DecodeString(rawSecret)
+		if err != nil {
+			return nil, 0, fmt.Errorf("decoding redis payload: %w", err)
+		}
+	} else {
+		secBytes = []byte(rawSecret)
 	}
 
 	readsRem, _ := arr[1].(int64)
@@ -161,22 +225,34 @@ func (storageRedis) redisKey(id string) string {
 	return strings.Join([]string{prefix, id}, ":")
 }
 
-// Purge immediately destroys a stored secret entry in Redis
+// Purge immediately and atomically destroys a stored secret entry in Redis
 func (s storageRedis) Purge(id string) ([]byte, error) {
-	val, err := s.conn.Get(context.Background(), s.redisKey(id)).Result()
+	val, err := luaPurge.Run(context.Background(), s.conn, []string{s.redisKey(id)}).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, storage.ErrSecretNotFound
 		}
-		return nil, fmt.Errorf("redis get purge: %w", err)
+		return nil, fmt.Errorf("purging redis key: %w", err)
 	}
 
-	_ = s.conn.Del(context.Background(), s.redisKey(id))
+	rawStr := decodeLuaString(val)
+	if rawStr == "" {
+		if _, ok := val.(string); !ok {
+			if _, okB := val.([]byte); !okB {
+				return nil, storage.ErrSecretNotFound
+			}
+		}
+	}
 
 	var payload redisPayload
-	if err := json.Unmarshal([]byte(val), &payload); err == nil {
-		return payload.Payload, nil
+	if err := json.Unmarshal([]byte(rawStr), &payload); err == nil {
+		if payload.Payload != nil {
+			return payload.Payload, nil
+		}
+		if payload.Secret != "" {
+			return []byte(payload.Secret), nil
+		}
 	}
 
-	return []byte(val), nil
+	return []byte(rawStr), nil
 }

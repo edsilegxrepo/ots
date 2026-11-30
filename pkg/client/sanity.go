@@ -29,9 +29,16 @@ var (
 
 // SanityCheck fetches the instance settings and validates the secret
 // against those settings (matching file size, disabled attachments,
-// allowed file types, ...)
+// allowed file types, ...).
 func SanityCheck(instanceURL string, secret Secret) error {
-	cust, err := LoadSettings(instanceURL)
+	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+	defer cancel()
+	return SanityCheckWithContext(ctx, instanceURL, secret)
+}
+
+// SanityCheckWithContext validates the secret against instance settings using the caller's context.
+func SanityCheckWithContext(ctx context.Context, instanceURL string, secret Secret) error {
+	cust, err := LoadSettingsWithContext(ctx, instanceURL)
 	if err != nil {
 		if errors.Is(err, errSettingsNotFound) {
 			// Sanity check is not possible when the API endpoint is not
@@ -73,14 +80,19 @@ func SanityCheck(instanceURL string, secret Secret) error {
 
 // LoadSettings fetches and returns the customization settings from an OTS instance.
 func LoadSettings(instanceURL string) (c customization.Customize, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+	defer cancel()
+	return LoadSettingsWithContext(ctx, instanceURL)
+}
+
+// LoadSettingsWithContext fetches the customization settings under the caller's context.
+func LoadSettingsWithContext(ctx context.Context, instanceURL string) (c customization.Customize, err error) {
 	u, err := url.Parse(instanceURL)
 	if err != nil {
 		return c, fmt.Errorf("parsing instance URL: %w", err)
 	}
 
 	createURL := u.JoinPath(strings.Join([]string{".", "api", "settings"}, "/"))
-	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
-	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, createURL.String(), nil)
 	if err != nil {

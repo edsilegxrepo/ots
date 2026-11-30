@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/edsilegxrepo/ots/pkg/auth"
@@ -172,26 +171,25 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 	fmt.Printf(" SUCCESS: User '%s' provisioned in %s\n", username, usersFile)
 	fmt.Printf("=========================================================================\n")
 	if provider == "local" && password != "" {
-		fmt.Printf(" Generated Password:  %s\n", password)
-		fmt.Printf("-------------------------------------------------------------------------\n")
-		fmt.Printf(" ONBOARDING MESSAGE TEMPLATE:\n")
-		fmt.Printf(" Hello %s,\n", username)
-		fmt.Printf(" Your OTS account has been created.\n")
-		fmt.Printf(" Username: %s\n", username)
-		fmt.Printf(" Password: %s\n", password)
-		fmt.Printf("-------------------------------------------------------------------------\n")
-
 		if createOTSLink {
 			onboardingText := fmt.Sprintf("Hello %s,\nYour OTS account has been created.\nUsername: %s\nPassword: %s", username, username, password)
 			secretURL, expiresAt, err := client.Create(otsURL, client.Secret{Secret: onboardingText}, 0)
 			if err != nil {
-				logrus.WithError(err).Warn("Failed to create OTS onboarding link")
-			} else {
-				fmt.Printf(" Single-Use OTS Secret Link Generated (Expires: %s):\n", expiresAt.Format(time.RFC3339))
-				fmt.Printf(" %s\n", secretURL)
-				fmt.Printf(" (Share this single-use link with %s. It burns after one read!)\n", username)
-				fmt.Printf("-------------------------------------------------------------------------\n")
+				return fmt.Errorf("creating OTS onboarding link: %w", err)
 			}
+			fmt.Printf(" Single-Use OTS Secret Link Generated (Expires: %s):\n", expiresAt.Format(time.RFC3339))
+			fmt.Printf(" %s\n", secretURL)
+			fmt.Printf(" (Share this single-use link with %s. It burns after one read!)\n", username)
+			fmt.Printf("-------------------------------------------------------------------------\n")
+		} else {
+			fmt.Printf(" Generated Password:  %s\n", password)
+			fmt.Printf("-------------------------------------------------------------------------\n")
+			fmt.Printf(" ONBOARDING MESSAGE TEMPLATE:\n")
+			fmt.Printf(" Hello %s,\n", username)
+			fmt.Printf(" Your OTS account has been created.\n")
+			fmt.Printf(" Username: %s\n", username)
+			fmt.Printf(" Password: %s\n", password)
+			fmt.Printf("-------------------------------------------------------------------------\n")
 		}
 	}
 

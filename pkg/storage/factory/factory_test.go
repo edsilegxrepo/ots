@@ -5,11 +5,74 @@
 package factory
 
 import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func startPingableRedisStub(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimSpace(line)
+					if !strings.HasPrefix(line, "*") {
+						continue
+					}
+					var count int
+					_, _ = fmt.Sscanf(line, "*%d", &count)
+					var cmd string
+					for i := 0; i < count; i++ {
+						lenLine, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						var argLen int
+						_, _ = fmt.Sscanf(strings.TrimSpace(lenLine), "$%d", &argLen)
+						buf := make([]byte, argLen+2)
+						if _, err := io.ReadFull(r, buf); err != nil {
+							return
+						}
+						if i == 0 {
+							cmd = strings.ToUpper(string(buf[:argLen]))
+						}
+					}
+					switch cmd {
+					case "HELLO":
+						_, _ = c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
+					case "PING":
+						_, _ = c.Write([]byte("+PONG\r\n"))
+					default:
+						_, _ = c.Write([]byte("+OK\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	return "redis://" + l.Addr().String() + "/0"
+}
 
 func TestCreateStorageEngineFactory(t *testing.T) {
 	// Empty & Memory defaults
@@ -34,11 +97,19 @@ func TestCreateStorageEngineFactory(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, storeMC)
 
-	// Redis scheme
-	t.Setenv("REDIS_URL", "redis://127.0.0.1:6379")
-	storeRedis, err := CreateStorageEngine("redis://127.0.0.1:6379")
+	// Redis scheme (verify storageURL is passed directly without relying on REDIS_URL)
+	t.Setenv("REDIS_URL", "")
+	redisStubURL := startPingableRedisStub(t)
+	storeRedis, err := CreateStorageEngine(redisStubURL)
 	require.NoError(t, err)
 	assert.NotNil(t, storeRedis)
+	if cl, ok := storeRedis.(interface{ Close() error }); ok {
+		_ = cl.Close()
+	}
+
+	// Unreachable Redis should fail startup Ping()
+	_, err = CreateStorageEngine("redis://127.0.0.1:1/0")
+	require.Error(t, err)
 
 	// Prefix error path handling for sqlite and badger
 	storePrefSQLite, err := CreateStorageEngine("sqlite::memory:")

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,28 +28,50 @@ var fetchCmd = &cobra.Command{
 
 func init() {
 	fetchCmd.Flags().String("file-dir", ".", "Where to put files attached to the secret")
+	registerHTTPAuthFlags(fetchCmd)
 	rootCmd.AddCommand(fetchCmd)
 }
 
-func assembleDownloadFileName(dir, filename string, iteration int) string {
-	fileNameFragments := strings.SplitN(filepath.Base(filename), ".", 2)
+func sanitizeAttachmentBaseName(filename string) (string, error) {
+	if strings.ContainsRune(filename, '\x00') {
+		return "", fmt.Errorf("invalid attachment name %q", filename)
+	}
+
+	// Normalize Windows backslashes so traversal components are stripped on all OSes
+	normalized := strings.ReplaceAll(filename, `\`, "/")
+	base := path.Base(normalized)
+
+	// Strip leading Windows drive prefix (e.g. "C:file.txt")
+	if len(base) >= 2 && base[1] == ':' && ((base[0] >= 'A' && base[0] <= 'Z') || (base[0] >= 'a' && base[0] <= 'z')) {
+		base = base[2:]
+	}
+
+	if slices.Contains([]string{"", ".", "..", "/", `\`}, base) {
+		return "", fmt.Errorf("invalid attachment name %q", filename)
+	}
+
+	return base, nil
+}
+
+func assembleDownloadFileName(baseName string, iteration int) string {
+	fileNameFragments := strings.SplitN(baseName, ".", 2)
 
 	switch {
 	case iteration == 0 && len(fileNameFragments) == 1:
 		// We are in initial iteration and have no file extension
-		return filepath.Join(dir, fileNameFragments[0])
+		return fileNameFragments[0]
 
 	case iteration == 0:
 		// Initial iteration, extension is present
-		return filepath.Join(dir, strings.Join(fileNameFragments, "."))
+		return strings.Join(fileNameFragments, ".")
 
 	case len(fileNameFragments) == 1:
 		// Later iteration and no extension
-		return filepath.Join(dir, fmt.Sprintf("%s (%d)", fileNameFragments[0], iteration))
+		return fmt.Sprintf("%s (%d)", fileNameFragments[0], iteration)
 
 	default:
 		// Later iteration, extension is present
-		return filepath.Join(dir, fmt.Sprintf("%s (%d).%s", fileNameFragments[0], iteration, fileNameFragments[1]))
+		return fmt.Sprintf("%s (%d).%s", fileNameFragments[0], iteration, fileNameFragments[1])
 	}
 }
 
@@ -65,6 +88,12 @@ func checkDirWritable(dir string) error {
 func fetchRunE(cmd *cobra.Command, args []string) error {
 	cmd.SilenceUsage = true
 
+	if httpClient, err := constructHTTPClient(cmd); err != nil {
+		return fmt.Errorf("constructing HTTP client: %w", err)
+	} else {
+		client.HTTPClient = httpClient
+	}
+
 	fileDir, err := cmd.Flags().GetString("file-dir")
 	if err != nil {
 		return fmt.Errorf("getting file-dir parameter: %w", err)
@@ -78,11 +107,15 @@ func fetchRunE(cmd *cobra.Command, args []string) error {
 	logrus.Info("fetching secret...")
 	secret, err := client.Fetch(args[0])
 	if err != nil {
-		return fmt.Errorf("fetching secret")
+		return fmt.Errorf("fetching secret: %w", err)
 	}
 
 	for _, f := range secret.Attachments {
-		logrus.WithField("file", f.Name).Info("storing file...")
+		baseName, nameErr := sanitizeAttachmentBaseName(f.Name)
+		if nameErr != nil {
+			baseName = "<invalid>"
+		}
+		logrus.WithField("file", baseName).Info("storing file...")
 		if err = storeAttachment(fileDir, f); err != nil {
 			return fmt.Errorf("saving file to disk: %w", err)
 		}
@@ -93,36 +126,37 @@ func fetchRunE(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func storeAttachment(dir string, f client.SecretAttachment) (err error) {
-	// First lets find a free file name to save the file as
-	var (
-		i         int
-		storeName string
-	)
-
-	if slices.Contains([]string{"", ".", "/", `\`}, filepath.Base(f.Name)) {
-		// These "filenames" makes no sense and could cause trouble when storing
-		return fmt.Errorf("invalid attachment name %q", f.Name)
+func storeAttachment(dir string, f client.SecretAttachment) error {
+	baseName, err := sanitizeAttachmentBaseName(f.Name)
+	if err != nil {
+		return err
 	}
 
-	for {
-		storeName = assembleDownloadFileName(dir, f.Name, i)
-		if _, err = os.Stat(storeName); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				break
-			}
+	// Confine all attachment writes within dir using OS-enforced root opening
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("opening target directory: %w", err)
+	}
+	defer root.Close() //nolint:errcheck // Best-effort directory root cleanup
 
-			return fmt.Errorf("getting file stat: %w", err)
+	for i := 0; ; i++ {
+		candidate := assembleDownloadFileName(baseName, i)
+		file, err := root.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, storeFileMode)
+		if err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				continue
+			}
+			return fmt.Errorf("creating file %q: %w", candidate, err)
 		}
 
-		// No luck, file is taken, next round
-		i++
+		_, writeErr := file.Write(f.Content)
+		closeErr := file.Close()
+		if writeErr != nil {
+			return fmt.Errorf("writing file %q: %w", candidate, writeErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("closing file %q: %w", candidate, closeErr)
+		}
+		return nil
 	}
-
-	// So we finally found a filename we can use
-	if err := os.WriteFile(storeName, f.Content, storeFileMode); err != nil {
-		return fmt.Errorf("writing file: %w", err)
-	}
-
-	return nil
 }

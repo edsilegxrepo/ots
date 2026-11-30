@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
@@ -65,6 +67,7 @@ type apiResponse struct {
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	ReadsRemaining int        `json:"reads_remaining,omitempty"`
 	Secret         string     `json:"secret,omitempty"` //#nosec:G117 // This application works with secrets
+	SecretEncoding string     `json:"secret_encoding,omitempty"`
 	SecretID       string     `json:"secret_id,omitempty"`
 }
 
@@ -141,15 +144,22 @@ func (a *apiServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	maxSecretBytes := int64(64 * 1024 * 1024)
+	if cust.MaxSecretSize > 0 {
+		maxSecretBytes = cust.MaxSecretSize
+	}
+	// Cap raw request body tightly to prevent unbounded JSON/form memory exhaustion while allowing envelope overhead.
+	const envelopeOverheadBytes = 1 << 20 // 1 MiB for JSON/form keys & framing
+	r.Body = http.MaxBytesReader(res, r.Body, maxSecretBytes+envelopeOverheadBytes)
+
 	requestedReads := 1
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		tmp := apiRequest{}
 		if err := json.NewDecoder(r.Body).Decode(&tmp); err != nil {
-			if _, ok := err.(*http.MaxBytesError); ok {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
 				a.collector.CountSecretCreateError(errorReasonSecretSize)
-				// We don't do an error response here as the MaxBytesReader
-				// automatically cuts the ResponseWriter and we simply cannot
-				// answer them.
+				a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "request body exceeds maximum allowed size")
 				return
 			}
 
@@ -162,6 +172,17 @@ func (a *apiServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 			requestedReads = tmp.Reads
 		}
 	} else {
+		if err := r.ParseForm(); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				a.collector.CountSecretCreateError(errorReasonSecretSize)
+				a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "request body exceeds maximum allowed size")
+				return
+			}
+			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+			a.errorResponse(res, http.StatusBadRequest, err, "parsing form request body")
+			return
+		}
 		secret = r.FormValue("secret")
 		if r.FormValue("reads") != "" {
 			if parsed, parseErr := strconv.Atoi(r.FormValue("reads")); parseErr == nil && parsed > 1 {
@@ -268,15 +289,20 @@ func (a *apiServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(res, r.Body, maxReadSize)
 	payloadBytes, err := io.ReadAll(r.Body)
-	if err != nil || len(payloadBytes) == 0 {
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.collector.CountSecretCreateError(errorReasonSecretSize)
+			a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "raw payload exceeds maximum allowed size")
+			return
+		}
 		a.collector.CountSecretCreateError(errorReasonSecretMissing)
-		a.errorResponse(res, http.StatusBadRequest, errors.New("raw payload missing or unreadable"), "")
+		a.errorResponse(res, http.StatusBadRequest, err, "reading raw payload")
 		return
 	}
-
-	if cust.MaxSecretSize > 0 && int64(len(payloadBytes)) > cust.MaxSecretSize {
-		a.collector.CountSecretCreateError(errorReasonSecretSize)
-		a.errorResponse(res, http.StatusBadRequest, errors.New("secret size exceeds maximum"), "")
+	if len(payloadBytes) == 0 {
+		a.collector.CountSecretCreateError(errorReasonSecretMissing)
+		a.errorResponse(res, http.StatusBadRequest, errors.New("raw payload missing or empty"), "")
 		return
 	}
 
@@ -332,11 +358,32 @@ func (a *apiServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	}
 
 	a.collector.CountSecretRead()
-	a.jsonResponse(res, http.StatusOK, apiResponse{
+
+	// Allow loss-free binary retrieval via Accept: application/octet-stream, and encode non-UTF-8
+	// binary blobs safely via Base64 in JSON responses to prevent \uFFFD replacement corruption.
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Accept")), "application/octet-stream") {
+		res.Header().Set("Content-Type", "application/octet-stream")
+		res.Header().Set("Cache-Control", "no-store, max-age=0")
+		res.Header().Set("X-Reads-Remaining", strconv.Itoa(readsRemaining))
+		res.WriteHeader(http.StatusOK)
+		if _, writeErr := res.Write(payloadBytes); writeErr != nil {
+			logrus.WithError(writeErr).Error("writing raw binary secret response")
+		}
+		return
+	}
+
+	resp := apiResponse{
 		ReadsRemaining: readsRemaining,
 		Success:        true,
-		Secret:         string(payloadBytes),
-	})
+	}
+	if utf8.Valid(payloadBytes) {
+		resp.Secret = string(payloadBytes)
+	} else {
+		resp.Secret = base64.StdEncoding.EncodeToString(payloadBytes)
+		resp.SecretEncoding = "base64"
+	}
+
+	a.jsonResponse(res, http.StatusOK, resp)
 }
 
 // handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
@@ -378,13 +425,18 @@ func (a *apiServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
 
 // jsonResponse helper writes JSON encoded responses with no-store cache headers.
 func (*apiServer) jsonResponse(res http.ResponseWriter, status int, response any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		logrus.WithError(err).Error("encoding JSON response")
+		http.Error(res, `{"error":"could not encode response"}`, http.StatusInternalServerError)
+		return
+	}
+
 	res.Header().Set("Content-Type", "application/json")
 	res.Header().Set("Cache-Control", "no-store, max-age=0")
 	res.WriteHeader(status)
-
-	if err := json.NewEncoder(res).Encode(response); err != nil {
-		logrus.WithError(err).Error("encoding JSON response")
-		http.Error(res, `{"error":"could not encode response"}`, http.StatusInternalServerError)
+	if _, err := buf.WriteTo(res); err != nil {
+		logrus.WithError(err).Error("writing JSON response")
 	}
 }
 

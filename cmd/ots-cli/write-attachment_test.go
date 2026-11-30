@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,8 +35,8 @@ func TestStoreAttachmentCollision(t *testing.T) {
 func TestStoreAttachmentRejectsInvalidNames(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"", ".", "/", `\`} {
-		t.Run(name, func(t *testing.T) {
+	for _, name := range []string{"", ".", "..", "sub/..", "/", `\`, "C:", "bad\x00name.txt"} {
+		t.Run(fmt.Sprintf("%q", name), func(t *testing.T) {
 			t.Parallel()
 
 			err := storeAttachment(t.TempDir(), client.SecretAttachment{
@@ -73,12 +74,12 @@ func TestStoreAttachmentStripsPathComponents(t *testing.T) {
 		{
 			name:     "windows-relative-parent",
 			filename: `..\outside.txt`,
-			wantBase: filepath.Base(`..\outside.txt`),
+			wantBase: "outside.txt",
 		},
 		{
 			name:     "windows-absolute",
 			filename: `C:\Users\user\secret.txt`,
-			wantBase: filepath.Base(`C:\Users\user\secret.txt`),
+			wantBase: "secret.txt",
 		},
 	}
 

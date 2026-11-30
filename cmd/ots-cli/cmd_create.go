@@ -37,6 +37,11 @@ var createCmd = &cobra.Command{
 	RunE: createRunE,
 }
 
+func registerHTTPAuthFlags(cmd *cobra.Command) {
+	cmd.Flags().StringSliceP("header", "H", nil, "Headers to include in the request (i.e. 'Authorization: Token ...')")
+	cmd.Flags().StringP("user", "u", "", "Username / Password for basic auth, specified as 'user:pass'")
+}
+
 func init() {
 	defaultInstance := "http://127.0.0.1:3000/"
 	if inst := os.Getenv("OTS_INSTANCE"); inst != "" {
@@ -44,14 +49,13 @@ func init() {
 	}
 
 	createCmd.Flags().Duration("expire", 0, "When to expire the secret (0 to use server-default)")
-	createCmd.Flags().StringSliceP("header", "H", nil, "Headers to include in the request (i.e. 'Authorization: Token ...')")
 	createCmd.Flags().String("instance", defaultInstance, "Instance to create the secret with")
 	createCmd.Flags().StringSliceP("file", "f", nil, "File(s) to attach to the secret")
 	createCmd.Flags().StringP("note", "n", "", "Secret / note text content to encrypt")
 	createCmd.Flags().Bool("no-text", false, "Disable secret read (create a secret with only files)")
 	createCmd.Flags().IntP("reads", "r", 1, "Number of allowed views before secret is permanently destroyed")
 	createCmd.Flags().String("secret-from", "-", `File to read the secret content from ("-" for STDIN)`)
-	createCmd.Flags().StringP("user", "u", "", "Username / Password for basic auth, specified as 'user:pass'")
+	registerHTTPAuthFlags(createCmd)
 	rootCmd.AddCommand(createCmd)
 }
 

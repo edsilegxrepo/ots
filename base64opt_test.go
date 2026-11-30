@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,7 +69,59 @@ func TestRawBinaryStreamingEndpointE2E(t *testing.T) {
 	err = json.NewDecoder(getResp.Body).Decode(&readResp)
 	require.NoError(t, err)
 	assert.True(t, readResp.Success)
-	assert.NotEmpty(t, readResp.Secret)
+	assert.Equal(t, "base64", readResp.SecretEncoding)
+	decodedBytes, err := base64.StdEncoding.DecodeString(readResp.Secret)
+	require.NoError(t, err)
+	assert.Equal(t, binaryContent, decodedBytes)
+
+	// 3. Also verify lossless raw octet-stream retrieval via Accept: application/octet-stream
+	reqRaw2, err := http.NewRequestWithContext(t.Context(), http.MethodPost, testServer.URL+"/create/raw", bytes.NewReader(binaryContent))
+	require.NoError(t, err)
+	respRaw2, err := client.Do(reqRaw2)
+	require.NoError(t, err)
+	defer respRaw2.Body.Close()
+	require.Equal(t, http.StatusCreated, respRaw2.StatusCode)
+	var createResp2 apiResponse
+	require.NoError(t, json.NewDecoder(respRaw2.Body).Decode(&createResp2))
+
+	getOctetReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, testServer.URL+"/get/"+createResp2.SecretID, nil)
+	require.NoError(t, err)
+	getOctetReq.Header.Set("Accept", "application/octet-stream")
+	getOctetResp, err := client.Do(getOctetReq)
+	require.NoError(t, err)
+	defer getOctetResp.Body.Close()
+	require.Equal(t, http.StatusOK, getOctetResp.StatusCode)
+	octetBytes, err := io.ReadAll(getOctetResp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, binaryContent, octetBytes)
+}
+
+func TestCreateRequestMaxBytes413(t *testing.T) {
+	origMax := cust.MaxSecretSize
+	cust.MaxSecretSize = 64
+	defer func() { cust.MaxSecretSize = origMax }()
+
+	store := memory.New()
+	apiSrv := NewAPI(store, testCollector)
+	router := mux.NewRouter()
+	apiSrv.Register(router)
+
+	testServer := httptest.NewServer(router)
+	defer testServer.Close()
+
+	// Oversized JSON body (> 64 bytes + 1 MiB envelope) returns 413 Request Entity Too Large
+	oversizedJSON := `{"secret":"` + strings.Repeat("X", (1<<20)+128) + `"}`
+	respJSON, err := http.Post(testServer.URL+"/create", "application/json", strings.NewReader(oversizedJSON))
+	require.NoError(t, err)
+	defer respJSON.Body.Close()
+	assert.Equal(t, http.StatusRequestEntityTooLarge, respJSON.StatusCode)
+
+	// Oversized raw binary body (> 64 bytes) returns 413 Request Entity Too Large
+	oversizedRaw := bytes.Repeat([]byte{0x41}, 128)
+	respRaw, err := http.Post(testServer.URL+"/create/raw", "application/octet-stream", bytes.NewReader(oversizedRaw))
+	require.NoError(t, err)
+	defer respRaw.Body.Close()
+	assert.Equal(t, http.StatusRequestEntityTooLarge, respRaw.StatusCode)
 }
 
 func TestBinaryStorageNormalizationCrossBackends(t *testing.T) {

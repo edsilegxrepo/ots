@@ -61,5 +61,8 @@ func (t translation) GetErrorKeys(ref translation) (missing, extra, wrongType []
 
 func (t translation) ToJSON() (string, error) {
 	j, err := json.Marshal(t)
-	return strings.ReplaceAll(string(j), "'", "\\'"), fmt.Errorf("marshalling JSON: %w", err)
+	if err != nil {
+		return "", fmt.Errorf("marshalling JSON: %w", err)
+	}
+	return strings.ReplaceAll(string(j), "'", "\\'"), nil
 }

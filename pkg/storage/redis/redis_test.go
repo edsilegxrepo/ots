@@ -3,6 +3,7 @@ package redis
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ type mockRedisServer struct {
 	listener net.Listener
 	mu       sync.Mutex
 	kv       map[string]string
+	scripts  map[string]string
 	quit     chan struct{}
 }
 
@@ -33,6 +35,7 @@ func startMockRedisServer(t *testing.T) (*mockRedisServer, string) {
 	srv := &mockRedisServer{
 		listener: l,
 		kv:       make(map[string]string),
+		scripts:  make(map[string]string),
 		quit:     make(chan struct{}),
 	}
 
@@ -134,23 +137,54 @@ func (s *mockRedisServer) handleConn(conn net.Conn) {
 			}
 			_, _ = conn.Write([]byte(resp))
 		case "SCRIPT":
-			_, _ = conn.Write([]byte("$40\r\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4\r\n"))
+			if len(args) >= 3 && strings.EqualFold(args[1], "LOAD") {
+				if strings.Contains(args[2], "reads_remaining") {
+					_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaReadAndDestroy.Hash()), luaReadAndDestroy.Hash())
+				} else {
+					_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaPurge.Hash()), luaPurge.Hash())
+				}
+			} else {
+				_, _ = conn.Write([]byte("$40\r\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4\r\n"))
+			}
 		case "EVAL", "EVALSHA":
 			if len(args) >= 4 {
+				scriptID := args[1]
+				isPurge := scriptID == luaPurge.Hash() || (cmd == "EVAL" && !strings.Contains(scriptID, "reads_remaining"))
 				key := args[3]
-				if val, ok := s.kv[key]; ok {
-					delete(s.kv, key)
-					var p struct {
-						Payload []byte `json:"p"`
-					}
-					sec := val
-					if err := json.Unmarshal([]byte(val), &p); err == nil && len(p.Payload) > 0 {
-						sec = string(p.Payload)
-					}
-					resp := fmt.Sprintf("*2\r\n$%d\r\n%s\r\n:0\r\n", len(sec), sec)
-					_, _ = conn.Write([]byte(resp))
-				} else {
+				val, ok := s.kv[key]
+				if !ok {
 					_, _ = conn.Write([]byte("$-1\r\n"))
+				} else if isPurge {
+					delete(s.kv, key)
+					_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(val), val)
+				} else {
+					var p struct {
+						Payload        []byte `json:"p"`
+						Secret         string `json:"secret,omitempty"`
+						ReadsRemaining int    `json:"reads_remaining"`
+					}
+					if err := json.Unmarshal([]byte(val), &p); err == nil && (p.Payload != nil || p.Secret != "") {
+						rem := p.ReadsRemaining - 1
+						if rem <= 0 {
+							delete(s.kv, key)
+						} else {
+							p.ReadsRemaining = rem
+							updated, _ := json.Marshal(p)
+							s.kv[key] = string(updated)
+						}
+						enc := "raw"
+						sec := p.Secret
+						if p.Payload != nil {
+							sec = base64.StdEncoding.EncodeToString(p.Payload)
+							enc = "b64"
+						}
+						resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:%d\r\n$%d\r\n%s\r\n", len(sec), sec, rem, len(enc), enc)
+						_, _ = conn.Write([]byte(resp))
+					} else {
+						delete(s.kv, key)
+						resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:0\r\n$3\r\nraw\r\n", len(val), val)
+						_, _ = conn.Write([]byte(resp))
+					}
 				}
 			} else {
 				_, _ = conn.Write([]byte("$-1\r\n"))
@@ -176,6 +210,12 @@ func TestRedisStorageNewValidation(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, store)
 	assert.Contains(t, err.Error(), "parsing REDIS_URL")
+
+	// Test Ping failure on unreachable Redis server
+	store, err = New("redis://127.0.0.1:1/0")
+	require.Error(t, err)
+	assert.Nil(t, store)
+	assert.Contains(t, err.Error(), "pinging redis server")
 }
 
 func TestRedisKeyFormatting(t *testing.T) {
@@ -201,9 +241,25 @@ func TestRedisStorageFullLifecycle(t *testing.T) {
 	store, err := New()
 	require.NoError(t, err)
 	require.NotNil(t, store)
+	t.Cleanup(func() {
+		if cl, ok := store.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
 
-	// Create a secret
-	payload := []byte("confidential redis payload")
+	// Explicit URL parameter takes precedence over empty REDIS_URL
+	t.Setenv("REDIS_URL", "")
+	explicitStore, err := New(addr)
+	require.NoError(t, err)
+	require.NotNil(t, explicitStore)
+	t.Cleanup(func() {
+		if cl, ok := explicitStore.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
+
+	// Create a binary secret and verify exact byte-for-byte decoding (no base64 leakage)
+	payload := []byte("confidential redis payload\x00\xff\xfe")
 	id, err := store.Create(payload, time.Hour, 1)
 	require.NoError(t, err)
 	assert.NotEmpty(t, id)
@@ -216,22 +272,49 @@ func TestRedisStorageFullLifecycle(t *testing.T) {
 	// Read and destroy
 	retrieved, remaining, err := store.ReadAndDestroy(id)
 	require.NoError(t, err)
-	assert.Contains(t, string(retrieved), "confidential redis payload")
+	assert.Equal(t, payload, retrieved)
 	assert.Equal(t, 0, remaining)
 
 	// Reading destroyed secret returns ErrSecretNotFound
 	_, _, err = store.ReadAndDestroy(id)
 	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
 
-	// Create and Purge secret
-	pId, err := store.Create([]byte("purge payload"), time.Hour, 1)
+	// Multi-read lifecycle
+	multiPayload := []byte("multi-read secret")
+	multiID, err := explicitStore.Create(multiPayload, time.Hour, 3)
+	require.NoError(t, err)
+
+	r1, rem1, err := explicitStore.ReadAndDestroy(multiID)
+	require.NoError(t, err)
+	assert.Equal(t, multiPayload, r1)
+	assert.Equal(t, 2, rem1)
+
+	r2, rem2, err := explicitStore.ReadAndDestroy(multiID)
+	require.NoError(t, err)
+	assert.Equal(t, multiPayload, r2)
+	assert.Equal(t, 1, rem2)
+
+	r3, rem3, err := explicitStore.ReadAndDestroy(multiID)
+	require.NoError(t, err)
+	assert.Equal(t, multiPayload, r3)
+	assert.Equal(t, 0, rem3)
+
+	_, _, err = explicitStore.ReadAndDestroy(multiID)
+	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	// Create and atomically Purge secret
+	pPayload := []byte("purge payload\x01\x02")
+	pId, err := store.Create(pPayload, time.Hour, 2)
 	require.NoError(t, err)
 
 	purgedBytes, err := store.Purge(pId)
 	require.NoError(t, err)
-	assert.Contains(t, string(purgedBytes), "purge payload")
+	assert.Equal(t, pPayload, purgedBytes)
 
-	// Purging missing secret returns ErrSecretNotFound
+	// Purging already-purged or missing secret returns ErrSecretNotFound
+	_, err = store.Purge(pId)
+	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+
 	_, err = store.Purge("missing-id")
 	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
 }

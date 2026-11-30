@@ -76,7 +76,7 @@ func TestMustToJSON(t *testing.T) {
 	out, err := mustToJSON(map[string]any{"key": "value"})
 	require.NoError(t, err)
 
-	assert.JSONEq(t, `{"key":"value"}`, out)
+	assert.JSONEq(t, `{"key":"value"}`, string(out))
 }
 
 func TestMustToJSONError(t *testing.T) {

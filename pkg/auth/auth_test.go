@@ -147,6 +147,41 @@ func TestLocalArgon2idAuthenticator(t *testing.T) {
 	t.Run("Argon2id Verification Failures", func(t *testing.T) {
 		assert.False(t, VerifyPassword("any", "invalid_argon_string"))
 		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=3,p=2$invalid_b64_salt$invalid_b64_hash"))
+		// Bounded Argon2id parameter DoS / zero guards
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=0,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=4294967295,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=0,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=3,p=0$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+	})
+
+	t.Run("Empty Hash and Cross-Provider Bypass Prevention", func(t *testing.T) {
+		secDir := t.TempDir()
+		secFile := filepath.Join(secDir, "users_sec.yaml")
+		secAuth, err := NewLocalAuthenticator(secFile)
+		require.NoError(t, err)
+
+		require.NoError(t, secAuth.AddUser(UserRecord{
+			Username: "empty_hash_user",
+			Provider: "local",
+			Hash:     "",
+			Groups:   []string{"DevOps"},
+		}))
+		require.NoError(t, secAuth.AddUser(UserRecord{
+			Username: "sso_user",
+			Provider: "forwardauth",
+			Hash:     passHash,
+			Groups:   []string{"DevOps"},
+		}))
+
+		reqEmpty := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", nil)
+		reqEmpty.SetBasicAuth("empty_hash_user", "anything")
+		_, err = secAuth.AuthenticateBasic(reqEmpty)
+		require.ErrorIs(t, err, ErrInvalidCredentials)
+
+		reqSSO := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", nil)
+		reqSSO.SetBasicAuth("sso_user", "SuperSecret123!")
+		_, err = secAuth.AuthenticateBasic(reqSSO)
+		require.ErrorIs(t, err, ErrInvalidCredentials)
 	})
 }
 
@@ -156,12 +191,14 @@ func TestRBACEvaluator(t *testing.T) {
 		AllowedGroups: []string{"DevOps", "Security"},
 	}
 
-	rbac := NewRBACEvaluator(policy, []string{"/api/create"})
+	rbac := NewRBACEvaluator(policy, []string{"/api/create", "/api/burn", "/api/isWritable"})
 
 	t.Run("Endpoint Protection Check", func(t *testing.T) {
 		assert.True(t, rbac.IsProtectedEndpoint("/api/create"))
 		assert.True(t, rbac.IsProtectedEndpoint("/api/create/raw"), "/api/create/raw must be protected")
 		assert.True(t, rbac.IsProtectedEndpoint("/api/create/"), "trailing slash must be normalized")
+		assert.True(t, rbac.IsProtectedEndpoint("/api/burn/57a87bbd-fc58-4716-aa36-511d027a40aa"), "segment prefix must protect /api/burn/{id}")
+		assert.True(t, rbac.IsProtectedEndpoint("/api/isWritable"), "explicitly configured /api/isWritable must be protected")
 		assert.False(t, rbac.IsProtectedEndpoint("/secret"))
 		assert.False(t, rbac.IsProtectedEndpoint("/api/get/12345"))
 		assert.False(t, rbac.IsProtectedEndpoint("/api/healthz"))

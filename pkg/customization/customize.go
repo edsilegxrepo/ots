@@ -21,6 +21,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
@@ -90,6 +91,7 @@ func Load(filename string) (cust Customize, err error) {
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			logrus.Warn("customize file given but not found")
+			cust.ApplyFixes()
 			return cust, nil
 		}
 		return cust, fmt.Errorf("opening customize file: %w", err)
@@ -133,11 +135,11 @@ func (c *Customize) ApplyFixes() {
 		c.AppTitle = "OTS - One Time Secrets"
 	}
 
-	if c.MaxSecretSize == 0 {
+	if c.MaxSecretSize <= 0 {
 		c.MaxSecretSize = defaultMaxSecretSize
 	}
 
-	if c.RateLimitCreate == 0 {
+	if c.RateLimitCreate <= 0 {
 		c.RateLimitCreate = 30
 	}
 
@@ -157,7 +159,11 @@ func (c *Customize) ApplyFixes() {
 
 	c.ResolvedTrustedCIDRs = nil
 	c.ResolvedTrustedIPs = nil
-	for _, entry := range c.TrustedProxies {
+	for _, rawEntry := range c.TrustedProxies {
+		entry := strings.TrimSpace(rawEntry)
+		if entry == "" {
+			continue
+		}
 		_, cidr, err := net.ParseCIDR(entry)
 		if err == nil {
 			c.ResolvedTrustedCIDRs = append(c.ResolvedTrustedCIDRs, cidr)

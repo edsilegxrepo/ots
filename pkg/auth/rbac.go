@@ -83,17 +83,26 @@ func (r *RBACEvaluator) IsFeatureAllowed(user *UserIdentity, featureName string)
 func (r *RBACEvaluator) IsProtectedEndpoint(reqPath string) bool {
 	reqPath = cleanPath(reqPath)
 
-	// Redemption endpoints are strictly public & anonymous
-	if reqPath == "/secret" || strings.HasPrefix(reqPath, "/api/get/") || reqPath == "/api/healthz" || reqPath == "/api/isWritable" || reqPath == "/api/settings" {
+	// Redemption and public metadata endpoints remain strictly anonymous.
+	if reqPath == "/secret" || strings.HasPrefix(reqPath, "/api/get/") || reqPath == "/api/healthz" || reqPath == "/api/settings" {
 		return false
 	}
 
-	if r.protectedEndpoints[reqPath] {
-		return true
+	// Match configured endpoints by exact path or segment prefix (e.g. /api/burn protects /api/burn/{id}),
+	// allowing /api/isWritable to be protected when explicitly configured in protectedEndpoints.
+	for ep := range r.protectedEndpoints {
+		if reqPath == ep || (ep != "/" && strings.HasPrefix(reqPath, ep+"/")) {
+			return true
+		}
+	}
+
+	// Unlisted /api/isWritable stays public for UI compatibility when not configured in protectedEndpoints.
+	if reqPath == "/api/isWritable" {
+		return false
 	}
 
 	// Default protection for secret creation
-	if strings.HasPrefix(reqPath, "/api/create") {
+	if reqPath == "/api/create" || strings.HasPrefix(reqPath, "/api/create/") {
 		return true
 	}
 

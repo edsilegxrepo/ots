@@ -3,6 +3,40 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.2] - 2026-11-20
+
+### Security
+- **Auth & RBAC Hardening (`pkg/auth/`, `main.go`):**
+  - Enforced fail-closed checks in `AuthenticateBasic` rejecting empty password hashes and non-`local` provider accounts, and enforced strict connector isolation (`local` vs `forwardauth`).
+  - Bounded Argon2id `memory`, `iterations`, `parallelism`, salt, and hash decode parameters in `VerifyPassword` to prevent OOM/CPU DoS.
+  - Updated `RBACEvaluator.IsProtectedEndpoint` to use segment-prefix matching so `/api/burn/{id}` and `/api/isWritable` enforce RBAC rules accurately.
+  - Replaced fatal startup exits in `main.go` `setupHTTPHandler` with structured error returns mapped to dedicated exit codes (`ExitAuthError`, `ExitConfigError`, `ExitFileIOError`).
+- **Rate Limiter Proxy Spoofing Fix (`ratelimit.go`, `pkg/customization/`):**
+  - Disabled implicit proxy header trust when `trustedProxies` is empty, trimmed `TrustedProxies` entries, clamped negative customization limits, and implemented right-to-left `X-Forwarded-For` traversal with `net.ParseIP` validation on `X-Real-IP` / parsed client IPs.
+- **Request Body Size Enforcement & Binary Payload Integrity (`api.go`):**
+  - Enforced `http.MaxBytesReader` limits with HTTP `413` (`errorReasonSecretSize`) responses on both `handleCreate` and `handleCreateRaw`.
+  - Eliminated silent UTF-8 replacement corruption (`\uFFFD`) on non-UTF-8 raw binary secrets by encoding `SecretEncoding: "base64"` in JSON responses and supporting raw `Accept: application/octet-stream` retrieval.
+- **Frontend XSS, Safe URLs & Zip Slip Mitigations (`src/`, `tests/ui/unit/security-helpers.test.ts`):**
+  - Replaced `v-html="error"` in `src/app.vue` with safe text binding (`safeError`), filtered `footerLinks` with strict URL scheme checks (`http:`, `https:`, relative `/`), sanitized `customBannerHTML` in `src/components/create.vue` and HTML previews in `src/components/message-modal.vue` via `DOMPurify.sanitize` + `escapeHTML`, and sanitized attachment filenames in `src/components/secret-display.vue` `downloadBundle()` to block Zip Slip traversal and `SHA256SUMS` collisions.
+- **CLI Redaction & Path Confinement (`cmd/ots-cli/`):**
+  - Redacted `#id|key` URL fragments in `burn` logs, removed plaintext password STDOUT output when `--create-ots-link` is used in `user add`, and confined attachment writes inside `--file-dir` across both `/` and `\` separators via `os.OpenRoot` with `O_CREATE|O_EXCL|O_WRONLY` (`0o600`).
+
+### Fixed
+- **Redis Storage Lua & Atomic Purge (`pkg/storage/redis/`, `pkg/storage/factory/`):**
+  - Fixed missing `end` statements in `luaReadAndDestroy`, preserved sub-second `PTTL` expiry (`PX`) and exact binary/Base64 payload decoding, implemented atomic `luaPurge`, wired `storageURL` from `factory.CreateStorageEngine` into `redis.New(storageURL)` with `REDIS_URL` fallback, and added startup `Ping()` verification.
+- **Frontend Vue 3 `v-model` Reactivity (`src/components/growarea.vue`, `src/components/secret-display.vue`):**
+  - Migrated `GrowArea` from legacy `value`/`input` to Vue 3 `modelValue`/`update:modelValue`.
+- **CLI `burn` & `fetch` Core Flows (`cmd/ots-cli/cmd_burn.go`, `cmd/ots-cli/cmd_fetch.go`, `cmd/ots-cli/cmd_create.go`):**
+  - Switched `burnRunE` from `client.Fetch` to `client.Burn`, exposed shared `--user`/`--header` flags on `burn` and `fetch`, and preserved underlying error wrapping in `fetchRunE`.
+- **Test & Translation Build Unblocks (`pkg/tplfunc/`, `pkg/customization/`, `ci/translate/`):**
+  - Resolved broken compilation/assertions in `tplfunc_test.go`, `customize_test.go`, and `ci/translate/translation.go`, and increased default `pkg/client.RequestTimeout` from `5s` to `30s` with context-aware `E2E` timeouts.
+
+### Changed
+- **Go `1.27` Toolchain & Unbiased Client PRNG (`go.mod`, `docs/Dockerfile`, `pkg/client/`):**
+  - Synchronized all 6 Go modules (`pkg/customization`, `pkg/tplfunc`, `pkg/client`, `cmd/ots-cli`, `ci/translate`, and root) to `go 1.27` (`-toolchain=none`) with updated dependencies verified clean by `govulncheck ./...`, updated `docs/Dockerfile` builder to `golang:1.27-alpine`, and implemented unbiased `crypto/rand.Int` password generation plus `*WithContext` client SDK APIs.
+
+---
+
 ## [v1.50.1] - 2026-08-12
 
 ### Added

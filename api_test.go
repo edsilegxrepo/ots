@@ -318,11 +318,11 @@ func TestLiveServerLargeAttachmentsE2E(t *testing.T) {
 		},
 	}
 
-	secretURL, _, err := client.Create(liveServer.URL, secret, 10*time.Minute)
+	secretURL, _, err := client.CreateWithContext(t.Context(), liveServer.URL, secret, 10*time.Minute)
 	require.NoError(t, err)
 	assert.NotEmpty(t, secretURL)
 
-	fetched, err := client.Fetch(secretURL)
+	fetched, err := client.FetchWithContext(t.Context(), secretURL)
 	require.NoError(t, err)
 	assert.Equal(t, "Secret with 10MB Large Attachment Payload", fetched.Secret)
 	require.Len(t, fetched.Attachments, 1)
@@ -427,12 +427,12 @@ func TestLiveServerConcurrencyAndAntiSpoofingE2E(t *testing.T) {
 			sec := client.Secret{
 				Secret: fmt.Sprintf("Parallel secret payload from worker %d", workerID),
 			}
-			secretURL, _, err := client.Create(liveServer.URL, sec, 5*time.Minute)
+			secretURL, _, err := client.CreateWithContext(t.Context(), liveServer.URL, sec, 5*time.Minute)
 			if err != nil {
 				errChan <- err
 				return
 			}
-			fetched, err := client.Fetch(secretURL)
+			fetched, err := client.FetchWithContext(t.Context(), secretURL)
 			if err != nil {
 				errChan <- err
 				return
@@ -518,14 +518,16 @@ func TestProductionMaxAttachmentBoundaryE2E(t *testing.T) {
 		Attachments: []client.SecretAttachment{att},
 	}
 
-	// 1. Create Secret via client library with 53.5 MiB attachment
-	secretURL, decryptionKey, err := client.Create(liveServer.URL, sec, 24*time.Hour)
+	// 1. Create Secret via client library with 53.5 MiB attachment (use explicit 2m timeout for -race builds)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	secretURL, decryptionKey, err := client.CreateWithContext(ctx, liveServer.URL, sec, 24*time.Hour)
 	require.NoError(t, err, "creating secret with 53.5 MiB attachment must succeed under production 115.55 MiB capacity limit")
 	assert.NotEmpty(t, secretURL)
 	assert.NotEmpty(t, decryptionKey)
 
 	// 2. Fetch & verify payload integrity
-	fetched, err := client.Fetch(secretURL)
+	fetched, err := client.FetchWithContext(ctx, secretURL)
 	require.NoError(t, err, "fetching 53.5 MiB attachment secret must succeed")
 	assert.Equal(t, "RPM Package Description", fetched.Secret)
 	require.Len(t, fetched.Attachments, 1)

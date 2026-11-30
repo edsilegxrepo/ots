@@ -12,13 +12,12 @@
         class="row justify-content-center"
       >
         <div class="col-12 col-md-8">
-          <!-- Safe: Error messages sanitized internally before assignment -->
-          <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
           <div
             class="alert alert-danger"
             role="alert"
-            v-html="error"
-          />
+          >
+            {{ safeError }}
+          </div>
         </div>
       </div>
 
@@ -44,11 +43,11 @@
             {{ version }}
           </span>
           <span
-            v-for="link in customize.footerLinks"
+            v-for="link in safeFooterLinks"
             :key="link.url"
             class="mx-2"
           >
-            <a :href="link.url">{{ link.name }}</a>
+            <a :href="link.url" rel="noopener noreferrer">{{ link.name }}</a>
           </span>
         </div>
       </div>
@@ -107,6 +106,7 @@
 import { defineComponent } from "vue";
 import { isNavigationFailure, NavigationFailureType } from "vue-router";
 import AppNavbar from "./components/navbar.vue";
+import { isSafeURL } from "./helpers";
 
 export default defineComponent({
 	components: { AppNavbar },
@@ -114,6 +114,18 @@ export default defineComponent({
 	computed: {
 		isSecureEnvironment(): boolean {
 			return Boolean(window.crypto.subtle);
+		},
+
+		safeError(): string {
+			return (this.error || "").replace(/&hellip;/g, "\u2026");
+		},
+
+		safeFooterLinks(): Array<{ name: string; url: string }> {
+			const links = this.customize?.footerLinks;
+			if (!Array.isArray(links)) {
+				return [];
+			}
+			return links.filter((link: any) => link && isSafeURL(link.url));
 		},
 
 		version(): string {

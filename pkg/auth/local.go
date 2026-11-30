@@ -23,6 +23,15 @@ const (
 	argonSaltLen        = 16
 	argonKeyLen         = 32
 	argonHashPartsCount = 6
+	minArgonMemory      = 8 * 1024   // 8 MiB floor
+	maxArgonMemory      = 512 * 1024 // 512 MiB cap against OOM DoS
+	minArgonIterations  = 1
+	maxArgonIterations  = 20
+	minArgonParallelism = 1
+	maxArgonParallelism = 16
+	minSaltLen          = 8
+	maxSaltLen          = 128
+	minDecodedHashLen   = 16
 	maxDecodedHashLen   = 1024
 	filePermUserOnly    = 0o600
 )
@@ -108,7 +117,11 @@ func (la *LocalAuthenticator) AuthenticateBasic(r *http.Request) (*UserIdentity,
 				return nil, ErrUserDisabled
 			}
 
-			if u.Hash != "" && !VerifyPassword(password, u.Hash) {
+			// Fail closed: reject accounts without local provider/password hash or empty credentials.
+			if u.Provider != "" && !strings.EqualFold(u.Provider, "local") {
+				return nil, ErrInvalidCredentials
+			}
+			if password == "" || u.Hash == "" || !VerifyPassword(password, u.Hash) {
 				return nil, ErrInvalidCredentials
 			}
 
@@ -275,17 +288,19 @@ func VerifyPassword(password, encodedHash string) bool {
 		return false
 	}
 
+	if memory < minArgonMemory || memory > maxArgonMemory ||
+		iterations < minArgonIterations || iterations > maxArgonIterations ||
+		parallelism < minArgonParallelism || parallelism > maxArgonParallelism {
+		return false
+	}
+
 	salt, err := decodeB64(parts[4])
-	if err != nil {
+	if err != nil || len(salt) < minSaltLen || len(salt) > maxSaltLen {
 		return false
 	}
 
 	decodedHash, err := decodeB64(parts[5])
-	if err != nil {
-		return false
-	}
-
-	if len(decodedHash) > maxDecodedHashLen {
+	if err != nil || len(decodedHash) < minDecodedHashLen || len(decodedHash) > maxDecodedHashLen {
 		return false
 	}
 

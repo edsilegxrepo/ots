@@ -51,7 +51,7 @@ func CreateStorageEngine(storageURL string) (storage.Storage, error) {
 	case "memory":
 		return memory.New(), nil
 	case "redis", "rediss":
-		return redis.New()
+		return redis.New(storageURL)
 	case "memcached":
 		return memcached.New(storageURL)
 	case "sqlite":

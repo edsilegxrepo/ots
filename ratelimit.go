@@ -119,6 +119,23 @@ func (l *ipRateLimiter) getShard(ip string) *ipRateLimiterShard {
 	return l.shards[h%numRateLimiterShards]
 }
 
+func isTrustedProxyIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, cidr := range cust.ResolvedTrustedCIDRs {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	for _, singleIP := range cust.ResolvedTrustedIPs {
+		if singleIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // getClientIP extracts the client's real IP address from proxy headers if RemoteAddr originates from trusted proxies.
 func getClientIP(r *http.Request) string {
 	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -127,36 +144,40 @@ func getClientIP(r *http.Request) string {
 	}
 
 	remoteIP := net.ParseIP(remoteHost)
+	fallbackHost := remoteHost
+	if remoteIP != nil {
+		fallbackHost = remoteIP.String()
+	}
 
-	// Default isTrusted to true if trustedProxies is not configured (backward compatibility)
-	isTrusted := len(cust.TrustedProxies) == 0
-	if len(cust.TrustedProxies) > 0 && remoteIP != nil {
-		isTrusted = false
-		for _, cidr := range cust.ResolvedTrustedCIDRs {
-			if cidr.Contains(remoteIP) {
-				isTrusted = true
+	// Never trust forwarding headers unless RemoteAddr matches an explicitly configured trusted proxy.
+	if len(cust.TrustedProxies) == 0 || !isTrustedProxyIP(remoteIP) {
+		return fallbackHost
+	}
+
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// Walk right-to-left skipping known trusted proxy hops to prevent leftmost-header spoofing.
+		parts := strings.Split(xff, ",")
+		var lastValidIP net.IP
+		for i := len(parts) - 1; i >= 0; i-- {
+			parsed := net.ParseIP(strings.TrimSpace(parts[i]))
+			if parsed == nil {
 				break
 			}
-		}
-		if !isTrusted {
-			for _, singleIP := range cust.ResolvedTrustedIPs {
-				if singleIP.Equal(remoteIP) {
-					isTrusted = true
-					break
-				}
+			lastValidIP = parsed
+			if !isTrustedProxyIP(parsed) {
+				return parsed.String()
 			}
 		}
-	}
-
-	if isTrusted {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			return strings.TrimSpace(parts[0])
-		}
-		if xri := r.Header.Get("X-Real-IP"); xri != "" {
-			return strings.TrimSpace(xri)
+		if lastValidIP != nil {
+			return lastValidIP.String()
 		}
 	}
 
-	return remoteHost
+	if xri := r.Header.Get("X-Real-IP"); xri != "" {
+		if parsed := net.ParseIP(strings.TrimSpace(xri)); parsed != nil {
+			return parsed.String()
+		}
+	}
+
+	return fallbackHost
 }

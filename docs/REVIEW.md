@@ -300,44 +300,44 @@ All 6 Go modules and container/CI build environments **require Go `1.27.x`** as 
 #### Phase 1: P0 Security Fixes & Broken Core Flows
 *Goal: Eliminate auth bypass, XSS, DoS, broken Redis/Vue/CLI core paths, and restore failing compilation/tests.*
 
-- [ ] **1.1 Auth Hardening (`pkg/auth/local.go`, `pkg/auth/middleware.go`, `pkg/auth/rbac.go`, `main.go`)**
-  - [ ] Reject authentication in `AuthenticateBasic` whenever `u.Hash == ""` or `u.Provider != "local"` (fail closed).
-  - [ ] Enforce strict provider matching between active connector (`forwardauth` vs `local`) and `UserRecord.Provider`.
-  - [ ] Fix `RBACEvaluator.IsProtectedEndpoint` prefix/segment matching so `/api/burn/{id}` and `/api/isWritable` respect configured RBAC rules accurately.
-  - [ ] Bound Argon2id `memory`, `iterations`, and `parallelism` in `VerifyPassword` to safe min/max limits to prevent OOM/CPU DoS.
-  - [ ] Replace `logrus.Fatalf` in `main.go:327,331,339` with proper error returns mapped to `ExitAuthError` (`5`) / `ExitConfigError` (`2`).
-- [ ] **1.2 Rate Limiter & Proxy Spoofing Fix (`ratelimit.go`, `pkg/customization/customize.go`)**
-  - [ ] Default `isTrusted` to `false` when `trustedProxies` is empty (add explicit opt-in flag only if needed, never trust `X-Forwarded-For` from the open internet by default).
-  - [ ] Parse `X-Forwarded-For` right-to-left, stripping only trusted proxy hops, and validate parsed result with `net.ParseIP` before inserting into rate-limiter maps.
-- [ ] **1.3 Request Size, Body Limits & Binary Payload Integrity (`api.go`)**
-  - [ ] Wrap `r.Body` with `http.MaxBytesReader(res, r.Body, maxBodySize)` in `handleCreate` so `http.MaxBytesError` is enforced before JSON/form decoding.
-  - [ ] Return `http.StatusRequestEntityTooLarge` (`413`) with `errorReasonSecretSize` when `http.MaxBytesError` triggers in both `handleCreate` and `handleCreateRaw`.
-  - [ ] Fix raw binary corruption between `handleCreateRaw` and `handleRead` (`api.go:338` encodes raw `[]byte` via `Secret: string(payloadBytes)` inside JSON, silently replacing non-UTF-8 bytes with `\uFFFD`).
-- [ ] **1.4 Redis Backend Fix (`pkg/storage/redis/redis.go`, `pkg/storage/redis/redis_test.go`)**
-  - [ ] Fix syntax in `luaReadAndDestroy` (add missing `end` statements).
-  - [ ] Store raw payload bytes directly or decode Base64 consistently between Go and Redis Lua so `ReadAndDestroy` returns exact uncorrupted bytes.
-  - [ ] Make `Purge(id)` atomic via a Lua `GETDEL`-equivalent script (`GET` + `DEL` inside Redis single-threaded execution).
-  - [ ] Pass `storageURL` from `factory.CreateStorageEngine` to `redis.New(storageURL)` with `REDIS_URL` fallback, and add `Ping()` verification on startup.
-- [ ] **1.5 Frontend Critical Bugs & XSS (`src/components/growarea.vue`, `create.vue`, `message-modal.vue`, `app.vue`)**
-  - [ ] Migrate `growarea.vue` to Vue 3 `v-model` (`modelValue` prop + `update:modelValue` emit) and update `secret-display.vue` `:model-value="secret"` accordingly.
-  - [ ] Sanitize `customize.customBannerHTML` in `create.vue` via `DOMPurify.sanitize`.
-  - [ ] Escape HTML / sanitize templates in `message-modal.vue` before `v-html` preview rendering, and validate URL schemes (`http:`/`https:`) in `app.vue` `footerLinks`.
-  - [ ] Replace `v-html="error"` in `app.vue` with safe text binding (`{{ error }}`) or sanitized HTML.
-  - [ ] Sanitize sender-supplied attachment filenames (`f.name`) in `secret-display.vue` `downloadBundle()` (strip `/`, `\`, `..` segments) before calling `zip.file(...)` to block Zip Slip archives.
-- [ ] **1.6 CLI Critical Fixes (`cmd/ots-cli/cmd_fetch.go`, `cmd_burn.go`)**
-  - [ ] Fix `cmd_fetch.go:81` to wrap and return the actual error (`fmt.Errorf("fetching secret: %w", err)`).
-  - [ ] Fix `assembleDownloadFileName` and `storeAttachment` to strip **both** `/` and `\` regardless of host OS, reject `..` / drive prefixes, and confine writes inside `--file-dir` via `os.OpenRoot` + `O_CREATE|O_EXCL|O_WRONLY` (`0o600`).
-  - [ ] Update `cmd_burn.go` to call `client.Burn(secretURL)` (with fallback option only if explicitly requested), redact URL `#key` fragments from `logrus` logs, and register `--user` / `--header` flags via shared flag helper.
-  - [ ] Suppress plaintext generated password stdout output in `cmd_user.go` when `--create-ots-link` is used (print only the OTS link).
-- [ ] **1.7 Fix Broken Existing Build/Tests (`pkg/tplfunc`, `pkg/customization`, `ci/translate`)**
-  - [ ] Fix `pkg/tplfunc/tplfunc_test.go:79` (`string(out)` in `assert.JSONEq`).
-  - [ ] Fix `pkg/customization/customize_test.go:47` (`int64(defaultMaxSecretSize)`).
-  - [ ] Unblock `ci/translate/translation.go:64` immediately (`if err != nil { return "", fmt.Errorf(...) } return ..., nil`) so `ci/translate` compiles/runs cleanly before Phase 3.4 removes `ToJSON()`.
-- [ ] **1.8 Go `1.27.x` Mandatory Toolchain & Module Synchronization (All 6 Modules)**
-  - [ ] Run [modules_update.sh](file:///e:/data/devel/build/code/public/ots/tools/modules_update.sh) (`bash ./tools/modules_update.sh --go` — sets `go 1.27` with `-toolchain=none` and executes `go get -u ./... && go mod tidy && go mod verify` plus `govulncheck` in topological order across all 6 Go modules: `pkg/customization`, `pkg/tplfunc`, `pkg/client`, `cmd/ots-cli`, `ci/translate`, and root), pulling latest security/dependency releases without stale pseudo-version or indirect pins.
-  - [ ] Update [Dockerfile](file:///e:/data/devel/build/code/public/ots/docs/Dockerfile) builder base image from `golang:1.26.5-alpine` to `golang:1.27-alpine` (matching the unpinned `go 1.27` directive in all 6 `go.mod` files).
-  - [ ] Cherry-pick upstream P1 fixes from `Luzifer/ots` post-`v1.21.9`: `2d6729f` (rejection-sampled `genPass` eliminating modulo bias) and `da2eea3` (context-aware `pkg/client` functions `CreateWithContext`, `FetchWithContext`, `SanityCheckWithContext`).
-  - [ ] Run `bash ./tools/modules_update.sh --go --verify` (`go vet ./...` and `go test ./...` across all 6 modules) once Phase 1.7 unblocks `pkg/tplfunc` and `pkg/customization`.
+- [x] **1.1 Auth Hardening (`pkg/auth/local.go`, `pkg/auth/middleware.go`, `pkg/auth/rbac.go`, `main.go`)**
+  - [x] Reject authentication in `AuthenticateBasic` whenever `u.Hash == ""` or `u.Provider != "local"` (fail closed).
+  - [x] Enforce strict provider matching between active connector (`forwardauth` vs `local`) and `UserRecord.Provider`.
+  - [x] Fix `RBACEvaluator.IsProtectedEndpoint` prefix/segment matching so `/api/burn/{id}` and `/api/isWritable` respect configured RBAC rules accurately.
+  - [x] Bound Argon2id `memory`, `iterations`, and `parallelism` in `VerifyPassword` to safe min/max limits to prevent OOM/CPU DoS.
+  - [x] Replace `logrus.Fatalf` in `main.go:327,331,339` with proper error returns mapped to `ExitAuthError` (`5`) / `ExitConfigError` (`2`).
+- [x] **1.2 Rate Limiter & Proxy Spoofing Fix (`ratelimit.go`, `pkg/customization/customize.go`)**
+  - [x] Default `isTrusted` to `false` when `trustedProxies` is empty (add explicit opt-in flag only if needed, never trust `X-Forwarded-For` from the open internet by default).
+  - [x] Parse `X-Forwarded-For` right-to-left, stripping only trusted proxy hops, and validate parsed result with `net.ParseIP` before inserting into rate-limiter maps.
+- [x] **1.3 Request Size, Body Limits & Binary Payload Integrity (`api.go`)**
+  - [x] Wrap `r.Body` with `http.MaxBytesReader(res, r.Body, maxBodySize)` in `handleCreate` so `http.MaxBytesError` is enforced before JSON/form decoding.
+  - [x] Return `http.StatusRequestEntityTooLarge` (`413`) with `errorReasonSecretSize` when `http.MaxBytesError` triggers in both `handleCreate` and `handleCreateRaw`.
+  - [x] Fix raw binary corruption between `handleCreateRaw` and `handleRead` (`api.go:338` encodes raw `[]byte` via `Secret: string(payloadBytes)` inside JSON, silently replacing non-UTF-8 bytes with `\uFFFD`).
+- [x] **1.4 Redis Backend Fix (`pkg/storage/redis/redis.go`, `pkg/storage/redis/redis_test.go`)**
+  - [x] Fix syntax in `luaReadAndDestroy` (add missing `end` statements).
+  - [x] Store raw payload bytes directly or decode Base64 consistently between Go and Redis Lua so `ReadAndDestroy` returns exact uncorrupted bytes.
+  - [x] Make `Purge(id)` atomic via a Lua `GETDEL`-equivalent script (`GET` + `DEL` inside Redis single-threaded execution).
+  - [x] Pass `storageURL` from `factory.CreateStorageEngine` to `redis.New(storageURL)` with `REDIS_URL` fallback, and add `Ping()` verification on startup.
+- [x] **1.5 Frontend Critical Bugs & XSS (`src/components/growarea.vue`, `create.vue`, `message-modal.vue`, `app.vue`)**
+  - [x] Migrate `growarea.vue` to Vue 3 `v-model` (`modelValue` prop + `update:modelValue` emit) and update `secret-display.vue` `:model-value="secret"` accordingly.
+  - [x] Sanitize `customize.customBannerHTML` in `create.vue` via `DOMPurify.sanitize`.
+  - [x] Escape HTML / sanitize templates in `message-modal.vue` before `v-html` preview rendering, and validate URL schemes (`http:`/`https:`) in `app.vue` `footerLinks`.
+  - [x] Replace `v-html="error"` in `app.vue` with safe text binding (`{{ error }}`) or sanitized HTML.
+  - [x] Sanitize sender-supplied attachment filenames (`f.name`) in `secret-display.vue` `downloadBundle()` (strip `/`, `\`, `..` segments) before calling `zip.file(...)` to block Zip Slip archives.
+- [x] **1.6 CLI Critical Fixes (`cmd/ots-cli/cmd_fetch.go`, `cmd_burn.go`)**
+  - [x] Fix `cmd_fetch.go:81` to wrap and return the actual error (`fmt.Errorf("fetching secret: %w", err)`).
+  - [x] Fix `assembleDownloadFileName` and `storeAttachment` to strip **both** `/` and `\` regardless of host OS, reject `..` / drive prefixes, and confine writes inside `--file-dir` via `os.OpenRoot` + `O_CREATE|O_EXCL|O_WRONLY` (`0o600`).
+  - [x] Update `cmd_burn.go` to call `client.Burn(secretURL)` (with fallback option only if explicitly requested), redact URL `#key` fragments from `logrus` logs, and register `--user` / `--header` flags via shared flag helper.
+  - [x] Suppress plaintext generated password stdout output in `cmd_user.go` when `--create-ots-link` is used (print only the OTS link).
+- [x] **1.7 Fix Broken Existing Build/Tests (`pkg/tplfunc`, `pkg/customization`, `ci/translate`)**
+  - [x] Fix `pkg/tplfunc/tplfunc_test.go:79` (`string(out)` in `assert.JSONEq`).
+  - [x] Fix `pkg/customization/customize_test.go:47` (`int64(defaultMaxSecretSize)`).
+  - [x] Unblock `ci/translate/translation.go:64` immediately (`if err != nil { return "", fmt.Errorf(...) } return ..., nil`) so `ci/translate` compiles/runs cleanly before Phase 3.4 removes `ToJSON()`.
+- [x] **1.8 Go `1.27.x` Mandatory Toolchain & Module Synchronization (All 6 Modules)**
+  - [x] Run [modules_update.sh](file:///e:/data/devel/build/code/public/ots/tools/modules_update.sh) (`bash ./tools/modules_update.sh --go` — sets `go 1.27` with `-toolchain=none` and executes `go get -u ./... && go mod tidy && go mod verify` plus `govulncheck` in topological order across all 6 Go modules: `pkg/customization`, `pkg/tplfunc`, `pkg/client`, `cmd/ots-cli`, `ci/translate`, and root), pulling latest security/dependency releases without stale pseudo-version or indirect pins.
+  - [x] Update [Dockerfile](file:///e:/data/devel/build/code/public/ots/docs/Dockerfile) builder base image from `golang:1.26.5-alpine` to `golang:1.27-alpine` (matching the unpinned `go 1.27` directive in all 6 `go.mod` files).
+  - [x] Cherry-pick upstream P1 fixes from `Luzifer/ots` post-`v1.21.9`: `2d6729f` (rejection-sampled `genPass` eliminating modulo bias) and `da2eea3` (context-aware `pkg/client` functions `CreateWithContext`, `FetchWithContext`, `SanityCheckWithContext`).
+  - [x] Run `bash ./tools/modules_update.sh --go --verify` (`go vet ./...` and `go test ./...` across all 6 modules) once Phase 1.7 unblocks `pkg/tplfunc` and `pkg/customization`.
 
 ---
 

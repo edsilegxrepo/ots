@@ -104,7 +104,7 @@
           <grow-area
             class="form-control"
             readonly
-            :value="secret"
+            :model-value="secret"
             :rows="4"
           />
           <div class="d-flex align-items-start p-0">
@@ -180,6 +180,7 @@ import DOMPurify from "dompurify";
 import JSZip from "jszip";
 import { defineComponent } from "vue";
 import appCrypto from "../crypto.ts";
+import { sanitizeArchiveFilename } from "../helpers";
 import OTSMeta from "../ots-meta";
 import appBurnModal from "./burn-modal.vue";
 import appBurnedDisplay from "./burned-display.vue";
@@ -346,15 +347,16 @@ export default defineComponent({
 					});
 				}
 
-				// 2. Prepare attached files
-				for (const f of this.files) {
+				// 2. Prepare attached files with Zip Slip path sanitization
+				const usedNames = new Set<string>(itemsToHash.map((i) => i.name));
+				for (const [idx, f] of this.files.entries()) {
 					let buf = f.buffer;
 					if (!buf && f.url) {
 						buf = await fetch(f.url).then((res) => res.arrayBuffer());
 					}
 					if (buf) {
 						itemsToHash.push({
-							name: f.name,
+							name: sanitizeArchiveFilename(f.name, idx, usedNames),
 							bytes: new Uint8Array(buf),
 						});
 					}

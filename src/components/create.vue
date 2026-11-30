@@ -38,12 +38,12 @@
       </button>
     </div>
     <div class="card-body">
-      <!-- Safe: Administrator configured custom banner HTML in customize.yaml -->
+      <!-- Safe: Custom banner HTML sanitized with DOMPurify -->
       <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
       <div
-        v-if="customize.customBannerHTML"
+        v-if="sanitizedCustomBannerHTML"
         class="alert alert-info mb-3"
-        v-html="customize.customBannerHTML"
+        v-html="sanitizedCustomBannerHTML"
       />
       <form
         class="row"
@@ -401,6 +401,10 @@ export default defineComponent({
 
 		customize(): any {
 			return window.OTSCustomize || {};
+		},
+
+		sanitizedCustomBannerHTML(): string {
+			return DOMPurify.sanitize(this.customize.customBannerHTML || "");
 		},
 
 		expiryChoices(): Record<string, string | null>[] {

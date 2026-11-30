@@ -2,7 +2,9 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -30,12 +32,37 @@ func NewAuthMiddleware(cfg IAMConfig, localAuth *LocalAuthenticator) (*AuthMiddl
 		rbac:      NewRBACEvaluator(cfg.Policy, cfg.ProtectedEndpoints),
 	}
 
-	if cfg.Connectors.ForwardAuth.Enabled || cfg.Connector == "forwardauth" {
-		fa, err := NewForwardAuthAuthenticator(cfg.Connectors.ForwardAuth)
-		if err != nil {
-			return nil, err
+	connector := strings.ToLower(strings.TrimSpace(cfg.Connector))
+	if !cfg.Enabled {
+		if cfg.Connectors.ForwardAuth.Enabled || connector == "forwardauth" {
+			fa, err := NewForwardAuthAuthenticator(cfg.Connectors.ForwardAuth)
+			if err != nil {
+				return nil, err
+			}
+			am.forwardAuth = fa
 		}
-		am.forwardAuth = fa
+		return am, nil
+	}
+
+	switch connector {
+	case "", "forwardauth":
+		if cfg.Connectors.ForwardAuth.Enabled || connector == "forwardauth" {
+			fa, err := NewForwardAuthAuthenticator(cfg.Connectors.ForwardAuth)
+			if err != nil {
+				return nil, err
+			}
+			am.forwardAuth = fa
+			am.localAuth = nil // Strict provider matching: never fall back across connectors
+		} else if am.localAuth == nil {
+			return nil, fmt.Errorf("IAM enabled without an active forwardauth or local authenticator")
+		}
+	case "local":
+		if am.localAuth == nil {
+			return nil, fmt.Errorf("IAM connector 'local' requires a configured LocalAuthenticator")
+		}
+		am.forwardAuth = nil
+	default:
+		return nil, fmt.Errorf("unsupported IAM connector %q", cfg.Connector)
 	}
 
 	return am, nil
@@ -57,13 +84,11 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 		var identity *UserIdentity
 		var authErr error
 
-		// Attempt ForwardAuth header extraction if configured
-		if am.forwardAuth != nil {
+		connector := strings.ToLower(strings.TrimSpace(am.config.Connector))
+		switch {
+		case (connector == "forwardauth" || connector == "") && am.forwardAuth != nil:
 			identity, authErr = am.forwardAuth.Authenticate(r)
-		}
-
-		// Fallback to HTTP Basic Auth if local authenticator is configured
-		if identity == nil && am.localAuth != nil {
+		case (connector == "local" || connector == "") && am.localAuth != nil:
 			identity, authErr = am.localAuth.AuthenticateBasic(r)
 		}
 

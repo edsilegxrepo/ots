@@ -13,7 +13,7 @@ import { defineComponent } from "vue";
 
 export default defineComponent({
 	created() {
-		this.data = this.value;
+		this.data = this.modelValue;
 	},
 
 	data() {
@@ -22,7 +22,7 @@ export default defineComponent({
 		};
 	},
 
-	emits: ["input", "pasteFile"],
+	emits: ["update:modelValue", "pasteFile"],
 
 	methods: {
 		changeSize(): void {
@@ -93,7 +93,7 @@ export default defineComponent({
 			type: Number,
 		},
 
-		value: {
+		modelValue: {
 			default: "",
 			type: String,
 		},
@@ -102,12 +102,12 @@ export default defineComponent({
 	watch: {
 		data(to, from) {
 			this.changeSize();
-			if (to !== from) {
-				this.$emit("input", to);
+			if (to !== from && to !== this.modelValue) {
+				this.$emit("update:modelValue", to);
 			}
 		},
 
-		value(to) {
+		modelValue(to) {
 			if (to !== this.data) {
 				this.data = to;
 			}

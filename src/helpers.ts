@@ -16,4 +16,70 @@ function bytesToHuman(bytes: number): string {
   return `${bytes} B`;
 }
 
-export { bytesToHuman };
+/**
+ * Validates that a URL uses an explicit http/https scheme or a single-slash relative path.
+ */
+function isSafeURL(raw: string): boolean {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns a trimmed safe URL or a safe fallback when the scheme is disallowed.
+ */
+function sanitizeURL(raw: string, fallback = "#"): string {
+  return isSafeURL(raw) ? raw.trim() : fallback;
+}
+
+/**
+ * Escapes HTML metacharacters for safe interpolation inside HTML strings.
+ */
+function escapeHTML(raw: string): string {
+  return (raw || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Strips path separators, traversal segments, drive prefixes, and control characters
+ * from an attachment filename before placing it inside a ZIP archive.
+ */
+function sanitizeArchiveFilename(rawName: string, index: number, usedNames: Set<string>): string {
+  const base = (rawName || "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()
+    ?.replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/^[A-Za-z]:/, "")
+    .trim() || "";
+
+  let safe = base;
+  if (!safe || safe === "." || safe === ".." || safe === "SHA256SUMS") {
+    safe = `attachment-${index + 1}`;
+  }
+
+  let candidate = safe;
+  let counter = 2;
+  while (usedNames.has(candidate)) {
+    candidate = `${counter}-${safe}`;
+    counter += 1;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+export { bytesToHuman, escapeHTML, isSafeURL, sanitizeArchiveFilename, sanitizeURL };

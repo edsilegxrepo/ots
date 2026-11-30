@@ -26,15 +26,18 @@ func TestGetClientIP(t *testing.T) {
 	cust.ResolvedTrustedCIDRs = nil
 	cust.ResolvedTrustedIPs = nil
 
+	// Unconfigured trustedProxies must fail closed and ignore spoofed proxy headers.
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.42:54321"
 	req.Header.Set("X-Forwarded-For", "203.0.113.195, 70.41.3.18")
+	req.Header.Set("X-Real-IP", "203.0.113.195")
 
 	ip := getClientIP(req)
-	assert.Equal(t, "203.0.113.195", ip)
+	assert.Equal(t, "198.51.100.42", ip)
 }
 
 func TestGetClientIPTrustedProxies(t *testing.T) {
-	cust.TrustedProxies = []string{"10.0.0.0/8"}
+	cust.TrustedProxies = []string{" 10.0.0.0/8 "}
 	cust.ApplyFixes()
 
 	// Trusted proxy source (10.0.0.5) -> X-Forwarded-For honored
@@ -42,6 +45,18 @@ func TestGetClientIPTrustedProxies(t *testing.T) {
 	req1.RemoteAddr = "10.0.0.5:12345"
 	req1.Header.Set("X-Forwarded-For", "203.0.113.195")
 	assert.Equal(t, "203.0.113.195", getClientIP(req1))
+
+	// Right-to-left parsing prevents leftmost X-Forwarded-For spoofing behind multi-hop trusted proxies
+	reqSpoof := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	reqSpoof.RemoteAddr = "10.0.0.5:12345"
+	reqSpoof.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.195, 10.0.0.9")
+	assert.Equal(t, "203.0.113.195", getClientIP(reqSpoof))
+
+	// Invalid / non-IP X-Forwarded-For falls back safely to RemoteAddr
+	reqInvalid := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	reqInvalid.RemoteAddr = "10.0.0.5:12345"
+	reqInvalid.Header.Set("X-Forwarded-For", "not-an-ip-string")
+	assert.Equal(t, "10.0.0.5", getClientIP(reqInvalid))
 
 	// Untrusted source (198.51.100.2) -> X-Forwarded-For ignored (anti-spoofing)
 	req2 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)

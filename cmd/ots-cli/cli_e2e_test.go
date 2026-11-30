@@ -220,11 +220,18 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 	require.NoError(t, err)
 
 	burned := false
+	burnEndpointHit := false
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/settings" {
 			_, _ = w.Write([]byte(`{"appTitle":"Live OTS Server","disableFileAttachment":false,"maxAttachmentSizeTotal":10485760,"resolvedAcceptedExtensions":[".pdf",".txt"]}`))
+			return
+		}
+		if r.URL.Path == "/api/burn/"+secretID && r.Method == http.MethodPost {
+			burnEndpointHit = true
+			burned = true
+			_, _ = w.Write([]byte(`{"success":true}`))
 			return
 		}
 		if r.URL.Path == "/api/get/"+secretID {
@@ -233,7 +240,6 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 				_, _ = w.Write([]byte(`{"success":false,"error":"secret not found"}`))
 				return
 			}
-			burned = true
 			respData, _ := json.Marshal(map[string]any{
 				"secret":          string(validCiphertext),
 				"reads_remaining": 0,
@@ -245,10 +251,17 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// 1. Burn secret using burnRunE CLI handler
+	// Verify burnCmd exposes HTTP auth flags and redacts #key fragment
+	require.NotNil(t, burnCmd.Flags().Lookup("user"))
+	require.NotNil(t, burnCmd.Flags().Lookup("header"))
 	secURL := server.URL + "/#" + secretID + "|" + secretKey
+	assert.NotContains(t, redactSecretURL(secURL), secretKey)
+	assert.NotContains(t, redactSecretURL(secURL), secretID)
+
+	// 1. Burn secret using burnRunE CLI handler (must route to POST /api/burn/{id})
 	err = burnRunE(burnCmd, []string{secURL})
 	require.NoError(t, err)
+	assert.True(t, burnEndpointHit)
 	assert.True(t, burned)
 
 	// 2. Attempting to fetch burned secret again must return 404

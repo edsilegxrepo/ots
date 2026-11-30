@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -57,7 +58,7 @@ var PasswordLength = 32
 
 // RequestTimeout defines how long the request to the OTS instance for
 // create and fetch may take. Can be overridden programmatically or via OTS_CLIENT_TIMEOUT env var.
-var RequestTimeout = 5 * time.Second
+var RequestTimeout = 30 * time.Second
 
 // UserAgent defines the user-agent to send when interacting with an
 // OTS instance. When using this library please set this to something
@@ -84,22 +85,51 @@ type CreateOpts struct {
 }
 
 // Create serializes the secret and creates a new secret on the
-// instance given by its URL.
+// instance given by its URL using the default RequestTimeout.
 //
 // The given URL should point to the frontend of the instance. Do not
 // include the API paths, they are added automatically. For the
 // expireIn parameter zero value can be used to use server-default.
-//
-// So for local server you'd use `New("http://localhost:3000/")`
 func Create(instanceURL string, secret Secret, expireIn time.Duration) (string, time.Time, error) {
-	return CreateWithOpts(instanceURL, secret, CreateOpts{
+	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+	defer cancel()
+	return CreateWithContext(ctx, instanceURL, secret, expireIn)
+}
+
+// CreateWithContext serializes the secret and creates a new secret using the caller's context.
+func CreateWithContext(ctx context.Context, instanceURL string, secret Secret, expireIn time.Duration) (string, time.Time, error) {
+	return CreateWithOptsContext(ctx, instanceURL, secret, CreateOpts{
 		ExpireIn: expireIn,
 		Reads:    1,
 	})
 }
 
-// CreateWithOpts serializes the secret and creates a new secret on the instance with customizable options.
+// CreateWithOpts serializes the secret and creates a new secret with customizable options.
 func CreateWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+	defer cancel()
+	return CreateWithOptsContext(ctx, instanceURL, secret, opts)
+}
+
+// CreateWithOptsContext serializes the secret and creates a new secret with options under the given context.
+func CreateWithOptsContext(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
+	return executeCreate(ctx, instanceURL, secret, opts, false)
+}
+
+// CreateRawWithOpts posts the encrypted binary payload directly to /api/create/raw using application/octet-stream,
+// eliminating client and server Base64 and JSON encoding overhead.
+func CreateRawWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+	defer cancel()
+	return CreateRawWithOptsContext(ctx, instanceURL, secret, opts)
+}
+
+// CreateRawWithOptsContext posts the encrypted binary payload to /api/create/raw under the given context.
+func CreateRawWithOptsContext(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
+	return executeCreate(ctx, instanceURL, secret, opts, true)
+}
+
+func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts, raw bool) (string, time.Time, error) {
 	u, err := url.Parse(instanceURL)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("parsing instance URL: %w", err)
@@ -115,22 +145,31 @@ func CreateWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string,
 		return "", time.Time{}, fmt.Errorf("serializing data: %w", err)
 	}
 
-	bodyPayload := struct {
-		Reads  int    `json:"reads,omitempty"`
-		Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
-	}{
-		Reads:  opts.Reads,
-		Secret: string(data),
+	var (
+		createURL   *url.URL
+		bodyReader  io.Reader
+		contentType string
+	)
+	if raw {
+		createURL = u.JoinPath(strings.Join([]string{".", "api", "create", "raw"}, "/"))
+		bodyReader = bytes.NewReader(data)
+		contentType = "application/octet-stream"
+	} else {
+		bodyPayload := struct {
+			Reads  int    `json:"reads,omitempty"`
+			Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
+		}{
+			Reads:  opts.Reads,
+			Secret: string(data),
+		}
+		buf := new(bytes.Buffer)
+		if err = json.NewEncoder(buf).Encode(bodyPayload); err != nil {
+			return "", time.Time{}, fmt.Errorf("encoding request payload: %w", err)
+		}
+		createURL = u.JoinPath(strings.Join([]string{".", "api", "create"}, "/"))
+		bodyReader = buf
+		contentType = "application/json"
 	}
-
-	body := new(bytes.Buffer)
-	if err = json.NewEncoder(body).Encode(bodyPayload); err != nil {
-		return "", time.Time{}, fmt.Errorf("encoding request payload: %w", err)
-	}
-
-	createURL := u.JoinPath(strings.Join([]string{".", "api", "create"}, "/"))
-	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
-	defer cancel()
 
 	if opts.ExpireIn > time.Second {
 		createURL.RawQuery = url.Values{
@@ -138,11 +177,11 @@ func CreateWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string,
 		}.Encode()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL.String(), body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL.String(), bodyReader)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("creating request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := HTTPClient.Do(req)
@@ -152,6 +191,10 @@ func CreateWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string,
 	defer resp.Body.Close() //nolint:errcheck // possible leaked-fd, lib should not log, potential short-lived leak
 
 	if resp.StatusCode != http.StatusCreated {
+		// Fallback to standard JSON create if server does not support /api/create/raw (e.g. 404 Not Found)
+		if raw && resp.StatusCode == http.StatusNotFound {
+			return executeCreate(ctx, instanceURL, secret, opts, false)
+		}
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return "", time.Time{}, fmt.Errorf("http error: status %d", resp.StatusCode)
@@ -178,91 +221,28 @@ func CreateWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string,
 	return u.String(), expiresAt, nil
 }
 
-// CreateRawWithOpts posts the encrypted binary payload directly to /api/create/raw using application/octet-stream,
-// eliminating client and server Base64 and JSON encoding overhead.
-func CreateRawWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
-	u, err := url.Parse(instanceURL)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("parsing instance URL: %w", err)
-	}
-
-	pass, err := genPass()
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("generating password: %w", err)
-	}
-
-	data, err := secret.serialize(pass)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("serializing data: %w", err)
-	}
-
-	createURL := u.JoinPath(strings.Join([]string{".", "api", "create", "raw"}, "/"))
+// Fetch retrieves a secret by its given URL using the default RequestTimeout.
+func Fetch(secretURL string) (s Secret, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
 	defer cancel()
-
-	if opts.ExpireIn > time.Second {
-		createURL.RawQuery = url.Values{
-			"expire": []string{strconv.Itoa(int(opts.ExpireIn / time.Second))},
-		}.Encode()
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL.String(), bytes.NewReader(data))
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("creating request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("User-Agent", UserAgent)
-
-	resp, err := HTTPClient.Do(req)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("executing request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusCreated {
-		// Fallback to standard CreateWithOpts if server does not support /api/create/raw (e.g. 404 Not Found)
-		if resp.StatusCode == http.StatusNotFound {
-			return CreateWithOpts(instanceURL, secret, opts)
-		}
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return "", time.Time{}, fmt.Errorf("http error: status %d", resp.StatusCode)
-		}
-		return "", time.Time{}, fmt.Errorf("http error: status %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var res struct {
-		ExpiresAt *time.Time `json:"expires_at"`
-		SecretID  string     `json:"secret_id"`
-	}
-
-	if err = json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return "", time.Time{}, fmt.Errorf("decoding response payload: %w", err)
-	}
-
-	u.Fragment = strings.Join([]string{res.SecretID, pass}, "|")
-
-	var expiresAt time.Time
-	if res.ExpiresAt != nil {
-		expiresAt = *res.ExpiresAt
-	}
-
-	return u.String(), expiresAt, nil
+	return FetchWithContext(ctx, secretURL)
 }
 
-// Fetch retrieves a secret by its given URL. The URL given must
-// include the fragment (part after the `#`) with the secret ID and
-// the encryption passphrase.
-//
-// The object returned will always be an OTSMeta object even in case
-// the secret is a plain secret without attachments.
-func Fetch(secretURL string) (s Secret, err error) {
-	return FetchWithKey(secretURL, "")
+// FetchWithContext retrieves a secret by its given URL using the caller's context.
+func FetchWithContext(ctx context.Context, secretURL string) (s Secret, err error) {
+	return FetchWithKeyContext(ctx, secretURL, "")
 }
 
 // FetchWithKey retrieves a secret when the secret URL and decryption key
 // are split for separate channel transmission (Dual-Channel Delivery).
 func FetchWithKey(secretURL, decryptionKey string) (s Secret, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+	defer cancel()
+	return FetchWithKeyContext(ctx, secretURL, decryptionKey)
+}
+
+// FetchWithKeyContext retrieves a split-channel secret under the caller's context.
+func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (s Secret, err error) {
 	u, err := url.Parse(secretURL)
 	if err != nil {
 		return s, fmt.Errorf("parsing secret URL: %w", err)
@@ -284,8 +264,6 @@ func FetchWithKey(secretURL, decryptionKey string) (s Secret, err error) {
 	}
 
 	fetchURL := u.JoinPath(strings.Join([]string{".", "api", "get", fragmentParts[0]}, "/")).String()
-	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
-	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
 	if err != nil {
@@ -340,32 +318,38 @@ func SplitSecretURL(secretURL string) (baseURL, decryptionKey string, err error)
 	return u.String(), parts[1], nil
 }
 
-func genPass() (string, error) {
-	var (
-		charSet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-		pass    = make([]byte, PasswordLength)
+// GeneratePassword creates an unbiased cryptographically random alphanumeric password
+// of the requested length using rejection sampling via crypto/rand.Int.
+func GeneratePassword(length int) (string, error) {
+	const charSet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	maxIdx := big.NewInt(int64(len(charSet)))
+	pass := make([]byte, length)
 
-		n   int
-		err error
-	)
-
-	for n < PasswordLength {
-		n, err = rand.Read(pass)
+	for i := range length {
+		idx, err := rand.Int(rand.Reader, maxIdx)
 		if err != nil {
-			return "", fmt.Errorf("reading random data: %w", err)
+			return "", fmt.Errorf("generating random password byte: %w", err)
 		}
-	}
-
-	for i := 0; i < PasswordLength; i++ {
-		pass[i] = charSet[int(pass[i])%len(charSet)]
+		pass[i] = charSet[idx.Int64()]
 	}
 
 	return string(pass), nil
 }
 
+func genPass() (string, error) {
+	return GeneratePassword(PasswordLength)
+}
+
 // Burn sends a burn request to the server given the secret URL or base URL (#secret_id),
 // immediately purging the secret from server storage regardless of allowed reads count.
 func Burn(secretURL string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+	defer cancel()
+	return BurnWithContext(ctx, secretURL)
+}
+
+// BurnWithContext sends a burn request to the server using the caller's context.
+func BurnWithContext(ctx context.Context, secretURL string) error {
 	u, err := url.Parse(secretURL)
 	if err != nil {
 		return fmt.Errorf("parsing secret URL: %w", err)
@@ -383,9 +367,6 @@ func Burn(secretURL string) error {
 
 	u.Path = "/api/burn/" + secretID
 	u.Fragment = ""
-
-	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
-	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
 	if err != nil {
