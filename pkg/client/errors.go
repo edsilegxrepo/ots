@@ -6,6 +6,15 @@ import (
 	"net/http"
 )
 
+// HTTPStatusError represents a non-2xx HTTP response from the OTS API while
+// unwrapping to a corresponding typed sentinel error when applicable.
+type HTTPStatusError struct {
+	Prefix     string
+	StatusCode int
+	Body       string
+	Sentinel   error
+}
+
 var (
 	// ErrInvalidURL indicates a malformed instance or secret URL or missing URL fragment components.
 	ErrInvalidURL = errors.New("invalid URL")
@@ -26,15 +35,6 @@ var (
 	// ErrStorageFull indicates instance total storage capacity has been exhausted (HTTP 507).
 	ErrStorageFull = errors.New("storage capacity exceeded")
 )
-
-// HTTPStatusError represents a non-2xx HTTP response from the OTS API while
-// unwrapping to a corresponding typed sentinel error when applicable.
-type HTTPStatusError struct {
-	Prefix     string
-	StatusCode int
-	Body       string
-	Sentinel   error
-}
 
 func (e *HTTPStatusError) Error() string {
 	prefix := e.Prefix

@@ -8,9 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 
 	"github.com/edsilegxrepo/ots/pkg/customization"
+)
+
+const (
+	otsGCM1OverheadBytes   = 51
+	otsGCM1SizePad         = 2
+	base64InputGroupBytes  = 3
+	base64OutputGroupBytes = 4
 )
 
 var (
@@ -85,7 +91,7 @@ func SanityCheckWithContext(ctx context.Context, instanceURL string, secret Secr
 			return fmt.Errorf("serializing secret for size check: %w", serErr)
 		}
 		// Estimate OTSGCM1 (51B overhead: 7B header + 16B salt + 12B nonce + 16B tag) + Base64 expansion.
-		estimatedLen := ((int64(len(rawPayload)) + 51 + 2) / 3) * 4
+		estimatedLen := ((int64(len(rawPayload)) + otsGCM1OverheadBytes + otsGCM1SizePad) / base64InputGroupBytes) * base64OutputGroupBytes
 		if estimatedLen > cust.MaxSecretSize {
 			return ErrSecretTooLarge
 		}
@@ -108,7 +114,7 @@ func LoadSettingsWithContext(ctx context.Context, instanceURL string) (c customi
 		return c, fmt.Errorf("%w: parsing instance URL: %w", ErrInvalidURL, err)
 	}
 
-	createURL := u.JoinPath(strings.Join([]string{".", "api", "settings"}, "/"))
+	createURL := u.JoinPath("api", "settings")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, createURL.String(), nil)
 	if err != nil {

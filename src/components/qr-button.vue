@@ -1,7 +1,6 @@
 <template>
   <span v-if="!customize.disableQRSupport">
     <button
-      ref="qrButton"
       class="btn btn-secondary shadow-sm"
       :disabled="!qrDataURL"
       :title="computedTitle"
@@ -60,66 +59,66 @@
 </template>
 
 <script lang="ts">
-import qrcode from "qrcode";
-import { defineComponent } from "vue";
+import { defineComponent } from 'vue'
+import qrcode from 'qrcode'
 
 export default defineComponent({
-	computed: {
-		computedTitle(): string {
-			return (
-				this.title ||
-				(this.$t("tooltip-qr-code") as string) ||
-				"QR Code for secret URL"
-			);
-		},
+  computed: {
+    computedTitle(): string {
+      return (
+        this.title ||
+				(this.$t('tooltip-qr-code') as string) ||
+				'QR Code for secret URL'
+      )
+    },
 
-		customize(): any {
-			return window.OTSCustomize || {};
-		},
-	},
+    customize(): any {
+      return window.OTSCustomize || {}
+    },
+  },
 
-	data() {
-		return {
-			qrDataURL: null,
-			showModal: false,
-		};
-	},
+  data() {
+    return {
+      qrDataURL: null,
+      showModal: false,
+    }
+  },
 
-	methods: {
-		generateQR(): void {
-			if (window.OTSCustomize?.disableQRSupport) {
-				return;
-			}
+  methods: {
+    generateQR(): void {
+      if (window.OTSCustomize?.disableQRSupport) {
+        return
+      }
 
-			qrcode.toDataURL(this.qrContent, { width: 200 }).then((url) => {
-				this.qrDataURL = url;
-			});
-		},
-	},
+      qrcode.toDataURL(this.qrContent, { width: 200 }).then(url => {
+        this.qrDataURL = url
+      })
+    },
+  },
 
-	mounted(): void {
-		this.generateQR();
-	},
+  mounted(): void {
+    this.generateQR()
+  },
 
-	name: "AppQRButton",
+  name: 'AppQRButton',
 
-	props: {
-		qrContent: {
-			required: true,
-			type: String,
-		},
+  props: {
+    qrContent: {
+      required: true,
+      type: String,
+    },
 
-		title: {
-			default: "",
-			required: false,
-			type: String,
-		},
-	},
+    title: {
+      default: '',
+      required: false,
+      type: String,
+    },
+  },
 
-	watch: {
-		qrContent() {
-			this.generateQR();
-		},
-	},
-});
+  watch: {
+    qrContent() {
+      this.generateQR()
+    },
+  },
+})
 </script>

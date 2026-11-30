@@ -33,14 +33,14 @@ func TestRawBinaryStreamingEndpointE2E(t *testing.T) {
 
 	// 1. Submit raw binary payload via POST /api/create/raw
 	binaryContent := []byte{0x00, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x13, 0x37}
-	req, err := http.NewRequest(http.MethodPost, testServer.URL+"/create/raw", bytes.NewReader(binaryContent))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, testServer.URL+"/create/raw", bytes.NewReader(binaryContent))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/octet-stream")
 
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	assert.Equal(t, http.StatusCreated, resp.StatusCode)
 
@@ -51,9 +51,11 @@ func TestRawBinaryStreamingEndpointE2E(t *testing.T) {
 	assert.NotEmpty(t, createResp.SecretID)
 
 	// 2. Fetch created secret via GET /api/get/{id}
-	getResp, err := client.Get(testServer.URL + "/get/" + createResp.SecretID)
+	getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, testServer.URL+"/get/"+createResp.SecretID, nil)
 	require.NoError(t, err)
-	defer getResp.Body.Close()
+	getResp, err := client.Do(getReq)
+	require.NoError(t, err)
+	defer func() { _ = getResp.Body.Close() }()
 
 	assert.Equal(t, http.StatusOK, getResp.StatusCode)
 
@@ -71,7 +73,7 @@ func TestRawBinaryStreamingEndpointE2E(t *testing.T) {
 	require.NoError(t, err)
 	respRaw2, err := client.Do(reqRaw2)
 	require.NoError(t, err)
-	defer respRaw2.Body.Close()
+	defer func() { _ = respRaw2.Body.Close() }()
 	require.Equal(t, http.StatusCreated, respRaw2.StatusCode)
 	var createResp2 apiResponse
 	require.NoError(t, json.NewDecoder(respRaw2.Body).Decode(&createResp2))
@@ -81,7 +83,7 @@ func TestRawBinaryStreamingEndpointE2E(t *testing.T) {
 	getOctetReq.Header.Set("Accept", "application/octet-stream")
 	getOctetResp, err := client.Do(getOctetReq)
 	require.NoError(t, err)
-	defer getOctetResp.Body.Close()
+	defer func() { _ = getOctetResp.Body.Close() }()
 	require.Equal(t, http.StatusOK, getOctetResp.StatusCode)
 	octetBytes, err := io.ReadAll(getOctetResp.Body)
 	require.NoError(t, err)
@@ -103,16 +105,22 @@ func TestCreateRequestMaxBytes413(t *testing.T) {
 
 	// Oversized JSON body (> 64 bytes + 1 MiB envelope) returns 413 Request Entity Too Large
 	oversizedJSON := `{"secret":"` + strings.Repeat("X", (1<<20)+128) + `"}`
-	respJSON, err := http.Post(testServer.URL+"/create", "application/json", strings.NewReader(oversizedJSON))
+	reqJSON, err := http.NewRequestWithContext(t.Context(), http.MethodPost, testServer.URL+"/create", strings.NewReader(oversizedJSON))
 	require.NoError(t, err)
-	defer respJSON.Body.Close()
+	reqJSON.Header.Set("Content-Type", "application/json")
+	respJSON, err := (&http.Client{}).Do(reqJSON)
+	require.NoError(t, err)
+	defer func() { _ = respJSON.Body.Close() }()
 	assert.Equal(t, http.StatusRequestEntityTooLarge, respJSON.StatusCode)
 
 	// Oversized raw binary body (> 64 bytes) returns 413 Request Entity Too Large
 	oversizedRaw := bytes.Repeat([]byte{0x41}, 128)
-	respRaw, err := http.Post(testServer.URL+"/create/raw", "application/octet-stream", bytes.NewReader(oversizedRaw))
+	reqRaw, err := http.NewRequestWithContext(t.Context(), http.MethodPost, testServer.URL+"/create/raw", bytes.NewReader(oversizedRaw))
 	require.NoError(t, err)
-	defer respRaw.Body.Close()
+	reqRaw.Header.Set("Content-Type", "application/octet-stream")
+	respRaw, err := (&http.Client{}).Do(reqRaw)
+	require.NoError(t, err)
+	defer func() { _ = respRaw.Body.Close() }()
 	assert.Equal(t, http.StatusRequestEntityTooLarge, respRaw.StatusCode)
 }
 
@@ -133,7 +141,7 @@ func TestBinaryStorageNormalizationCrossBackends(t *testing.T) {
 
 	// Verify one-time destruction
 	_, _, err = store.ReadAndDestroy(id)
-	assert.Error(t, err)
+	require.Error(t, err)
 }
 
 func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
@@ -163,14 +171,14 @@ func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
 			defer server.Close()
 
 			// 1. Post raw binary data to /api/create/raw
-			req, err := http.NewRequest(http.MethodPost, server.URL+"/create/raw", bytes.NewReader(rawBinaryPayload))
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/create/raw", bytes.NewReader(rawBinaryPayload))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/octet-stream")
 
 			client := &http.Client{}
 			resp, err := client.Do(req)
 			require.NoError(t, err)
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 
 			assert.Equal(t, http.StatusCreated, resp.StatusCode)
 
@@ -181,9 +189,11 @@ func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
 			assert.NotEmpty(t, createResp.SecretID)
 
 			// 2. Fetch raw binary data from /api/get/{id}
-			getResp, err := client.Get(server.URL + "/get/" + createResp.SecretID)
+			getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/get/"+createResp.SecretID, nil)
 			require.NoError(t, err)
-			defer getResp.Body.Close()
+			getResp, err := client.Do(getReq)
+			require.NoError(t, err)
+			defer func() { _ = getResp.Body.Close() }()
 
 			assert.Equal(t, http.StatusOK, getResp.StatusCode)
 

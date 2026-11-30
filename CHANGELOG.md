@@ -3,6 +3,27 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.5] - 2026-11-23
+
+### Added
+- **Full-Router, CLI Subprocess, & Storage Concurrency E2E Coverage (`production_e2e_test.go`, `cmd/ots-cli/cli_e2e_test.go`, `main_test.go`, `pkg/storage/`):**
+  - Expanded `production_e2e_test.go` with full `setupHTTPHandler()` E2E coverage (`TestFullRouterSecurityAndEdgeCasesE2E`, `TestAuthSecurityRegressionFullRouterE2E`) testing CSP/nonce/`nosniff`/`DENY`/`no-referrer` headers, `.woff2` MIME, `/metrics` `403`, `Sec-Fetch-Site: cross-site` CSRF blocking, default XFF anti-spoofing with `429` rate limiting, `413` `MaxBytesReader`, raw non-UTF-8 `base64`/`application/octet-stream` retrieval, form-urlencoded `reads` validation, and local/ForwardAuth RBAC/spoofing regressions.
+  - Expanded `TestAllFiveStorageBackendsLiveE2E` against live HTTP endpoints for Memory, real Redis/Valkey Lua execution via `github.com/alicebob/miniredis/v2` (`TestRedisRealLuaWithMiniredis`), loopback Memcached, disk SQLite restart, and disk BadgerDB restart, plus `testing/synctest` and `-race` concurrency tests in `pkg/storage/{memory,sqlite,badger}` and `ipRateLimiter`.
+  - Added compiled binary subprocess E2E (`TestSubprocessOTSServerAndCLIE2E` in `cmd/ots-cli/cli_e2e_test.go`) covering CLI exit codes `0..7`, `--user`, `--header`, `--key`, `--file-dir`, `--secret-from`, STDIN/`--no-trim`, `--raw`, `user add --create-ots-link`, and multi-read `burn`; fixed `FetchWithKeyContext` (`pkg/client/client.go`) to return `ErrInvalidURL` on empty fragment secret IDs and kept `Secret.serialize` (`pkg/client/otsMeta.go`) side-effect-free.
+  - Added `race_enabled_test.go` / `race_disabled_test.go` build-tagged attachment sizing in root and `pkg/client` to eliminate multi-GB `-race` OOMs while keeping full boundary sizes in standard test runs.
+- **Frontend Unit & Playwright Browser E2E Suites (`tests/ui/unit/components-and-crypto.test.ts`, `tests/ui/e2e/`):**
+  - Added Vitest coverage for `crypto.ts` (`enc`/`dec` `OTSGCM1`), `OTSMeta`, `GrowArea`, `AppDisplayURL`, `AppSecretDisplay` (two-phase wrong-key cached retry and `JSZip`/`SHA256SUMS`/Zip Slip sanitization), and `AppCreate` (`customBannerHTML` DOMPurify sanitization).
+  - Updated `tests/playwright.config.ts` (`go run . -customize tests/ui/e2e/customize.e2e.yaml`, `reuseExistingServer: !process.env.CI`), added `tests/ui/e2e/customize.e2e.yaml`, and expanded `tests/ui/e2e/ui-browser.spec.ts` to 5 specs including attachment ZIP inspection, multi-read burn, `401` UX, and bidirectional Playwright Chromium ↔ `ots-cli` cross-decryption.
+
+### Changed
+- **Documentation & Deployment Alignment (`docs/`, `tools/`, `Makefile`):**
+  - Reconciled `docs/openapi.yaml` with `201`/`200` status codes, `reads` body parameter, and `err_id` schema (updating `redocly build-docs` in `Makefile`), and aligned `docs/AUDIT.md`, `docs/AUTH.md`, `docs/LOGIN_FORM_LOCALAUTH.md`, `docs/BASE64OPT.md`, `docs/OTSMeta-format.md`, and `docs/IMPROVEMENTS.md` with implemented behavior.
+  - Aligned `docs/Dockerfile` (`golang:1.27-alpine`, binary path), `docs/k8s_example.yml` (`>= 256Mi` memory limits), `tools/ots.service`, `tools/ots.sysconfig`, and `tools/ots-config.yaml` (full 24-field `Customize` reference and systemd hardening).
+- **Zero-Warning Lint & Type-Check Gate (All 6 Go Modules, `tsc`, `oxlint`, `eslint`, `Makefile`):**
+  - Resolved all `golangci-lint` findings (`.`, `pkg/client`, `pkg/customization`, `pkg/tplfunc`, `ci/translate`, `cmd/ots-cli`, plus `--build-tags=e2e`), unified `gci` config on `prefix(github.com/edsilegxrepo/ots)`, added `src/env.d.ts` and `.oxlintrc.json`, configured `eslint.config.mjs` (`vue/comment-directive` + `camelcase: ["error", { properties: "never" }]` + targeted trusted `vue/no-v-html` annotations) for `eslint src --max-warnings 0`, and added a unified `make lint` target.
+
+---
+
 ## [v1.50.4] - 2026-11-22
 
 ### Changed

@@ -1,27 +1,54 @@
-################################
-# OTS systemd environment
-################################
+###############################################################################
+# OTS systemd / Server & CLI Environment Reference
+# Install at /etc/sysconfig/ots (RHEL/Fedora), /etc/default/ots (Debian/Ubuntu),
+# or /etc/ots/ots.env. main.go reads these variables directly at startup.
+###############################################################################
 
-# Redis connection string redis://USER:PWD@HOST:PORT/DB
-REDIS_URL="redis://default:__PASSWORD__@127.0.0.1:6379/0"
+# --- HTTP Listener & TLS ---
+# IP/Port to listen on (default ":3000"; hardened to 127.0.0.1:3000 when TLS is disabled and unset)
+LISTEN="127.0.0.1:3000"
+# Enable native HTTPS/TLS termination ("true" / "false", default "false")
+ENABLE_TLS="false"
+# Paths to TLS certificate and private key (required when ENABLE_TLS=true)
+# CERT_FILE="/etc/ots/tls/server.crt"
+# KEY_FILE="/etc/ots/tls/server.key"
 
-# Key prefix to store the keys under (Default io.ots.secret)
-REDIS_KEY="com.__ENTITY__.ots"
+# --- Storage Backend ---
+# Storage type or URI scheme:
+#   mem                          - In-memory (ephemeral, single instance)
+#   sqlite:///var/lib/ots/ots.db - Embedded SQLite WAL database
+#   badger:///var/lib/ots/badger - Embedded BadgerDB key-value store
+#   redis://...                  - Redis / Valkey (reads REDIS_URL when storage-type is "redis")
+#   memcached                    - Memcached (uses MEMCACHED_SERVERS or memcached://host1:11211,host2:11211)
+STORAGE_TYPE="mem"
+# Redis connection string (redis://USER:PWD@HOST:PORT/DB or rediss://...)
+# REDIS_URL="redis://default:__PASSWORD__@127.0.0.1:6379/0"
+# Redis key prefix for stored secrets (default "io.ots.secret")
+# REDIS_KEY="com.__ENTITY__.ots"
+# Comma-separated Memcached servers when STORAGE_TYPE="memcached"
+# MEMCACHED_SERVERS="127.0.0.1:11211"
 
-# Expiry of the keys in seconds (Default 0 = no expiry)
-# 3 days
-# SECRET_EXPIRY="259200"
-# 7 days
+# --- Application Config, Security & IAM ---
+# Path to customization YAML file (see tools/ots-config.yaml)
+CUSTOMIZE="/etc/ots/config.yaml"
+# Path to IAM authentication/RBAC YAML configuration file (optional)
+# IAM_CONFIG="/etc/ots/iam.yaml"
+# Default maximum secret lifetime in seconds (default 86400 = 24h; 604800 = 7d; 0 = unlimited)
 SECRET_EXPIRY="604800"
 
-# Listener Bindings - IP/Port to listen on (default ":3000")
-OTS_LISTENER="127.0.0.1:3000"
+# --- Logging ---
+# Log verbosity: debug, info, warning, error (default "info")
+LOG_LEVEL="info"
+# Log output format: text, json, ndjson (default "text")
+LOG_FORMAT="text"
+# Emit structured HTTP access log entries ("true" / "false", default "true")
+LOG_REQUESTS="true"
+# Optional file path for appending logs (if omitted, logs go to stdout/stderr/journald)
+# Ensure systemd ReadWritePaths permits the parent directory when enabled.
+# LOG_FILE_PATH="/var/log/ots/ots.log"
 
-# Storage to use for putting secrets to (default: mem, can be redis as well)
-OTS_STORAGE="redis"
-
-# Set log level (debug, info, warning, error) (default "info")
-OTS_LOG_LEVEL="info"
-
-# YAML file containing the definitions of customizations
-OTS_CONFIG="/etc/ots/config.yaml"
+# --- CLI (`ots-cli`) Environment Variables (for host/operator shells) ---
+# Default OTS server base URL used by `ots-cli create` and `ots-cli info`
+# OTS_INSTANCE="https://ots.example.com/"
+# HTTP request timeout duration for `pkg/client` & `ots-cli` (default "30s")
+# OTS_CLIENT_TIMEOUT="30s"

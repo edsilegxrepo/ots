@@ -37,7 +37,7 @@ func CreateStorageEngine(storageURL string) (storage.Storage, error) {
 		return memory.New(), nil
 	}
 
-	scheme := ""
+	var scheme string
 	if s, _, ok := strings.Cut(trimmed, "://"); ok {
 		scheme = strings.ToLower(s)
 	} else if s, _, ok := strings.Cut(trimmed, ":"); ok {
@@ -50,18 +50,26 @@ func CreateStorageEngine(storageURL string) (storage.Storage, error) {
 		scheme = strings.ToLower(u.Scheme)
 	}
 
+	var (
+		store storage.Storage
+		err   error
+	)
 	switch scheme {
 	case "memory":
 		return memory.New(), nil
 	case "redis", "rediss":
-		return redis.New(trimmed)
+		store, err = redis.New(trimmed)
 	case "memcached":
-		return memcached.New(trimmed)
+		store, err = memcached.New(trimmed)
 	case "sqlite":
-		return sqlite.New(trimmed)
+		store, err = sqlite.New(trimmed)
 	case "badger":
-		return badger.New(trimmed)
+		store, err = badger.New(trimmed)
 	default:
 		return nil, fmt.Errorf("unsupported storage scheme: %s", scheme)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("initializing %s storage: %w", scheme, err)
+	}
+	return store, nil
 }

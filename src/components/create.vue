@@ -28,16 +28,16 @@
   >
     <!-- Safe: Trusted internal translation string from i18n.yaml -->
     <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
+    <!-- eslint-disable vue/no-v-html -->
     <div
       class="card-header bg-info-subtle"
       v-html="$t('title-secret-create-disabled')"
     />
-    <!-- Safe: Trusted internal translation string from i18n.yaml -->
-    <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <div
       class="card-body"
       v-html="$t('text-secret-create-disabled')"
     />
+    <!-- eslint-enable vue/no-v-html -->
   </div>
 
   <!-- Creation possible -->
@@ -48,6 +48,7 @@
     <!-- Safe: Trusted internal translation string from i18n.yaml -->
     <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <div class="card-header bg-primary-subtle d-flex justify-content-between align-items-center">
+      <!-- eslint-disable-next-line vue/no-v-html -->
       <span v-html="$t('title-new-secret')" />
       <button
         type="button"
@@ -62,11 +63,13 @@
     <div class="card-body">
       <!-- Safe: Custom banner HTML sanitized with DOMPurify -->
       <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
+      <!-- eslint-disable vue/no-v-html -->
       <div
         v-if="sanitizedCustomBannerHTML"
         class="alert alert-info mb-3"
         v-html="sanitizedCustomBannerHTML"
       />
+      <!-- eslint-enable vue/no-v-html -->
       <form
         class="row"
         @submit.prevent="createSecret"
@@ -74,8 +77,14 @@
         <div class="col-12 mb-3">
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
             <div class="d-flex align-items-center gap-2">
-              <label for="createSecretData" class="form-label mb-0 fw-semibold">{{ $t('label-secret-data') }}</label>
-              <span class="badge bg-success-subtle text-success-emphasis border border-success-subtle font-monospace" title="End-to-end client encryption using AES-256-GCM AEAD (PBKDF2-SHA256)">
+              <label
+                for="createSecretData"
+                class="form-label mb-0 fw-semibold"
+              >{{ $t('label-secret-data') }}</label>
+              <span
+                class="badge bg-success-subtle text-success-emphasis border border-success-subtle font-monospace"
+                title="End-to-end client encryption using AES-256-GCM AEAD (PBKDF2-SHA256)"
+              >
                 <i class="fas fa-lock me-1" /> AES-256-GCM
               </span>
             </div>
@@ -115,7 +124,10 @@
             @drop.prevent="handleDropFiles"
           >
             <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
-              <label for="createSecretFiles" class="form-label mb-0 fw-semibold">
+              <label
+                for="createSecretFiles"
+                class="form-label mb-0 fw-semibold"
+              >
                 <i class="fas fa-cloud-arrow-up me-1 text-secondary" /> {{ $t('label-secret-files') }}
               </label>
               <span
@@ -147,7 +159,10 @@
                   {{ ext }}
                 </span>
               </template>
-              <details v-else-if="supportedExtensionsList.length > 5" class="d-inline">
+              <details
+                v-else-if="supportedExtensionsList.length > 5"
+                class="d-inline"
+              >
                 <summary class="text-secondary cursor-pointer">
                   {{ $t('label-supported-extensions') }} ({{ supportedExtensionsList.length }} types)
                 </summary>
@@ -217,7 +232,11 @@
                   class="col-form-label me-2 text-nowrap small fw-semibold"
                   for="createSecretReads"
                 >{{ $t('label-reusability') }}</label>
-                <div class="btn-group btn-group-sm" role="group" aria-label="Reusability choices">
+                <div
+                  class="btn-group btn-group-sm"
+                  role="group"
+                  aria-label="Reusability choices"
+                >
                   <button
                     type="button"
                     class="btn shadow-sm"
@@ -307,7 +326,10 @@
             <label class="form-label fw-bold small text-uppercase text-secondary me-3">
               {{ $t('label-message-format') }}
             </label>
-            <div class="btn-group" role="group">
+            <div
+              class="btn-group"
+              role="group"
+            >
               <button
                 type="button"
                 class="btn btn-sm"
@@ -347,7 +369,10 @@
           <div class="mb-2">
             <div class="d-flex justify-content-between align-items-center mb-1">
               <div class="d-flex align-items-center gap-2">
-                <label for="modalSenderNoteInput" class="form-label mb-0">
+                <label
+                  for="modalSenderNoteInput"
+                  class="form-label mb-0"
+                >
                   {{ $t('label-message-text') }}
                 </label>
                 <button
@@ -410,33 +435,33 @@
 </template>
 
 <script lang="ts">
-import DOMPurify from "dompurify";
-import { defineComponent } from "vue";
-import appCrypto from "../crypto.ts";
-import { bytesToHuman, generatePassphrase } from "../helpers";
-import OTSMeta from "../ots-meta";
-import FilesDisplay from "./fileDisplay.vue";
-import GrowArea from "./growarea.vue";
+import { bytesToHuman, generatePassphrase } from '../helpers'
+import appCrypto from '../crypto.ts'
+import { defineComponent } from 'vue'
+import DOMPurify from 'dompurify'
+import FilesDisplay from './fileDisplay.vue'
+import GrowArea from './growarea.vue'
+import OTSMeta from '../ots-meta'
 
 const defaultFormatTemplates: Record<string, string> = {
-	text: "Ticket #402 - Staging DB Credentials",
-	md: "**Ticket**: #402\n**Environment**: Staging\n- *Note*: Valid for 24h",
-	html: "<div><strong>Ticket:</strong> #402</div>\n<div><em>Environment:</em> Staging</div>",
-	json: `{\n  "ticket": "#402",\n  "environment": "staging"\n}`,
-};
+  html: '<div><strong>Ticket:</strong> #402</div>\n<div><em>Environment:</em> Staging</div>',
+  json: `{\n  "ticket": "#402",\n  "environment": "staging"\n}`,
+  md: '**Ticket**: #402\n**Environment**: Staging\n- *Note*: Valid for 24h',
+  text: 'Ticket #402 - Staging DB Credentials',
+}
 
 const defaultExpiryChoices = [
-	90 * 86400, // 90 days
-	30 * 86400, // 30 days
-	7 * 86400, // 7 days
-	3 * 86400, // 3 days
-	24 * 3600, // 1 day
-	12 * 3600, // 12 hours
-	4 * 3600, // 4 hours
-	60 * 60, // 1 hour
-	30 * 60, // 30 minutes
-	5 * 60, // 5 minutes
-];
+  90 * 86400, // 90 days
+  30 * 86400, // 30 days
+  7 * 86400, // 7 days
+  3 * 86400, // 3 days
+  24 * 3600, // 1 day
+  12 * 3600, // 12 hours
+  4 * 3600, // 4 hours
+  60 * 60, // 1 hour
+  30 * 60, // 30 minutes
+  5 * 60, // 5 minutes
+]
 
 /*
  * We define an internal max file-size which cannot get exceeded even
@@ -447,452 +472,452 @@ const defaultExpiryChoices = [
  * that will appear somewhen in the future but for now we just "fix"
  * the issue by disallowing bigger files.
  */
-const internalMaxFileSize = 64 * 1024 * 1024; // 64 MiB
+const internalMaxFileSize = 64 * 1024 * 1024 // 64 MiB
 
 export default defineComponent({
-	components: { FilesDisplay, GrowArea },
+  components: { FilesDisplay, GrowArea },
 
-	computed: {
-		canCreate(): boolean {
-			return (
-				(this.secret.trim().length > 0 || this.selectedFileMeta.length > 0) &&
+  computed: {
+    acceptedTypesPattern(): string {
+      if (
+        Array.isArray((this.customize as any).resolvedAcceptedExtensions) &&
+				(this.customize as any).resolvedAcceptedExtensions.length > 0
+      ) {
+        return (this.customize as any).resolvedAcceptedExtensions.join(',')
+      }
+      return this.customize.acceptedFileTypes || ''
+    },
+
+    canCreate(): boolean {
+      return (
+        (this.secret.trim().length > 0 || this.selectedFileMeta.length > 0) &&
 				!this.maxFileSizeExceeded &&
 				!this.maxSecretSizeExceeded &&
 				!this.invalidFilesSelected
-			);
-		},
+      )
+    },
 
-		customize(): any {
-			return window.OTSCustomize || {};
-		},
+    customize(): any {
+      return window.OTSCustomize || {}
+    },
 
-		sanitizedCustomBannerHTML(): string {
-			return DOMPurify.sanitize(this.customize.customBannerHTML || "");
-		},
+    estimatedPayloadSize(): number {
+      const secretBytes = new TextEncoder().encode(this.secret || '').length
+      const rawAttachmentBytes = this.fileSize
+      // Match encrypted base64 expansion (~1.33x per base64 pass; attachments encode inside OTSMeta + outer ciphertext)
+      return Math.ceil((secretBytes + rawAttachmentBytes * (16 / 9) + 512) * 1.35)
+    },
 
-		expiryChoices(): Record<string, string | null>[] {
-			const choices: Record<string, string | null>[] = [];
+    expiryChoices(): Record<string, string | null>[] {
+      const choices: Record<string, string | null>[] = []
 
-			if (!this.customize.disableDefaultExpiry) {
-				let defaultLabel = this.$t("expire-default");
-				if (window.maxSecretExpire > 0) {
-					const choice = window.maxSecretExpire;
-					let defaultDuration = "";
-					if (choice >= 86400) {
-						defaultDuration = this.$t(
-							"expire-n-days",
-							Math.round(choice / 86400),
-						);
-					} else if (choice >= 3600) {
-						defaultDuration = this.$t(
-							"expire-n-hours",
-							Math.round(choice / 3600),
-						);
-					} else if (choice >= 60) {
-						defaultDuration = this.$t(
-							"expire-n-minutes",
-							Math.round(choice / 60),
-						);
-					} else {
-						defaultDuration = this.$t("expire-n-seconds", choice);
-					}
-					defaultLabel += ` (${defaultDuration})`;
-				}
-				choices.push({ text: defaultLabel, value: null as string | null });
-			}
+      if (!this.customize.disableDefaultExpiry) {
+        let defaultLabel = this.$t('expire-default')
+        if (window.maxSecretExpire > 0) {
+          const choice = window.maxSecretExpire
+          let defaultDuration: string
+          if (choice >= 86400) {
+            defaultDuration = this.$t(
+              'expire-n-days',
+              Math.round(choice / 86400),
+            )
+          } else if (choice >= 3600) {
+            defaultDuration = this.$t(
+              'expire-n-hours',
+              Math.round(choice / 3600),
+            )
+          } else if (choice >= 60) {
+            defaultDuration = this.$t(
+              'expire-n-minutes',
+              Math.round(choice / 60),
+            )
+          } else {
+            defaultDuration = this.$t('expire-n-seconds', choice)
+          }
+          defaultLabel += ` (${defaultDuration})`
+        }
+        choices.push({ text: defaultLabel, value: null as string | null })
+      }
 
-			for (const choice of this.customize.expiryChoices ||
+      for (const choice of this.customize.expiryChoices ||
 				defaultExpiryChoices) {
-				if (window.maxSecretExpire > 0 && choice > window.maxSecretExpire) {
-					continue;
-				}
+        if (window.maxSecretExpire > 0 && choice > window.maxSecretExpire) {
+          continue
+        }
 
-				const option = { text: "", value: String(choice) };
-				if (choice >= 86400) {
-					option.text = this.$t("expire-n-days", Math.round(choice / 86400));
-				} else if (choice >= 3600) {
-					option.text = this.$t("expire-n-hours", Math.round(choice / 3600));
-				} else if (choice >= 60) {
-					option.text = this.$t("expire-n-minutes", Math.round(choice / 60));
-				} else {
-					option.text = this.$t("expire-n-seconds", choice);
-				}
+        const option = { text: '', value: String(choice) }
+        if (choice >= 86400) {
+          option.text = this.$t('expire-n-days', Math.round(choice / 86400))
+        } else if (choice >= 3600) {
+          option.text = this.$t('expire-n-hours', Math.round(choice / 3600))
+        } else if (choice >= 60) {
+          option.text = this.$t('expire-n-minutes', Math.round(choice / 60))
+        } else {
+          option.text = this.$t('expire-n-seconds', choice)
+        }
 
-				choices.push(option);
-			}
+        choices.push(option)
+      }
 
-			return choices;
-		},
+      return choices
+    },
 
-		invalidFilesSelected(): boolean {
-			if (
-				!this.customize ||
+    invalidFilesSelected(): boolean {
+      if (
+        !this.customize ||
 				!this.customize.acceptedFileTypes ||
-				this.customize.acceptedFileTypes === ""
-			) {
-				// No limitation configured, no need to check
-				return false;
-			}
+				this.customize.acceptedFileTypes === ''
+      ) {
+        // No limitation configured, no need to check
+        return false
+      }
 
-			const accepted = this.customize.acceptedFileTypes.split(",");
-			for (const fm of this.selectedFileMeta) {
-				let isAccepted = false;
+      const accepted = this.customize.acceptedFileTypes.split(',')
+      for (const fm of this.selectedFileMeta) {
+        let isAccepted = false
 
-				for (const a of accepted) {
-					isAccepted ||= this.isAcceptedBy(fm, a);
-				}
+        for (const a of accepted) {
+          isAccepted ||= this.isAcceptedBy(fm, a)
+        }
 
-				if (!isAccepted) {
-					// Well we only needed one rejected
-					return true;
-				}
-			}
+        if (!isAccepted) {
+          // Well we only needed one rejected
+          return true
+        }
+      }
 
-			// We found no reason to reject: This is fine!
-			return false;
-		},
+      // We found no reason to reject: This is fine!
+      return false
+    },
 
-		isSecureEnvironment(): boolean {
-			return Boolean(window.crypto.subtle);
-		},
+    isSecureEnvironment(): boolean {
+      return Boolean(window.crypto.subtle)
+    },
 
-		maxFileSize(): number {
-			const size = Number(this.customize?.maxAttachmentSizeTotal);
-			return !size || size === 0
-				? internalMaxFileSize
-				: Math.min(internalMaxFileSize, size);
-		},
+    maxFileSize(): number {
+      const size = Number(this.customize?.maxAttachmentSizeTotal)
+      return !size || size === 0
+        ? internalMaxFileSize
+        : Math.min(internalMaxFileSize, size)
+    },
 
-		estimatedPayloadSize(): number {
-			const secretBytes = new TextEncoder().encode(this.secret || "").length;
-			const rawAttachmentBytes = this.fileSize;
-			// Match encrypted base64 expansion (~1.33x per base64 pass; attachments encode inside OTSMeta + outer ciphertext)
-			return Math.ceil((secretBytes + rawAttachmentBytes * (16 / 9) + 512) * 1.35);
-		},
+    maxFileSizeExceeded(): boolean {
+      return this.fileSize > this.maxFileSize
+    },
 
-		maxFileSizeExceeded(): boolean {
-			return this.fileSize > this.maxFileSize;
-		},
+    maxSecretSizeExceeded(): boolean {
+      const maxSecret = Number(this.customize?.maxSecretSize)
+      return Boolean(maxSecret > 0 && this.estimatedPayloadSize > maxSecret)
+    },
 
-		maxSecretSizeExceeded(): boolean {
-			const maxSecret = Number(this.customize?.maxSecretSize);
-			return Boolean(maxSecret > 0 && this.estimatedPayloadSize > maxSecret);
-		},
+    sanitizedCustomBannerHTML(): string {
+      return DOMPurify.sanitize(this.customize.customBannerHTML || '')
+    },
 
-		showCreateForm(): boolean {
-			return this.canWrite && this.isSecureEnvironment;
-		},
+    showCreateForm(): boolean {
+      return this.canWrite && this.isSecureEnvironment
+    },
 
-		acceptedTypesPattern(): string {
-			if (
-				Array.isArray((this.customize as any).resolvedAcceptedExtensions) &&
-				(this.customize as any).resolvedAcceptedExtensions.length > 0
-			) {
-				return (this.customize as any).resolvedAcceptedExtensions.join(",");
-			}
-			return this.customize.acceptedFileTypes || "";
-		},
-
-		/**
+    /**
 		 * supportedExtensionsList resolves the array of allowed extension strings (.png, .pdf, .zip)
 		 * to display in the file attachment section.
 		 */
-		supportedExtensionsList(): string[] {
-			if (
-				Array.isArray((this.customize as any).resolvedAcceptedExtensions) &&
+    supportedExtensionsList(): string[] {
+      if (
+        Array.isArray((this.customize as any).resolvedAcceptedExtensions) &&
 				(this.customize as any).resolvedAcceptedExtensions.length > 0
-			) {
-				return (this.customize as any).resolvedAcceptedExtensions;
-			}
-			if (this.customize && this.customize.acceptedFileTypes) {
-				return this.customize.acceptedFileTypes
-					.split(",")
-					.map((s: string) => s.trim())
-					.filter(Boolean);
-			}
-			return [];
-		},
-	},
+      ) {
+        return (this.customize as any).resolvedAcceptedExtensions
+      }
+      if (this.customize && this.customize.acceptedFileTypes) {
+        return this.customize.acceptedFileTypes
+          .split(',')
+          .map((s: string) => s.trim())
+          .filter(Boolean)
+      }
+      return []
+    },
+  },
 
-	created(): void {
-		this.checkWriteAccess();
-	},
+  created(): void {
+    this.checkWriteAccess()
+  },
 
-	data() {
-		return {
-			attachedFiles: [],
-			canWrite: null,
-			createRunning: false,
-			draftMessageFormat: "text",
-			draftSenderNote: "",
-			fileSize: 0,
-			isDragging: false,
-			maskSecretInput: false,
-			secret: "",
-			securePassword: null,
-			selectedExpiry: null,
-			selectedFileMeta: [],
-			selectedReads: 1,
-			senderMessageFormat: "text",
-			senderNote: "",
-			showMessageModal: false,
-			writeAccessError: false,
-		};
-	},
+  data() {
+    return {
+      attachedFiles: [],
+      canWrite: null,
+      createRunning: false,
+      draftMessageFormat: 'text',
+      draftSenderNote: '',
+      fileSize: 0,
+      isDragging: false,
+      maskSecretInput: false,
+      secret: '',
+      securePassword: null,
+      selectedExpiry: null,
+      selectedFileMeta: [],
+      selectedReads: 1,
+      senderMessageFormat: 'text',
+      senderNote: '',
+      showMessageModal: false,
+      writeAccessError: false,
+    }
+  },
 
-	emits: ["error", "navigate"],
+  emits: ['error', 'navigate'],
 
-	methods: {
-		bytesToHuman,
+  methods: {
+    appendFiles(fileList: FileList | File[]): void {
+      for (const file of fileList) {
+        this.attachedFiles.push({
+          fileObj: file,
+          id: window.crypto.randomUUID(),
+          name: file.name,
+          size: file.size,
+          type: file.type,
+        })
+      }
+      this.updateFileMeta()
+    },
 
-		openMessageModal(): void {
-			this.draftSenderNote = this.senderNote;
-			this.draftMessageFormat = this.senderMessageFormat || "text";
-			if (!this.draftSenderNote && defaultFormatTemplates[this.draftMessageFormat]) {
-				this.draftSenderNote = defaultFormatTemplates[this.draftMessageFormat];
-			}
-			this.showMessageModal = true;
-		},
+    bytesToHuman,
 
-		setFormatMode(fmt: string): void {
-			const isTemplateOrEmpty =
-				!this.draftSenderNote ||
-				Object.values(defaultFormatTemplates).includes(this.draftSenderNote.trim());
+    checkWriteAccess(): Promise<void> {
+      this.writeAccessError = false
+      return fetch('/api/isWritable', {
+        credentials: 'same-origin',
+        method: 'GET',
+        redirect: 'error',
+      })
+        .then(resp => {
+          if (resp.status === 204 || resp.ok) {
+            this.canWrite = true
+            return
+          }
+          if (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 405) {
+            this.canWrite = false
+            return
+          }
+          throw new Error(`unexpected status: ${resp.status}`)
+        })
+        .catch(() => {
+          this.canWrite = false
+          this.writeAccessError = true
+        })
+    },
 
-			this.draftMessageFormat = fmt;
+    clearMessageModal(): void {
+      this.draftSenderNote = ''
+    },
 
-			if (isTemplateOrEmpty && defaultFormatTemplates[fmt]) {
-				this.draftSenderNote = defaultFormatTemplates[fmt];
-			}
-		},
+    closeMessageModal(): void {
+      this.showMessageModal = false
+    },
 
-		insertFormatTemplate(): void {
-			if (defaultFormatTemplates[this.draftMessageFormat]) {
-				this.draftSenderNote = defaultFormatTemplates[this.draftMessageFormat];
-			}
-		},
+    // createSecret executes the secret creation after encrypting the secret
+    createSecret(): void {
+      if (!this.canCreate) {
+        return
+      }
 
-		closeMessageModal(): void {
-			this.showMessageModal = false;
-		},
+      // Encoding large files takes a while, prevent duplicate click on "create"
+      this.createRunning = true
+      this.securePassword = generatePassphrase(32)
 
-		clearMessageModal(): void {
-			this.draftSenderNote = "";
-		},
+      const meta = new OTSMeta()
+      meta.secret = this.secret
+      if (this.senderNote) {
+        meta.message = this.senderNote
+        meta.messageFormat = this.senderMessageFormat
+      }
 
-		saveMessageModal(): void {
-			const rawNote = this.draftSenderNote.trim().slice(0, 200);
+      if (this.attachedFiles.length > 0) {
+        for (const f of this.attachedFiles) {
+          meta.files.push(f.fileObj)
+        }
+      }
 
-			// Discard note if empty or matches an unmodified default template
-			const isUnmodifiedTemplate = Object.values(defaultFormatTemplates).includes(rawNote);
-			if (!rawNote || isUnmodifiedTemplate) {
-				this.senderNote = "";
-				this.showMessageModal = false;
-				return;
-			}
+      meta
+        .serialize()
+        .then(secret => appCrypto.enc(secret, this.securePassword))
+        .then(secret => {
+          let reqURL = '/api/create'
+          if (this.selectedExpiry !== null) {
+            reqURL = `/api/create?expire=${this.selectedExpiry}`
+          }
 
-			if (this.draftMessageFormat === "html" || this.draftMessageFormat === "md") {
-				this.senderNote = DOMPurify.sanitize(rawNote, {
-					ADD_ATTR: ["target"],
-					ALLOWED_ATTR: ["href", "title", "target", "rel", "class"],
-					ALLOWED_TAGS: [
-						"div", "span", "p", "strong", "b", "em", "i", "u", "code", "pre",
-						"ul", "ol", "li", "br", "hr", "a", "table", "thead", "tbody", "tr",
-						"th", "td", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"
-					],
-					ALLOW_DATA_ATTR: false,
-					FORBID_ATTR: ["style", "onerror", "onload", "onclick", "onmouseover"],
-					FORBID_TAGS: [
-						"script", "style", "iframe", "object", "embed", "form", "input",
-						"button", "select", "option", "meta", "link", "base", "svg", "math"
-					],
-				});
-			} else {
-				this.senderNote = rawNote;
-			}
-
-			this.senderMessageFormat = this.draftMessageFormat;
-			this.showMessageModal = false;
-		},
-
-		checkWriteAccess(): Promise<void> {
-			this.writeAccessError = false;
-			return fetch("/api/isWritable", {
-				credentials: "same-origin",
-				method: "GET",
-				redirect: "error",
-			})
-				.then((resp) => {
-					if (resp.status === 204 || resp.ok) {
-						this.canWrite = true;
-						return;
-					}
-					if (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 405) {
-						this.canWrite = false;
-						return;
-					}
-					throw new Error(`unexpected status: ${resp.status}`);
-				})
-				.catch(() => {
-					this.canWrite = false;
-					this.writeAccessError = true;
-				});
-		},
-
-		// createSecret executes the secret creation after encrypting the secret
-		createSecret(): void {
-			if (!this.canCreate) {
-				return;
-			}
-
-			// Encoding large files takes a while, prevent duplicate click on "create"
-			this.createRunning = true;
-			this.securePassword = generatePassphrase(32);
-
-			const meta = new OTSMeta();
-			meta.secret = this.secret;
-			if (this.senderNote) {
-				meta.message = this.senderNote;
-				meta.messageFormat = this.senderMessageFormat;
-			}
-
-			if (this.attachedFiles.length > 0) {
-				for (const f of this.attachedFiles) {
-					meta.files.push(f.fileObj);
-				}
-			}
-
-			meta
-				.serialize()
-				.then((secret) => appCrypto.enc(secret, this.securePassword))
-				.then((secret) => {
-					let reqURL = "/api/create";
-					if (this.selectedExpiry !== null) {
-						reqURL = `/api/create?expire=${this.selectedExpiry}`;
-					}
-
-					const bodyPayload: any = { secret };
-					if (this.selectedReads > 1) {
-						const cappedReads =
+          const bodyPayload: any = { secret }
+          if (this.selectedReads > 1) {
+            const cappedReads =
 							this.customize.maxSecretReads > 0
-								? Math.min(this.selectedReads, this.customize.maxSecretReads)
-								: this.selectedReads;
-						bodyPayload.reads = cappedReads;
-					}
+							  ? Math.min(this.selectedReads, this.customize.maxSecretReads)
+							  : this.selectedReads
+            bodyPayload.reads = cappedReads
+          }
 
-					return fetch(reqURL, {
-						body: JSON.stringify(bodyPayload),
-						headers: {
-							"content-type": "application/json",
-						},
-						method: "POST",
-					}).then((resp) => {
-						if (resp.status !== 201) {
-							// Server says "no"
-							this.$emit("error", this.$t("alert-something-went-wrong"));
-							return;
-						}
+          return fetch(reqURL, {
+            body: JSON.stringify(bodyPayload),
+            headers: {
+              'content-type': 'application/json',
+            },
+            method: 'POST',
+          }).then(resp => {
+            if (resp.status !== 201) {
+              // Server says "no"
+              this.$emit('error', this.$t('alert-something-went-wrong'))
+              return
+            }
 
-						return resp.json().then((data) => {
-							this.$emit("navigate", {
-								path: "/display-secret-url",
-								query: {
-									expiresAt: data.expires_at,
-									secretId: data.secret_id,
-									securePassword: this.securePassword,
-								},
-							});
-						});
-					});
-				})
-				.catch(() => {
-					this.$emit("error", this.$t("alert-something-went-wrong"));
-				})
-				.finally(() => {
-					this.createRunning = false;
-				});
-		},
+            return resp.json().then(data => {
+              this.$emit('navigate', {
+                path: '/display-secret-url',
+                query: {
+                  expiresAt: data.expires_at,
+                  secretId: data.secret_id,
+                  securePassword: this.securePassword,
+                },
+              })
+            })
+          })
+        })
+        .catch(() => {
+          this.$emit('error', this.$t('alert-something-went-wrong'))
+        })
+        .finally(() => {
+          this.createRunning = false
+        })
+    },
 
-		deleteFile(fileId: string): void {
-			this.attachedFiles = [...this.attachedFiles].filter(
-				(file) => file.id !== fileId,
-			);
-			this.updateFileMeta();
-		},
+    deleteFile(fileId: string): void {
+      this.attachedFiles = [...this.attachedFiles].filter(file => file.id !== fileId)
+      this.updateFileMeta()
+    },
 
-		handlePasteFile(file: File): void {
-			this.appendFiles([file]);
-		},
+    handleDropFiles(ev: DragEvent): void {
+      this.isDragging = false
+      if (ev.dataTransfer?.files?.length) {
+        this.appendFiles(ev.dataTransfer.files)
+      }
+    },
 
-		appendFiles(fileList: FileList | File[]): void {
-			for (const file of fileList) {
-				this.attachedFiles.push({
-					fileObj: file,
-					id: window.crypto.randomUUID(),
-					name: file.name,
-					size: file.size,
-					type: file.type,
-				});
-			}
-			this.updateFileMeta();
-		},
+    handlePasteFile(file: File): void {
+      this.appendFiles([file])
+    },
 
-		handleDropFiles(ev: DragEvent): void {
-			this.isDragging = false;
-			if (ev.dataTransfer?.files?.length) {
-				this.appendFiles(ev.dataTransfer.files);
-			}
-		},
+    handleSelectFiles(): void {
+      if (this.$refs.createSecretFiles?.files) {
+        this.appendFiles(this.$refs.createSecretFiles.files)
+      }
+      this.$refs.createSecretFiles.value = ''
+    },
 
-		handleSelectFiles(): void {
-			if (this.$refs.createSecretFiles?.files) {
-				this.appendFiles(this.$refs.createSecretFiles.files);
-			}
-			this.$refs.createSecretFiles.value = "";
-		},
+    insertFormatTemplate(): void {
+      if (defaultFormatTemplates[this.draftMessageFormat]) {
+        this.draftSenderNote = defaultFormatTemplates[this.draftMessageFormat]
+      }
+    },
 
-		isAcceptedBy(fileMeta: any, accept: string): boolean {
-			const fileNameLower = (fileMeta.name || "").toLowerCase();
-			if (
-				Array.isArray((this.customize as any).resolvedAcceptedExtensions) &&
+    isAcceptedBy(fileMeta: any, accept: string): boolean {
+      const fileNameLower = (fileMeta.name || '').toLowerCase()
+      if (
+        Array.isArray((this.customize as any).resolvedAcceptedExtensions) &&
 				(this.customize as any).resolvedAcceptedExtensions.length > 0 &&
-				(this.customize as any).resolvedAcceptedExtensions.some(
-					(ext: string) => fileNameLower.endsWith(ext.toLowerCase()),
-				)
-			) {
-				return true;
-			}
+				(this.customize as any).resolvedAcceptedExtensions.some((ext: string) => fileNameLower.endsWith(ext.toLowerCase()))
+      ) {
+        return true
+      }
 
-			const raw = accept.trim().toLowerCase();
-			if (!raw) return true;
+      const raw = accept.trim().toLowerCase()
+      if (!raw) {
+        return true
+      }
 
-			const fileTypeLower = (fileMeta.type || "").toLowerCase();
-			if (raw.endsWith("/*")) {
-				return fileTypeLower.startsWith(raw.slice(0, -1));
-			}
-			if (raw.includes("/")) {
-				return fileTypeLower === raw;
-			}
+      const fileTypeLower = (fileMeta.type || '').toLowerCase()
+      if (raw.endsWith('/*')) {
+        return fileTypeLower.startsWith(raw.slice(0, -1))
+      }
+      if (raw.includes('/')) {
+        return fileTypeLower === raw
+      }
 
-			let ext = raw.replace(/^\*/, "").trim();
-			if (!ext.startsWith(".")) ext = "." + ext;
-			return fileNameLower.endsWith(ext);
-		},
+      let ext = raw.replace(/^\*/, '').trim()
+      if (!ext.startsWith('.')) {
+        ext = `.${ext}`
+      }
+      return fileNameLower.endsWith(ext)
+    },
 
-		updateFileMeta(): void {
-			let cumSize = 0;
-			for (const f of this.attachedFiles) {
-				cumSize += f.size;
-			}
+    openMessageModal(): void {
+      this.draftSenderNote = this.senderNote
+      this.draftMessageFormat = this.senderMessageFormat || 'text'
+      if (!this.draftSenderNote && defaultFormatTemplates[this.draftMessageFormat]) {
+        this.draftSenderNote = defaultFormatTemplates[this.draftMessageFormat]
+      }
+      this.showMessageModal = true
+    },
 
-			this.fileSize = cumSize;
-			this.selectedFileMeta = this.attachedFiles.map((file) => ({
-				name: file.name,
-				type: file.type,
-			}));
-		},
-	},
+    saveMessageModal(): void {
+      const rawNote = this.draftSenderNote.trim().slice(0, 200)
 
-	name: "AppCreate",
-});
+      // Discard note if empty or matches an unmodified default template
+      const isUnmodifiedTemplate = Object.values(defaultFormatTemplates).includes(rawNote)
+      if (!rawNote || isUnmodifiedTemplate) {
+        this.senderNote = ''
+        this.showMessageModal = false
+        return
+      }
+
+      if (this.draftMessageFormat === 'html' || this.draftMessageFormat === 'md') {
+        this.senderNote = DOMPurify.sanitize(rawNote, {
+          ADD_ATTR: ['target'],
+          ALLOWED_ATTR: ['href', 'title', 'target', 'rel', 'class'],
+          ALLOWED_TAGS: [
+            'div', 'span', 'p', 'strong', 'b', 'em', 'i', 'u', 'code', 'pre',
+            'ul', 'ol', 'li', 'br', 'hr', 'a', 'table', 'thead', 'tbody', 'tr',
+            'th', 'td', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
+          ],
+          ALLOW_DATA_ATTR: false,
+          FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'onmouseover'],
+          FORBID_TAGS: [
+            'script', 'style', 'iframe', 'object', 'embed', 'form', 'input',
+            'button', 'select', 'option', 'meta', 'link', 'base', 'svg', 'math',
+          ],
+        })
+      } else {
+        this.senderNote = rawNote
+      }
+
+      this.senderMessageFormat = this.draftMessageFormat
+      this.showMessageModal = false
+    },
+
+    setFormatMode(fmt: string): void {
+      const isTemplateOrEmpty =
+				!this.draftSenderNote ||
+				Object.values(defaultFormatTemplates).includes(this.draftSenderNote.trim())
+
+      this.draftMessageFormat = fmt
+
+      if (isTemplateOrEmpty && defaultFormatTemplates[fmt]) {
+        this.draftSenderNote = defaultFormatTemplates[fmt]
+      }
+    },
+
+    updateFileMeta(): void {
+      let cumSize = 0
+      for (const f of this.attachedFiles) {
+        cumSize += f.size
+      }
+
+      this.fileSize = cumSize
+      this.selectedFileMeta = this.attachedFiles.map(file => ({
+        name: file.name,
+        type: file.type,
+      }))
+    },
+  },
+
+  name: 'AppCreate',
+})
 </script>

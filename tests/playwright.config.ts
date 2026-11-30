@@ -21,11 +21,11 @@ export default defineConfig({
     },
   },
   webServer: {
-    command: 'go run main.go',
+    command: 'go run . -customize tests/ui/e2e/customize.e2e.yaml',
     cwd: rootDir,
     url: 'http://127.0.0.1:3000',
-    reuseExistingServer: true,
-    timeout: 30000,
+    reuseExistingServer: !process.env.CI,
+    timeout: 60000,
   },
   projects: [
     {

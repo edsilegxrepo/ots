@@ -7,13 +7,20 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,10 +51,9 @@ func TestCLICreateAndFetchE2EAgainstLiveServer(t *testing.T) {
 			return
 		}
 
-		if strings.HasPrefix(r.URL.Path, "/api/get/") {
-			id := strings.TrimPrefix(r.URL.Path, "/api/get/")
-			secret, ok := secrets[id]
-			if !ok {
+		if id, ok := strings.CutPrefix(r.URL.Path, "/api/get/"); ok {
+			secret, exists := secrets[id]
+			if !exists {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
@@ -64,7 +70,7 @@ func TestCLICreateAndFetchE2EAgainstLiveServer(t *testing.T) {
 	defer server.Close()
 
 	// Client / CLI Create Secret
-	plainSecret := client.Secret{Secret: "Hello Live OTS Server E2E Secret!"}
+	plainSecret := client.Secret{Secret: "Hello Live OTS Server E2E Secret!"} //#nosec:G101 // Test fixture secret literal
 	secretURL, _, err := client.Create(server.URL, plainSecret, 10*time.Minute)
 	require.NoError(t, err)
 	assert.Contains(t, secretURL, server.URL)
@@ -77,7 +83,7 @@ func TestCLICreateAndFetchE2EAgainstLiveServer(t *testing.T) {
 
 	// Verify One-Time Read & Destroy Enforcement
 	_, err = client.Fetch(secretURL)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unexpected HTTP status 404")
 }
 
@@ -116,12 +122,12 @@ func TestCLIMultiAttachmentAndExtensionValidationE2E(t *testing.T) {
 	err = os.WriteFile(imgPath, []byte("\x89PNG\r\n\x1a\nFakeImageData"), 0o600)
 	require.NoError(t, err)
 
-	docContent, err := os.ReadFile(docPath)
+	docContent, err := os.ReadFile(docPath) //#nosec:G304 // Test reads temp file inside t.TempDir()
 	require.NoError(t, err)
-	imgContent, err := os.ReadFile(imgPath)
+	imgContent, err := os.ReadFile(imgPath) //#nosec:G304 // Test reads temp file inside t.TempDir()
 	require.NoError(t, err)
 
-	s := client.Secret{
+	s := client.Secret{ //#nosec:G101 // Test dummy payload
 		Secret: "CLI Multi-Attachment Secret Payload",
 		Attachments: []client.SecretAttachment{
 			{Name: "report.pdf", Type: "application/pdf", Content: docContent},
@@ -216,8 +222,8 @@ func TestCLITimeoutConfiguration(t *testing.T) {
 
 func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 	// Create valid encrypted payload using client SDK
-	secretID := "burn-test-uuid-1234"
-	secretKey := "12345678901234567890" // 20-char key
+	secretID := "burn-test-uuid-1234"   //#nosec:G101 // Test dummy secret ID
+	secretKey := "12345678901234567890" //#nosec:G101 // Test dummy key
 	validCiphertext, err := client.EncryptOpenSSL(secretKey, []byte("Burn Me Content"))
 	require.NoError(t, err)
 
@@ -273,7 +279,7 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 
 	// 2. Attempting to fetch burned secret again must return 404
 	_, err = client.Fetch(secURL)
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	// 3. Test infoRunE CLI handler against live server
 	err = infoRunE(infoCmd, []string{server.URL})
@@ -282,7 +288,7 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 
 func TestCLI_AES256GCM_E2EAgainstLiveServer(t *testing.T) {
 	// Create valid encrypted GCM payload using client SDK
-	secretID := "gcm-test-uuid-5678"
+	secretID := "gcm-test-uuid-5678" //#nosec:G101 // Test dummy secret ID
 	secretKey, err := client.GeneratePassword(32)
 	require.NoError(t, err)
 	assert.Len(t, secretKey, 32)
@@ -339,7 +345,7 @@ func TestCLIBurnRunEMultiReadSecret(t *testing.T) {
 						return
 					}
 					readsLeft--
-					_, _ = w.Write([]byte(`{"success":true,"secret":"payload","reads_remaining":` + string(rune(readsLeft)) + `}`))
+					_, _ = w.Write([]byte(`{"success":true,"secret":"payload","reads_remaining":` + strconv.Itoa(readsLeft) + `}`))
 					return
 				}
 
@@ -375,4 +381,320 @@ func TestMapExitCode(t *testing.T) {
 	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrRateLimited))
 	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrPayloadTooLarge))
 	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrStorageFull))
+}
+
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+func buildE2EBinaries(t *testing.T, dir string) (otsBin, cliBin string) {
+	t.Helper()
+
+	otsBin = filepath.Join(dir, "ots"+exeSuffix())
+	cliBin = filepath.Join(dir, "ots-cli"+exeSuffix())
+
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", otsBin, ".") //nolint:gosec // Test builds local workspace binary
+	buildCmd.Dir = filepath.Join("..", "..")
+	out, err := buildCmd.CombinedOutput()
+	require.NoError(t, err, "building ots binary: %s", string(out))
+
+	buildCLI := exec.CommandContext(t.Context(), "go", "build", "-o", cliBin, ".") //nolint:gosec // Test builds local CLI binary
+	out, err = buildCLI.CombinedOutput()
+	require.NoError(t, err, "building ots-cli binary: %s", string(out))
+
+	return otsBin, cliBin
+}
+
+func reserveLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+func startOTSSubprocess(t *testing.T, otsBin, customYAML, iamYAML string) (string, func()) {
+	t.Helper()
+
+	addr := reserveLoopbackAddr(t)
+	args := []string{"-listen", addr, "-storage-type", "mem", "-log-requests=false"}
+	if customYAML != "" {
+		args = append(args, "-customize", customYAML)
+	}
+	if iamYAML != "" {
+		args = append(args, "-iam-config", iamYAML)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(ctx, otsBin, args...) //nolint:gosec // Subprocess runs test binary we just compiled
+	var logBuf bytes.Buffer
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	require.NoError(t, cmd.Start())
+
+	stop := func() {
+		cancel()
+		_ = cmd.Wait()
+	}
+
+	baseURL := "http://" + addr
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/healthz", nil)
+		if reqErr == nil {
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return baseURL, stop
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	stop()
+	require.FailNowf(t, "ots server failed to become healthy", "logs:\n%s", logBuf.String())
+	return "", func() {}
+}
+
+func runCLI(t *testing.T, cliBin, stdin string, args ...string) (stdoutStr, stderrStr string, exitCode int) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), cliBin, args...) //nolint:gosec // Executes compiled test CLI binary
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	} else {
+		cmd.Stdin = strings.NewReader("")
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return stdout.String(), stderr.String(), 0
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return stdout.String(), stderr.String(), exitErr.ExitCode()
+	}
+	require.NoError(t, err)
+	return stdout.String(), stderr.String(), -1
+}
+
+func extractSecretURL(output string) string {
+	for line := range strings.SplitSeq(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "http://") && strings.Contains(trimmed, "#") {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func TestSubprocessOTSServerAndCLIE2E(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping compiled binary subprocess E2E test in short mode")
+	}
+
+	tmpDir := t.TempDir()
+	otsBin, cliBin := buildE2EBinaries(t, tmpDir)
+
+	customFile := filepath.Join(tmpDir, "custom.yaml")
+	require.NoError(t, os.WriteFile(customFile, []byte(`
+rateLimitCreate: 100
+maxSecretSize: 1048576
+maxSecretReads: 5
+disableReusabilityOverride: false
+acceptedFileTypes: "txt,bin"
+`), 0o600))
+
+	baseURL, stopServer := startOTSSubprocess(t, otsBin, customFile, "")
+	defer stopServer()
+
+	t.Run("CoreCLICommandsStdinNoTrimRawAndExit4", func(t *testing.T) {
+		testSubprocessCoreCLICommands(t, cliBin, baseURL)
+	})
+	t.Run("SecretFromAttachmentsSplitKeyWrongKeyExit5AndMultiBurn", func(t *testing.T) {
+		testSubprocessAttachmentsSplitBurn(t, tmpDir, cliBin, baseURL)
+	})
+	t.Run("UserAddOTSLinkAndAuthenticatedSubprocesses", func(t *testing.T) {
+		testSubprocessAuthAndOnboarding(t, tmpDir, otsBin, cliBin, customFile, baseURL)
+	})
+	t.Run("RemainingExitCodes0To7", func(t *testing.T) {
+		testSubprocessExitCodes(t, cliBin)
+	})
+}
+
+func testSubprocessCoreCLICommands(t *testing.T, cliBin, baseURL string) {
+	t.Helper()
+	out, _, code := runCLI(t, cliBin, "", "version")
+	require.Equal(t, ExitSuccess, code)
+	assert.NotEmpty(t, out)
+
+	out, _, code = runCLI(t, cliBin, "", "info", baseURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Contains(t, out, "Max Attachment Size Total")
+
+	out, _, code = runCLI(t, cliBin, "  trimmed-stdin  \n", "create", "--instance", baseURL)
+	require.Equal(t, ExitSuccess, code)
+	trimURL := extractSecretURL(out)
+	require.NotEmpty(t, trimURL)
+	fetched, _, code := runCLI(t, cliBin, "", "fetch", trimURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Equal(t, "trimmed-stdin", strings.TrimRight(fetched, "\r\n"))
+
+	_, _, code = runCLI(t, cliBin, "", "fetch", trimURL)
+	assert.Equal(t, ExitSecretNotFound, code)
+
+	out, _, code = runCLI(t, cliBin, "  keep-spaces  ", "create", "--no-trim", "--instance", baseURL)
+	require.Equal(t, ExitSuccess, code)
+	rawURL := extractSecretURL(out)
+	fetched, _, code = runCLI(t, cliBin, "", "fetch", rawURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Equal(t, "  keep-spaces  ", strings.TrimSuffix(strings.TrimSuffix(fetched, "\n"), "\r"))
+
+	out, _, code = runCLI(t, cliBin, "", "create", "--raw", "--instance", baseURL, "raw-endpoint-payload")
+	require.Equal(t, ExitSuccess, code)
+	binURL := extractSecretURL(out)
+	fetched, _, code = runCLI(t, cliBin, "", "fetch", binURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Equal(t, "raw-endpoint-payload", strings.TrimRight(fetched, "\r\n"))
+}
+
+func testSubprocessAttachmentsSplitBurn(t *testing.T, tmpDir, cliBin, baseURL string) {
+	t.Helper()
+	notePath := filepath.Join(tmpDir, "note.txt")
+	attPath := filepath.Join(tmpDir, "payload.txt")
+	badPath := filepath.Join(tmpDir, "blocked.exe")
+	require.NoError(t, os.WriteFile(notePath, []byte("from-file-secret"), 0o600))
+	require.NoError(t, os.WriteFile(attPath, []byte("attachment-bytes"), 0o600))
+	require.NoError(t, os.WriteFile(badPath, []byte("MZ"), 0o600))
+
+	_, _, code := runCLI(t, cliBin, "", "create", "-f", badPath, "--no-text", "--instance", baseURL)
+	assert.Equal(t, ExitInvalidArgs, code)
+
+	outDir := filepath.Join(tmpDir, "downloads")
+	require.NoError(t, os.MkdirAll(outDir, 0o700))
+	out, _, code := runCLI(t, cliBin, "", "create", "--secret-from", notePath, "-f", attPath, "--instance", baseURL)
+	require.Equal(t, ExitSuccess, code)
+	splitURL, secKey, splitErr := client.SplitSecretURL(extractSecretURL(out))
+	require.NoError(t, splitErr)
+
+	out, _, code = runCLI(t, cliBin, "", "create", "--reads", "2", "--instance", baseURL, "split-key-secret")
+	require.Equal(t, ExitSuccess, code)
+	splitMultiURL, mKey, splitErr := client.SplitSecretURL(extractSecretURL(out))
+	require.NoError(t, splitErr)
+
+	_, _, code = runCLI(t, cliBin, "", "fetch", "--key", "wrong-key-value", splitMultiURL)
+	assert.Equal(t, ExitDecryptionFailed, code)
+	fetched, _, code := runCLI(t, cliBin, "", "fetch", "--key", mKey, splitMultiURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Equal(t, "split-key-secret", strings.TrimRight(fetched, "\r\n"))
+
+	fetched, _, code = runCLI(t, cliBin, "", "fetch", "--key", secKey, "--file-dir", outDir, splitURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Equal(t, "from-file-secret", strings.TrimRight(fetched, "\r\n"))
+	savedBytes, err := os.ReadFile(filepath.Join(outDir, "payload.txt")) //#nosec:G304 // Reads temp file inside t.TempDir()
+	require.NoError(t, err)
+	assert.Equal(t, []byte("attachment-bytes"), savedBytes)
+
+	out, _, code = runCLI(t, cliBin, "", "create", "--reads", "3", "--instance", baseURL, "burn-multi-secret")
+	require.Equal(t, ExitSuccess, code)
+	burnURL := extractSecretURL(out)
+	_, _, code = runCLI(t, cliBin, "", "fetch", burnURL)
+	require.Equal(t, ExitSuccess, code)
+	_, _, code = runCLI(t, cliBin, "", "burn", burnURL)
+	require.Equal(t, ExitSuccess, code)
+	_, _, code = runCLI(t, cliBin, "", "fetch", burnURL)
+	assert.Equal(t, ExitSecretNotFound, code)
+}
+
+func testSubprocessAuthAndOnboarding(t *testing.T, tmpDir, otsBin, cliBin, customFile, baseURL string) {
+	t.Helper()
+	usersFile := filepath.Join(tmpDir, "users.yaml")
+	out, _, code := runCLI(t, cliBin, "", "user", "add", "--username", "bob", "--groups", "OTS-Creators", "--users-file", usersFile, "--create-ots-link", "--ots-url", baseURL)
+	require.Equal(t, ExitSuccess, code)
+	onboardURL := extractSecretURL(out)
+	require.NotEmpty(t, onboardURL)
+
+	onboardNote, _, code := runCLI(t, cliBin, "", "fetch", onboardURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Contains(t, onboardNote, "Username: bob")
+
+	_, _, code = runCLI(t, cliBin, "alice-pass-123\n", "user", "add", "--username", "alice", "--groups", "OTS-Creators", "--users-file", usersFile, "--password-stdin")
+	require.Equal(t, ExitSuccess, code)
+
+	iamLocal := filepath.Join(tmpDir, "iam-local.yaml")
+	require.NoError(t, os.WriteFile(iamLocal, fmt.Appendf(nil, `
+enabled: true
+connector: "local"
+usersFilePath: %q
+roles:
+  - name: "creator"
+    groups: ["OTS-Creators"]
+    permissions: ["secret:create", "secret:burn"]
+`, usersFile), 0o600))
+
+	authURL, stopAuth := startOTSSubprocess(t, otsBin, customFile, iamLocal)
+	defer stopAuth()
+
+	_, _, code = runCLI(t, cliBin, "", "create", "--instance", authURL, "unauth-denied")
+	assert.Equal(t, ExitAuthError, code)
+
+	out, _, code = runCLI(t, cliBin, "", "create", "-u", "alice:alice-pass-123", "--instance", authURL, "local-auth-ok")
+	require.Equal(t, ExitSuccess, code)
+	assert.NotEmpty(t, extractSecretURL(out))
+
+	iamFwd := filepath.Join(tmpDir, "iam-fwd.yaml")
+	require.NoError(t, os.WriteFile(iamFwd, []byte(`
+enabled: true
+connector: "forwardauth"
+connectors:
+  forwardauth:
+    enabled: true
+    userHeader: "Remote-User"
+    groupsHeader: "Remote-Groups"
+    headerDelimiter: ","
+    trustedProxies: ["127.0.0.1"]
+roles:
+  - name: "creator"
+    groups: ["OTS-Creators"]
+    permissions: ["secret:create"]
+`), 0o600))
+
+	fwdURL, stopFwd := startOTSSubprocess(t, otsBin, customFile, iamFwd)
+	defer stopFwd()
+
+	out, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: carol", "-H", "Remote-Groups: OTS-Creators", "--instance", fwdURL, "header-auth-ok")
+	require.Equal(t, ExitSuccess, code)
+	assert.NotEmpty(t, extractSecretURL(out))
+}
+
+func testSubprocessExitCodes(t *testing.T, cliBin string) {
+	t.Helper()
+	_, _, code := runCLI(t, cliBin, "", "nonexistent-command")
+	assert.Equal(t, ExitGeneralError, code)
+
+	_, _, code = runCLI(t, cliBin, "", "fetch", "http://127.0.0.1/nofragment")
+	assert.Equal(t, ExitInvalidArgs, code)
+
+	closedAddr := reserveLoopbackAddr(t)
+	_, _, code = runCLI(t, cliBin, "", "info", "http://"+closedAddr)
+	assert.Equal(t, ExitNetworkError, code)
+
+	quotaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/settings" {
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer quotaSrv.Close()
+
+	_, _, code = runCLI(t, cliBin, "", "create", "--instance", quotaSrv.URL, "quota-hit")
+	assert.Equal(t, ExitQuotaError, code)
 }

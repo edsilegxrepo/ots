@@ -83,57 +83,59 @@ func TestUserCLICommands(t *testing.T) {
 		la, err := auth.NewLocalAuthenticator(usersFile)
 		require.NoError(t, err)
 		users := la.ListUsers()
-		assert.Len(t, users, 0)
+		assert.Empty(t, users)
+	})
+}
+
+func TestUserAddWithOTSLinkSuppressesPlaintext(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/settings" {
+			_, _ = w.Write([]byte(`{"appTitle":"OTS","disableFileAttachment":false}`))
+			return
+		}
+		if r.URL.Path == "/api/create" && r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+			resp, _ := json.Marshal(map[string]any{
+				"success":   true,
+				"secret_id": "onboard-secret-id",
+			})
+			_, _ = w.Write(resp)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	linkUsersFile := filepath.Join(tmpDir, "users_ots_link.yaml")
+	cmd := userAddCmd
+	require.NoError(t, cmd.Flags().Set("username", "bob"))
+	require.NoError(t, cmd.Flags().Set("email", "bob@company.com"))
+	require.NoError(t, cmd.Flags().Set("users-file", linkUsersFile))
+	require.NoError(t, cmd.Flags().Set("create-ots-link", "true"))
+	require.NoError(t, cmd.Flags().Set("ots-url", srv.URL))
+	t.Cleanup(func() {
+		_ = cmd.Flags().Set("create-ots-link", "false")
 	})
 
-	t.Run("User Add With OTS Link Suppresses Plaintext Password", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			if r.URL.Path == "/api/settings" {
-				_, _ = w.Write([]byte(`{"appTitle":"OTS","disableFileAttachment":false}`))
-				return
-			}
-			if r.URL.Path == "/api/create" && r.Method == http.MethodPost {
-				w.WriteHeader(http.StatusCreated)
-				resp, _ := json.Marshal(map[string]any{
-					"success":   true,
-					"secret_id": "onboard-secret-id",
-				})
-				_, _ = w.Write(resp)
-				return
-			}
-			w.WriteHeader(http.StatusNotFound)
-		}))
-		defer srv.Close()
+	oldStdout := os.Stdout
+	rPipe, wPipe, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = wPipe
 
-		linkUsersFile := filepath.Join(tmpDir, "users_ots_link.yaml")
-		cmd := userAddCmd
-		require.NoError(t, cmd.Flags().Set("username", "bob"))
-		require.NoError(t, cmd.Flags().Set("email", "bob@company.com"))
-		require.NoError(t, cmd.Flags().Set("users-file", linkUsersFile))
-		require.NoError(t, cmd.Flags().Set("create-ots-link", "true"))
-		require.NoError(t, cmd.Flags().Set("ots-url", srv.URL))
-		t.Cleanup(func() {
-			_ = cmd.Flags().Set("create-ots-link", "false")
-		})
+	runErr := runUserAdd(cmd, nil)
+	_ = wPipe.Close()
+	os.Stdout = oldStdout
 
-		oldStdout := os.Stdout
-		rPipe, wPipe, err := os.Pipe()
-		require.NoError(t, err)
-		os.Stdout = wPipe
+	var outBuf bytes.Buffer
+	_, _ = io.Copy(&outBuf, rPipe)
+	_ = rPipe.Close()
 
-		runErr := runUserAdd(cmd, nil)
-		_ = wPipe.Close()
-		os.Stdout = oldStdout
-
-		var outBuf bytes.Buffer
-		_, _ = io.Copy(&outBuf, rPipe)
-		_ = rPipe.Close()
-
-		require.NoError(t, runErr)
-		output := outBuf.String()
-		assert.Contains(t, output, "Single-Use OTS Secret Link Generated")
-		assert.NotContains(t, output, "Generated Password:")
-		assert.NotContains(t, output, "Password:")
-	})
+	require.NoError(t, runErr)
+	output := outBuf.String()
+	assert.Contains(t, output, "Single-Use OTS Secret Link Generated")
+	assert.NotContains(t, output, "Generated Password:")
+	assert.NotContains(t, output, "Password:")
 }

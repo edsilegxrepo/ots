@@ -59,7 +59,10 @@ func infoRunE(cmd *cobra.Command, args []string) error {
 	if jsonOutput {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(settings)
+		if err := enc.Encode(settings); err != nil {
+			return fmt.Errorf("encoding settings JSON: %w", err)
+		}
+		return nil
 	}
 
 	title := settings.AppTitle
@@ -67,24 +70,25 @@ func infoRunE(cmd *cobra.Command, args []string) error {
 		title = "One-Time-Secret (OTS)"
 	}
 
-	fmt.Println("=========================================================================")
-	fmt.Printf(" OTS INSTANCE INFORMATION (%s)\n", instanceURL)
-	fmt.Println("=========================================================================")
-	fmt.Printf(" App Title                 : %s\n", title)
-	fmt.Printf(" Attachments Enabled       : %t\n", !settings.DisableFileAttachment)
-	fmt.Printf(" Max Attachment Size Total : %d bytes\n", settings.MaxAttachmentSizeTotal)
-	fmt.Printf(" Max Secret Reads          : %d\n", settings.MaxSecretReads)
+	out := cmd.OutOrStdout()
+	_, _ = fmt.Fprintln(out, "=========================================================================")
+	_, _ = fmt.Fprintf(out, " OTS INSTANCE INFORMATION (%s)\n", instanceURL)
+	_, _ = fmt.Fprintln(out, "=========================================================================")
+	_, _ = fmt.Fprintf(out, " App Title                 : %s\n", title)
+	_, _ = fmt.Fprintf(out, " Attachments Enabled       : %t\n", !settings.DisableFileAttachment)
+	_, _ = fmt.Fprintf(out, " Max Attachment Size Total : %d bytes\n", settings.MaxAttachmentSizeTotal)
+	_, _ = fmt.Fprintf(out, " Max Secret Reads          : %d\n", settings.MaxSecretReads)
 
 	exts := settings.ResolvedAcceptedExtensions
 	if len(exts) == 0 && settings.AcceptedFileTypes != "" {
 		exts = []string{settings.AcceptedFileTypes}
 	}
 	if len(exts) == 0 {
-		fmt.Printf(" Allowed File Extensions   : ALL (*)\n")
+		_, _ = fmt.Fprintf(out, " Allowed File Extensions   : ALL (*)\n")
 	} else {
-		fmt.Printf(" Allowed File Extensions   : %s\n", strings.Join(exts, ", "))
+		_, _ = fmt.Fprintf(out, " Allowed File Extensions   : %s\n", strings.Join(exts, ", "))
 	}
-	fmt.Println("=========================================================================")
+	_, _ = fmt.Fprintln(out, "=========================================================================")
 
 	return nil
 }

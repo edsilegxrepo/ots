@@ -1,0 +1,3 @@
+{
+  "ignorePatterns": ["src/langs/langs.tpl.js"]
+}

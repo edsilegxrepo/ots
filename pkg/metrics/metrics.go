@@ -41,14 +41,6 @@ var defaultRegistry = prometheus.NewRegistry()
 // Handler returns a fallback Prometheus HTTP handler for the default registry.
 func Handler() http.Handler { return promhttp.HandlerFor(defaultRegistry, promhttp.HandlerOpts{}) }
 
-// Handler returns the Prometheus HTTP handler bound to this Collector's isolated registry.
-func (c *Collector) Handler() http.Handler {
-	if c != nil && c.handler != nil {
-		return c.handler
-	}
-	return Handler()
-}
-
 // New creates a new Collector backed by its own isolated Prometheus registry so multiple
 // server/test instances never collide on prometheus.DefaultRegisterer.
 func New() *Collector {
@@ -114,6 +106,14 @@ func (c *Collector) CountSecretRead() { c.secretsRead.Inc() }
 // static string describing the error.
 func (c *Collector) CountSecretReadError(reason string) {
 	c.secretsReadErrors.WithLabelValues(reason).Inc()
+}
+
+// Handler returns the Prometheus HTTP handler bound to this Collector's isolated registry.
+func (c *Collector) Handler() http.Handler {
+	if c != nil && c.handler != nil {
+		return c.handler
+	}
+	return Handler()
 }
 
 // UpdateSecretsCount sets the current amount of secrets stored in the

@@ -52,7 +52,8 @@ func mustToJSON(v any) (template.JS, error) {
 	if err != nil {
 		return "", fmt.Errorf("marshalling data: %w", err)
 	}
-	return template.JS(output), nil
+	// Safe: json.Marshal escapes HTML/script-unsafe sequences (<, >, &) by default.
+	return template.JS(output), nil //#nosec:G203 // JSON serialized safely for script embedding
 }
 
 func replace(oldSubstr, newSubstr string, src any) string {

@@ -2,7 +2,7 @@
 
 **Document Version:** 1.0.0  
 **Target Audience:** Frontend Engineers, Backend Architects, Security Engineers  
-**Status:** Approved Architectural Specification  
+**Status:** Proposed / Deferred Design Blueprint *(0% implemented in v1.50.x; local auth currently challenges browsers/CLI via HTTP Basic Auth in `pkg/auth/middleware.go`. Any future session cookie implementation must gate the `Secure` attribute on TLS/`X-Forwarded-Proto`, specify Redis/in-memory session revocation, apply dual IP + per-account rate limiting, and keep existing `customization.Customize` keys intact on `/api/settings`.)*  
 **System:** OTS (One-Time Secret Engine)  
 
 ---

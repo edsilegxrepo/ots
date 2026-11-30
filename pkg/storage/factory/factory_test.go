@@ -18,7 +18,8 @@ import (
 
 func startPingableRedisStub(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	l, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = l.Close() })
 
@@ -28,50 +29,61 @@ func startPingableRedisStub(t *testing.T) string {
 			if err != nil {
 				return
 			}
-			go func(c net.Conn) {
-				defer func() { _ = c.Close() }()
-				r := bufio.NewReader(c)
-				for {
-					line, err := r.ReadString('\n')
-					if err != nil {
-						return
-					}
-					line = strings.TrimSpace(line)
-					if !strings.HasPrefix(line, "*") {
-						continue
-					}
-					var count int
-					_, _ = fmt.Sscanf(line, "*%d", &count)
-					var cmd string
-					for i := 0; i < count; i++ {
-						lenLine, err := r.ReadString('\n')
-						if err != nil {
-							return
-						}
-						var argLen int
-						_, _ = fmt.Sscanf(strings.TrimSpace(lenLine), "$%d", &argLen)
-						buf := make([]byte, argLen+2)
-						if _, err := io.ReadFull(r, buf); err != nil {
-							return
-						}
-						if i == 0 {
-							cmd = strings.ToUpper(string(buf[:argLen]))
-						}
-					}
-					switch cmd {
-					case "HELLO":
-						_, _ = c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-					case "PING":
-						_, _ = c.Write([]byte("+PONG\r\n"))
-					default:
-						_, _ = c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
+			go servePingableRedisConn(conn)
 		}
 	}()
 
 	return "redis://" + l.Addr().String() + "/0"
+}
+
+func servePingableRedisConn(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	r := bufio.NewReader(c)
+	for {
+		args, ok := readRESPArgs(r)
+		if !ok {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		switch strings.ToUpper(args[0]) {
+		case "HELLO":
+			_, _ = c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
+		case "PING":
+			_, _ = c.Write([]byte("+PONG\r\n"))
+		default:
+			_, _ = c.Write([]byte("+OK\r\n"))
+		}
+	}
+}
+
+func readRESPArgs(r *bufio.Reader) ([]string, bool) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, false
+	}
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "*") {
+		return nil, true
+	}
+	var count int
+	_, _ = fmt.Sscanf(line, "*%d", &count)
+	args := make([]string, 0, count)
+	for range count {
+		lenLine, err := r.ReadString('\n')
+		if err != nil {
+			return nil, false
+		}
+		var argLen int
+		_, _ = fmt.Sscanf(strings.TrimSpace(lenLine), "$%d", &argLen)
+		buf := make([]byte, argLen+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, false
+		}
+		args = append(args, string(buf[:argLen]))
+	}
+	return args, true
 }
 
 func TestCreateStorageEngineFactory(t *testing.T) {

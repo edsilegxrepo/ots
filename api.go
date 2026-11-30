@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -45,7 +46,9 @@ const (
 	errorReasonSecretSize     = "secret_size"
 	errorReasonStorageError   = "storage_error"
 
-	maxExpirySeconds = int64(1<<63-1) / int64(time.Second)
+	defaultMaxSecretBytes int64 = 64 * 1024 * 1024
+	envelopeOverheadBytes int64 = 1 << 20 // 1 MiB for JSON/form keys & framing
+	maxExpirySeconds            = int64(1<<63-1) / int64(time.Second)
 )
 
 // APIServer encapsulates storage backends, rate limiting engines, atomic storage tracking, and Prometheus metrics.
@@ -74,13 +77,8 @@ type apiRequest struct {
 	Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
 }
 
-// Close releases background API server resources such as the IP rate limiter ticker.
-func (a *APIServer) Close() error {
-	if a.rateLimiter != nil {
-		a.rateLimiter.Close()
-	}
-	return nil
-}
+// errStorageLimitReached is returned internally when instance storage quota is exceeded.
+var errStorageLimitReached = errors.New("total instance attachment storage limit reached")
 
 // NewAPI initializes an APIServer instance with rate limiting, storage, and metric collection capabilities.
 func NewAPI(s storage.Storage, c *metrics.Collector) *APIServer {
@@ -93,76 +91,12 @@ func NewAPI(s storage.Storage, c *metrics.Collector) *APIServer {
 	return a
 }
 
-// reconcileStorageBytes resynchronizes storageBytes from backends that track live byte usage.
-func (a *APIServer) reconcileStorageBytes() {
-	bp, ok := a.store.(storage.ByteSizeProvider)
-	if !ok {
-		return
+// Close releases background API server resources such as the IP rate limiter ticker.
+func (a *APIServer) Close() error {
+	if a.rateLimiter != nil {
+		a.rateLimiter.Close()
 	}
-	a.byteSyncMu.Lock()
-	defer a.byteSyncMu.Unlock()
-
-	if liveBytes, err := bp.StorageBytes(); err == nil {
-		a.storageBytes.Store(max(0, liveBytes))
-	}
-}
-
-// reserveStorage atomically reserves n bytes against MaxAttachmentSizeTotal via CAS.
-func (a *APIServer) reserveStorage(n int64) bool {
-	limit := cust.MaxAttachmentSizeTotal
-	for {
-		cur := a.storageBytes.Load()
-		next := cur + n
-		if limit > 0 && next > limit {
-			return false
-		}
-		if a.storageBytes.CompareAndSwap(cur, next) {
-			return true
-		}
-	}
-}
-
-// releaseStorage atomically releases n bytes while clamping at zero to prevent underflow.
-func (a *APIServer) releaseStorage(n int64) {
-	if n <= 0 {
-		return
-	}
-	for {
-		cur := a.storageBytes.Load()
-		next := max(0, cur-n)
-		if a.storageBytes.CompareAndSwap(cur, next) {
-			return
-		}
-	}
-}
-
-// errStorageLimitReached is returned internally when instance storage quota is exceeded.
-var errStorageLimitReached = errors.New("total instance attachment storage limit reached")
-
-// reserveAndCreate atomically reserves storage quota, creates the secret, and rolls back on failure.
-func (a *APIServer) reserveAndCreate(payload []byte, expireIn time.Duration, reads int) (string, error) {
-	n := int64(len(payload))
-	a.byteSyncMu.RLock()
-	reserved := a.reserveStorage(n)
-	if !reserved && cust.MaxAttachmentSizeTotal > 0 {
-		a.byteSyncMu.RUnlock()
-		a.reconcileStorageBytes()
-		a.byteSyncMu.RLock()
-		reserved = a.reserveStorage(n)
-	}
-	if !reserved {
-		a.byteSyncMu.RUnlock()
-		return "", errStorageLimitReached
-	}
-
-	id, err := a.store.Create(payload, expireIn, reads)
-	if err != nil {
-		a.releaseStorage(n)
-		a.byteSyncMu.RUnlock()
-		return "", err
-	}
-	a.byteSyncMu.RUnlock()
-	return id, nil
+	return nil
 }
 
 // Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /settings, /isWritable, /healthz) to Gorilla Mux.
@@ -178,25 +112,65 @@ func (a *APIServer) Register(r *mux.Router) {
 
 func (a *APIServer) checkStorageReady() error {
 	if pc, ok := a.store.(storage.PingChecker); ok {
-		return pc.Ping()
+		if err := pc.Ping(); err != nil {
+			return fmt.Errorf("storage ping: %w", err)
+		}
 	}
 	return nil
 }
 
-func (a *APIServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	if err := a.checkStorageReady(); err != nil {
-		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage health check failed")
-		return
+func (a *APIServer) decodeCreatePayload(res http.ResponseWriter, r *http.Request) (secret string, requestedReads int, ok bool) {
+	requestedReads = 1
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		tmp := apiRequest{}
+		if err := json.NewDecoder(r.Body).Decode(&tmp); err != nil {
+			if _, isMaxBytes := errors.AsType[*http.MaxBytesError](err); isMaxBytes {
+				a.collector.CountSecretCreateError(errorReasonSecretSize)
+				a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "request body exceeds maximum allowed size")
+				return "", 0, false
+			}
+			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+			a.errorResponse(res, http.StatusBadRequest, err, "decoding request body")
+			return "", 0, false
+		}
+		if tmp.Reads > 1 {
+			requestedReads = tmp.Reads
+		}
+		return tmp.Secret, requestedReads, true
 	}
-	w.WriteHeader(http.StatusOK)
+
+	if err := r.ParseForm(); err != nil {
+		if _, isMaxBytes := errors.AsType[*http.MaxBytesError](err); isMaxBytes {
+			a.collector.CountSecretCreateError(errorReasonSecretSize)
+			a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "request body exceeds maximum allowed size")
+			return "", 0, false
+		}
+		a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+		a.errorResponse(res, http.StatusBadRequest, err, "parsing form request body")
+		return "", 0, false
+	}
+
+	secret = r.FormValue("secret")
+	if readsStr := r.FormValue("reads"); readsStr != "" {
+		parsed, parseErr := strconv.Atoi(readsStr)
+		if parseErr != nil || parsed < 1 {
+			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+			a.errorResponse(res, http.StatusBadRequest, errors.New("invalid reads parameter"), "")
+			return "", 0, false
+		}
+		requestedReads = parsed
+	}
+	return secret, requestedReads, true
 }
 
-func (a *APIServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
-	if err := a.checkStorageReady(); err != nil {
-		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage writability check failed")
-		return
+func (a *APIServer) enforceRateLimit(res http.ResponseWriter, r *http.Request) bool {
+	clientIP := getClientIP(r)
+	if !a.rateLimiter.Allow(clientIP) {
+		a.collector.CountSecretCreateError("rate_limit_exceeded")
+		a.errorResponse(res, http.StatusTooManyRequests, errors.New("rate limit exceeded"), "rate limit exceeded for "+clientIP)
+		return false
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return true
 }
 
 // errorResponse logs the internal error details with a tracking UUID and returns a sanitized JSON error.
@@ -213,29 +187,39 @@ func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error
 	})
 }
 
-func (a *APIServer) enforceRateLimit(res http.ResponseWriter, r *http.Request) bool {
-	clientIP := getClientIP(r)
-	if !a.rateLimiter.Allow(clientIP) {
-		a.collector.CountSecretCreateError("rate_limit_exceeded")
-		a.errorResponse(res, http.StatusTooManyRequests, errors.New("rate limit exceeded"), "rate limit exceeded for "+clientIP)
-		return false
+// handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
+func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	id := vars["id"]
+	if id == "" {
+		a.errorResponse(res, http.StatusBadRequest, errors.New("id missing"), "")
+		return
 	}
-	return true
-}
 
-func (a *APIServer) parseValidatedExpiry(res http.ResponseWriter, r *http.Request) (int64, bool) {
-	expiry, err := a.parseExpiryOverride(r, cfg.SecretExpiry)
+	a.byteSyncMu.RLock()
+	payloadBytes, err := a.store.Purge(id)
 	if err != nil {
-		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
-		a.errorResponse(res, http.StatusBadRequest, err, "parsing secret expiry")
-		return 0, false
+		a.byteSyncMu.RUnlock()
+		if errors.Is(err, storage.ErrSecretNotFound) {
+			a.jsonResponse(res, http.StatusOK, apiResponse{
+				ReadsRemaining: 0,
+				Success:        true,
+			})
+			return
+		}
+		a.errorResponse(res, http.StatusInternalServerError, err, "purging secret")
+		return
 	}
-	if cust.DisableExpiryOverride && expiry != cfg.SecretExpiry {
-		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
-		a.errorResponse(res, http.StatusBadRequest, errors.New("custom expiry is disabled on this instance"), "")
-		return 0, false
+
+	if len(payloadBytes) > 0 {
+		a.releaseStorage(int64(len(payloadBytes)))
 	}
-	return expiry, true
+	a.byteSyncMu.RUnlock()
+
+	a.jsonResponse(res, http.StatusOK, apiResponse{
+		ReadsRemaining: 0,
+		Success:        true,
+	})
 }
 
 // handleCreate processes incoming secret creation requests (JSON or form-urlencoded), enforcing rate limits,
@@ -250,81 +234,19 @@ func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var secret string
-
-	maxSecretBytes := int64(64 * 1024 * 1024)
+	maxSecretBytes := defaultMaxSecretBytes
 	if cust.MaxSecretSize > 0 {
 		maxSecretBytes = cust.MaxSecretSize
 	}
 	// Cap raw request body tightly to prevent unbounded JSON/form memory exhaustion while allowing envelope overhead.
-	const envelopeOverheadBytes = 1 << 20 // 1 MiB for JSON/form keys & framing
 	r.Body = http.MaxBytesReader(res, r.Body, maxSecretBytes+envelopeOverheadBytes)
 
-	requestedReads := 1
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		tmp := apiRequest{}
-		if err := json.NewDecoder(r.Body).Decode(&tmp); err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
-				a.collector.CountSecretCreateError(errorReasonSecretSize)
-				a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "request body exceeds maximum allowed size")
-				return
-			}
-
-			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
-			a.errorResponse(res, http.StatusBadRequest, err, "decoding request body")
-			return
-		}
-		secret = tmp.Secret
-		if tmp.Reads > 1 {
-			requestedReads = tmp.Reads
-		}
-	} else {
-		if err := r.ParseForm(); err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
-				a.collector.CountSecretCreateError(errorReasonSecretSize)
-				a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "request body exceeds maximum allowed size")
-				return
-			}
-			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
-			a.errorResponse(res, http.StatusBadRequest, err, "parsing form request body")
-			return
-		}
-		secret = r.FormValue("secret")
-		if readsStr := r.FormValue("reads"); readsStr != "" {
-			parsed, parseErr := strconv.Atoi(readsStr)
-			if parseErr != nil || parsed < 1 {
-				a.collector.CountSecretCreateError(errorReasonInvalidJSON)
-				a.errorResponse(res, http.StatusBadRequest, errors.New("invalid reads parameter"), "")
-				return
-			}
-			requestedReads = parsed
-		}
-	}
-
-	if requestedReads > 1 {
-		if cust.MaxSecretReads == 0 || cust.DisableReusabilityOverride {
-			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
-			a.errorResponse(res, http.StatusBadRequest, errors.New("secret reusability is disabled on this instance"), "")
-			return
-		}
-		if requestedReads > cust.MaxSecretReads {
-			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
-			a.errorResponse(res, http.StatusBadRequest, errors.New("requested reads exceed maximum allowed by server"), "")
-			return
-		}
-	}
-
-	if secret == "" {
-		a.collector.CountSecretCreateError(errorReasonSecretMissing)
-		a.errorResponse(res, http.StatusBadRequest, errors.New("secret missing"), "")
+	secret, requestedReads, ok := a.decodeCreatePayload(res, r)
+	if !ok {
 		return
 	}
 
-	if cust.MaxSecretSize > 0 && len(secret) > int(cust.MaxSecretSize) {
-		a.collector.CountSecretCreateError(errorReasonSecretSize)
-		a.errorResponse(res, http.StatusBadRequest, errors.New("secret size exceeds maximum"), "")
+	if !a.validateCreateConstraints(res, secret, requestedReads) {
 		return
 	}
 
@@ -376,7 +298,7 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxReadSize := int64(64 * 1024 * 1024) // Default 64MB hard limit
+	maxReadSize := defaultMaxSecretBytes // Default 64MB hard limit
 	if cust.MaxSecretSize > 0 {
 		maxReadSize = cust.MaxSecretSize
 	}
@@ -384,8 +306,7 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(res, r.Body, maxReadSize)
 	payloadBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
+		if _, isMaxBytes := errors.AsType[*http.MaxBytesError](err); isMaxBytes {
 			a.collector.CountSecretCreateError(errorReasonSecretSize)
 			a.errorResponse(res, http.StatusRequestEntityTooLarge, err, "raw payload exceeds maximum allowed size")
 			return
@@ -418,6 +339,22 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 		Success:  true,
 		SecretID: id,
 	})
+}
+
+func (a *APIServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	if err := a.checkStorageReady(); err != nil {
+		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage health check failed")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (a *APIServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
+	if err := a.checkStorageReady(); err != nil {
+		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage writability check failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleRead retrieves and atomically destroys a stored secret by secret ID (one-time read).
@@ -478,41 +415,6 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	a.jsonResponse(res, http.StatusOK, resp)
 }
 
-// handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
-func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	id := vars["id"]
-	if id == "" {
-		a.errorResponse(res, http.StatusBadRequest, errors.New("id missing"), "")
-		return
-	}
-
-	a.byteSyncMu.RLock()
-	payloadBytes, err := a.store.Purge(id)
-	if err != nil {
-		a.byteSyncMu.RUnlock()
-		if errors.Is(err, storage.ErrSecretNotFound) {
-			a.jsonResponse(res, http.StatusOK, apiResponse{
-				ReadsRemaining: 0,
-				Success:        true,
-			})
-			return
-		}
-		a.errorResponse(res, http.StatusInternalServerError, err, "purging secret")
-		return
-	}
-
-	if len(payloadBytes) > 0 {
-		a.releaseStorage(int64(len(payloadBytes)))
-	}
-	a.byteSyncMu.RUnlock()
-
-	a.jsonResponse(res, http.StatusOK, apiResponse{
-		ReadsRemaining: 0,
-		Success:        true,
-	})
-}
-
 // handleSettings serves instance customization parameters to frontend and CLI clients.
 func (a *APIServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
 	a.jsonResponse(w, http.StatusOK, cust)
@@ -564,4 +466,117 @@ func (*APIServer) parseExpiryOverride(r *http.Request, expiry int64) (int64, err
 	}
 
 	return expiry, nil
+}
+
+func (a *APIServer) parseValidatedExpiry(res http.ResponseWriter, r *http.Request) (int64, bool) {
+	expiry, err := a.parseExpiryOverride(r, cfg.SecretExpiry)
+	if err != nil {
+		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
+		a.errorResponse(res, http.StatusBadRequest, err, "parsing secret expiry")
+		return 0, false
+	}
+	if cust.DisableExpiryOverride && expiry != cfg.SecretExpiry {
+		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
+		a.errorResponse(res, http.StatusBadRequest, errors.New("custom expiry is disabled on this instance"), "")
+		return 0, false
+	}
+	return expiry, true
+}
+
+// reconcileStorageBytes resynchronizes storageBytes from backends that track live byte usage.
+func (a *APIServer) reconcileStorageBytes() {
+	bp, ok := a.store.(storage.ByteSizeProvider)
+	if !ok {
+		return
+	}
+	a.byteSyncMu.Lock()
+	defer a.byteSyncMu.Unlock()
+
+	if liveBytes, err := bp.StorageBytes(); err == nil {
+		a.storageBytes.Store(max(0, liveBytes))
+	}
+}
+
+// releaseStorage atomically releases n bytes while clamping at zero to prevent underflow.
+func (a *APIServer) releaseStorage(n int64) {
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := a.storageBytes.Load()
+		next := max(0, cur-n)
+		if a.storageBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// reserveAndCreate atomically reserves storage quota, creates the secret, and rolls back on failure.
+func (a *APIServer) reserveAndCreate(payload []byte, expireIn time.Duration, reads int) (string, error) {
+	n := int64(len(payload))
+	a.byteSyncMu.RLock()
+	reserved := a.reserveStorage(n)
+	if !reserved && cust.MaxAttachmentSizeTotal > 0 {
+		a.byteSyncMu.RUnlock()
+		a.reconcileStorageBytes()
+		a.byteSyncMu.RLock()
+		reserved = a.reserveStorage(n)
+	}
+	if !reserved {
+		a.byteSyncMu.RUnlock()
+		return "", errStorageLimitReached
+	}
+
+	id, err := a.store.Create(payload, expireIn, reads)
+	if err != nil {
+		a.releaseStorage(n)
+		a.byteSyncMu.RUnlock()
+		return "", fmt.Errorf("storing secret: %w", err)
+	}
+	a.byteSyncMu.RUnlock()
+	return id, nil
+}
+
+// reserveStorage atomically reserves n bytes against MaxAttachmentSizeTotal via CAS.
+func (a *APIServer) reserveStorage(n int64) bool {
+	limit := cust.MaxAttachmentSizeTotal
+	for {
+		cur := a.storageBytes.Load()
+		next := cur + n
+		if limit > 0 && next > limit {
+			return false
+		}
+		if a.storageBytes.CompareAndSwap(cur, next) {
+			return true
+		}
+	}
+}
+
+func (a *APIServer) validateCreateConstraints(res http.ResponseWriter, secret string, requestedReads int) bool {
+	if requestedReads > 1 {
+		if cust.MaxSecretReads == 0 || cust.DisableReusabilityOverride {
+			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+			a.errorResponse(res, http.StatusBadRequest, errors.New("secret reusability is disabled on this instance"), "")
+			return false
+		}
+		if requestedReads > cust.MaxSecretReads {
+			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+			a.errorResponse(res, http.StatusBadRequest, errors.New("requested reads exceed maximum allowed by server"), "")
+			return false
+		}
+	}
+
+	if secret == "" {
+		a.collector.CountSecretCreateError(errorReasonSecretMissing)
+		a.errorResponse(res, http.StatusBadRequest, errors.New("secret missing"), "")
+		return false
+	}
+
+	if cust.MaxSecretSize > 0 && len(secret) > int(cust.MaxSecretSize) {
+		a.collector.CountSecretCreateError(errorReasonSecretSize)
+		a.errorResponse(res, http.StatusBadRequest, errors.New("secret size exceeds maximum"), "")
+		return false
+	}
+
+	return true
 }

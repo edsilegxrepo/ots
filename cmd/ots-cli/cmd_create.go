@@ -185,11 +185,38 @@ func constructHTTPClient(cmd *cobra.Command) (*http.Client, error) {
 	return &http.Client{Transport: t}, nil
 }
 
-func applyTrim(content string, noTrim bool) string {
-	if noTrim {
-		return content
+func readSecretFromStdin(cmd *cobra.Command) (string, error) {
+	stat, err := os.Stdin.Stat()
+	isTerminal := err == nil && (stat.Mode()&os.ModeCharDevice) != 0
+
+	files, _ := cmd.Flags().GetStringSlice("file")
+	if isTerminal && len(files) > 0 && !cmd.Flags().Changed("secret-from") {
+		// Terminal environment with attachment files and no explicit note argument/flag:
+		// Default to file-only secret without blocking on terminal input.
+		return "", nil
 	}
-	return strings.TrimSpace(content)
+
+	if isTerminal {
+		_, _ = fmt.Fprint(cmd.OutOrStdout(), "Enter secret note content: ")
+		scanner := bufio.NewScanner(os.Stdin)
+		const maxInteractiveScanBytes = 10 * 1024 * 1024
+		scanner.Buffer(make([]byte, 0, 64*1024), maxInteractiveScanBytes)
+		if scanner.Scan() {
+			return string(scanner.Bytes()), nil
+		}
+		if err := scanner.Err(); err != nil {
+			return "", fmt.Errorf("reading interactive note input: %w", err)
+		}
+		return "", nil
+	}
+
+	// Non-terminal STDIN (e.g. piped input `echo "note" | ots-cli create`)
+	secretContent, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return "", fmt.Errorf("reading secret content from stdin: %w", err)
+	}
+
+	return string(secretContent), nil
 }
 
 func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
@@ -220,6 +247,7 @@ func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
 		return "", fmt.Errorf("getting secret-from flag: %w", err)
 	}
 
+	var secret string
 	if secretSourceName != "" && secretSourceName != "-" {
 		f, err := os.Open(secretSourceName) //#nosec:G304 // Opening user specified file is intended
 		if err != nil {
@@ -230,41 +258,18 @@ func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("reading secret-from file: %w", err)
 		}
-		return applyTrim(string(secretContent), noTrim), nil
-	}
-
-	// Handled secret-from "-" (STDIN)
-	stat, err := os.Stdin.Stat()
-	isTerminal := (err == nil && (stat.Mode()&os.ModeCharDevice) != 0)
-
-	files, _ := cmd.Flags().GetStringSlice("file")
-	if isTerminal && len(files) > 0 && !cmd.Flags().Changed("secret-from") {
-		// Terminal environment with attachment files and no explicit note argument/flag:
-		// Default to file-only secret without blocking on terminal input.
-		return "", nil
-	}
-
-	if isTerminal {
-		fmt.Print("Enter secret note content: ")
-		scanner := bufio.NewScanner(os.Stdin)
-		const maxInteractiveScanBytes = 10 * 1024 * 1024
-		scanner.Buffer(make([]byte, 0, 64*1024), maxInteractiveScanBytes)
-		if scanner.Scan() {
-			return applyTrim(scanner.Text(), noTrim), nil
+		secret = string(secretContent)
+	} else {
+		secret, err = readSecretFromStdin(cmd)
+		if err != nil {
+			return "", err
 		}
-		if err := scanner.Err(); err != nil {
-			return "", fmt.Errorf("reading interactive note input: %w", err)
-		}
-		return "", nil
 	}
 
-	// Non-terminal STDIN (e.g. piped input `echo "note" | ots-cli create`)
-	secretContent, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return "", fmt.Errorf("reading secret content from stdin: %w", err)
+	if !noTrim {
+		return strings.TrimSpace(secret), nil
 	}
-
-	return applyTrim(string(secretContent), noTrim), nil
+	return secret, nil
 }
 
 func (a authRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {

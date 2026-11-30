@@ -13,9 +13,16 @@ info:
     This API allows you to store, read, burn, and inspect settings for secrets.
   title: OTS API
   version: 1.x
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
 externalDocs:
   description: OTS on Github
   url: https://github.com/edsilegxrepo/ots
+security:
+  - {}
+  - basicAuth: []
+  - forwardAuthHeader: []
 servers:
   - url: http://127.0.0.1:3000/api
     description: Local OTS server instance
@@ -55,14 +62,20 @@ paths:
             schema:
               $ref: '#/components/schemas/Secret'
       responses:
-        '200':
+        '201':
           description: Reference to the newly stored secret.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreatedSecret'
         '400':
-          description: Secret missing or invalid JSON body.
+          description: Secret missing, invalid JSON/reads, or disallowed expiry override.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Encrypted payload exceeds maxSecretSize.
           content:
             application/json:
               schema:
@@ -79,10 +92,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '507':
+          description: Cumulative instance storage quota exhausted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /create/raw:
     post:
       summary: Store raw binary payload directly on the OTS server
-      description: Stream raw binary payload in request body.
+      description: >-
+        Stream raw binary payload in request body. Only single-read secrets (`reads=1` or omitted)
+        are supported on the raw endpoint.
       operationId: createSecretRaw
       parameters:
         - name: expire
@@ -93,9 +114,12 @@ paths:
             format: int64
         - name: reads
           in: query
+          description: Optional view count; values other than `1` are rejected with HTTP `400`.
           required: false
           schema:
             type: integer
+            enum:
+              - 1
       requestBody:
         required: true
         content:
@@ -104,14 +128,32 @@ paths:
               type: string
               format: binary
       responses:
-        '200':
+        '201':
           description: Reference to the stored raw binary secret.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreatedSecret'
+        '400':
+          description: Empty payload, invalid expiry, or `reads != 1`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Raw payload exceeds maxSecretSize.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '429':
           description: IP Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '507':
+          description: Cumulative instance storage quota exhausted.
           content:
             application/json:
               schema:
@@ -120,7 +162,9 @@ paths:
     get:
       summary: Retrieve an existing secret from the OTS server
       description: >-
-        Retrieves the secret content. If remaining reads reach zero, the secret is permanently destroyed.
+        Retrieves the secret content. When `Accept: application/octet-stream` is sent, returns raw binary
+        bytes with an `X-Reads-Remaining` header; otherwise returns JSON (with `secret_encoding: "base64"`
+        for non-UTF-8 payloads). Destroys the entry once remaining reads reach zero.
       operationId: getSecret
       parameters:
         - in: path
@@ -137,6 +181,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RetrievedSecret'
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
         '400':
           description: Secret ID missing or invalid.
           content:
@@ -158,7 +206,9 @@ paths:
   /burn/{id}:
     get:
       summary: Immediately burn and destroy an unread secret
-      description: Permanently deletes the secret without returning content.
+      description: >-
+        Permanently deletes the secret without returning content. Idempotent: returns `200 OK`
+        with `reads_remaining: 0` even if the secret was already burned or expired.
       operationId: burnSecretGet
       parameters:
         - in: path
@@ -168,20 +218,22 @@ paths:
             type: string
       responses:
         '200':
-          description: Secret burned successfully.
+          description: Secret burned (or already absent).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BurnResponse'
-        '404':
-          description: Secret not found or already burned.
+        '400':
+          description: Secret ID missing.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
     post:
       summary: Immediately burn and destroy an unread secret
-      description: Permanently deletes the secret without returning content.
+      description: >-
+        Permanently deletes the secret without returning content. Idempotent: returns `200 OK`
+        with `reads_remaining: 0` even if the secret was already burned or expired.
       operationId: burnSecretPost
       parameters:
         - in: path
@@ -191,13 +243,13 @@ paths:
             type: string
       responses:
         '200':
-          description: Secret burned successfully.
+          description: Secret burned (or already absent).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BurnResponse'
-        '404':
-          description: Secret not found or already burned.
+        '400':
+          description: Secret ID missing.
           content:
             application/json:
               schema:
@@ -205,7 +257,7 @@ paths:
   /settings:
     get:
       summary: Retrieve server customization parameters
-      description: Exposes operator settings (max attachment size, allowed extensions, expiry choices).
+      description: Exposes operator settings (max attachment size, max secret size, allowed extensions, expiry choices).
       operationId: getSettings
       responses:
         '200':
@@ -214,6 +266,12 @@ paths:
             application/json:
               schema:
                 type: object
+        '400':
+          description: Bad request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /isWritable:
     get:
       summary: Check if instance accepts write operations
@@ -221,6 +279,14 @@ paths:
       responses:
         '204':
           description: Instance is writable.
+        '401':
+          description: Authentication required when protected by IAM policy.
+        '503':
+          description: Storage backend writability check failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /healthz:
     get:
       summary: Health check probe
@@ -228,7 +294,23 @@ paths:
       responses:
         '200':
           description: Instance is healthy.
+        '400':
+          description: Invalid health check request.
+        '503':
+          description: Storage health check failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+    forwardAuthHeader:
+      type: apiKey
+      in: header
+      name: X-Forwarded-User
   schemas:
     Secret:
       type: object
@@ -238,6 +320,7 @@ components:
           example: U2FsdGVkX18wJtHr6YpTe8QrvMUUdaLZ+JMBNi1OvOQ=
         reads:
           type: integer
+          minimum: 1
           example: 1
       required:
         - secret
@@ -250,6 +333,9 @@ components:
         secret_id:
           type: string
           example: 5e0065ee-5734-4548-9fd3-bb0bcd4c899d
+        reads_remaining:
+          type: integer
+          example: 1
         expires_at:
           type: string
           format: date-time
@@ -263,6 +349,11 @@ components:
         secret:
           type: string
           example: U2FsdGVkX18wJtHr6YpTe8QrvMUUdaLZ+JMBNi1OvOQ=
+        secret_encoding:
+          type: string
+          enum:
+            - base64
+          example: base64
         reads_remaining:
           type: integer
           example: 0
@@ -276,6 +367,9 @@ components:
         success:
           type: boolean
           example: true
+        reads_remaining:
+          type: integer
+          example: 0
     Error:
       type: object
       properties:
@@ -284,4 +378,5 @@ components:
           example: false
         error:
           type: string
-          example: rate_limit_exceeded
+          description: Sanitized error tracking UUID v4 logged alongside server details as `err_id`.
+          example: 5e0065ee-5734-4548-9fd3-bb0bcd4c899d

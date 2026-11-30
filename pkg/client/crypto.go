@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/md5"
+	"crypto/md5" //#nosec:G501 // Optional legacy OpenSSL EVP_BytesToKey decrypt compatibility
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,17 +25,22 @@ const (
 	gcmTagSize       = 16
 	gcmKDFIterations = 300000
 
-	pbkdf2Iterations = 300000
-	aesKeySize       = 32
-	aesIVSize        = 16
+	pbkdf2Iterations    = 300000
+	aesKeySize          = 32
+	aesIVSize           = 16
+	openSSLHeaderMinLen = 16
+	openSSLSaltOffset   = 8
 )
 
 var (
 	// AllowLegacyMD5 opts into legacy OpenSSL EVP_BytesToKey (MD5) fallback decryption for historical ciphertexts.
 	AllowLegacyMD5 = false
 
-	ErrInvalidCiphertext       = errors.New("invalid ciphertext format or magic header")
-	ErrDecryptionFailed        = errors.New("decryption failed: invalid key or payload")
+	// ErrInvalidCiphertext is returned when the payload fails magic header or structural validation.
+	ErrInvalidCiphertext = errors.New("invalid ciphertext format or magic header")
+	// ErrDecryptionFailed is returned when decryption fails due to an invalid key or payload.
+	ErrDecryptionFailed = errors.New("decryption failed: invalid key or payload")
+	// ErrGCMAuthenticationFailed is returned when the GCM authentication tag matches nothing.
 	ErrGCMAuthenticationFailed = errors.New("authentication tag mismatch: payload has been tampered with")
 )
 
@@ -210,8 +215,8 @@ func EncryptOpenSSL(passphrase string, plaintext []byte) ([]byte, error) {
 	mode := cipher.NewCBCEncrypter(block, iv)
 	mode.CryptBlocks(ciphertext, padded)
 
-	header := append([]byte(openSSLHeaderMagic), salt...)
-	raw := append(header, ciphertext...)
+	raw := append(bytes.Clone([]byte(openSSLHeaderMagic)), salt...)
+	raw = append(raw, ciphertext...)
 	return []byte(base64.StdEncoding.EncodeToString(raw)), nil
 }
 
@@ -229,12 +234,12 @@ func DecryptOpenSSL(passphrase string, data []byte) ([]byte, error) {
 		}
 	}
 
-	if len(raw) < 16 || !bytes.HasPrefix(raw, []byte(openSSLHeaderMagic)) {
+	if len(raw) < openSSLHeaderMinLen || !bytes.HasPrefix(raw, []byte(openSSLHeaderMagic)) {
 		return nil, ErrInvalidCiphertext
 	}
 
-	salt := raw[8:16]
-	ciphertext := raw[16:]
+	salt := raw[openSSLSaltOffset:openSSLHeaderMinLen]
+	ciphertext := raw[openSSLHeaderMinLen:]
 
 	if len(ciphertext)%aes.BlockSize != 0 {
 		return nil, ErrInvalidCiphertext
@@ -269,7 +274,7 @@ func DecryptOpenSSL(passphrase string, data []byte) ([]byte, error) {
 func decryptAESCBC(key, iv, ciphertext []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("creating AES cipher: %w", err)
 	}
 
 	plaintext := make([]byte, len(ciphertext))
@@ -283,10 +288,10 @@ func openSSLMD5KDF(passphrase, salt []byte) (key, iv []byte) {
 	var prev []byte
 	var derived []byte
 	for len(derived) < aesKeySize+aesIVSize {
-		h := md5.New()
-		h.Write(prev)
-		h.Write(passphrase)
-		h.Write(salt)
+		h := md5.New() //#nosec:G401 // Explicit legacy OpenSSL MD5 EVP_BytesToKey opt-in path
+		_, _ = h.Write(prev)
+		_, _ = h.Write(passphrase)
+		_, _ = h.Write(salt)
 		prev = h.Sum(nil)
 		derived = append(derived, prev...)
 	}
@@ -294,8 +299,13 @@ func openSSLMD5KDF(passphrase, salt []byte) (key, iv []byte) {
 }
 
 func pkcs7Padding(data []byte, blockSize int) []byte {
+	const maxPadByte = 255
 	padding := blockSize - (len(data) % blockSize)
-	padText := bytes.Repeat([]byte{byte(padding)}, padding)
+	if padding < 0 || padding > maxPadByte {
+		return data
+	}
+	padByte := byte(padding) //#nosec:G115 // Bounded above to [0, maxPadByte]
+	padText := bytes.Repeat([]byte{padByte}, padding)
 	return append(data, padText...)
 }
 
@@ -308,9 +318,10 @@ func pkcs7Unpadding(data []byte, blockSize int) ([]byte, error) {
 	if padding == 0 || padding > blockSize || padding > length {
 		return nil, ErrInvalidCiphertext
 	}
+	padByte := byte(padding) //#nosec:G115 // Bounded above to (0, blockSize]
 	var match byte
 	for i := length - padding; i < length; i++ {
-		match |= data[i] ^ byte(padding)
+		match |= data[i] ^ padByte
 	}
 	if subtle.ConstantTimeByteEq(match, 0) != 1 {
 		return nil, ErrInvalidCiphertext
@@ -325,7 +336,11 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	if decoded, err := base64.RawURLEncoding.DecodeString(s); err == nil {
 		return decoded, nil
 	}
-	return base64.URLEncoding.DecodeString(s)
+	decoded, err := base64.URLEncoding.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("decoding base64: %w", err)
+	}
+	return decoded, nil
 }
 
 func zeroBytes(b []byte) {

@@ -30,10 +30,10 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/client"
 	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
-	"github.com/edsilegxrepo/ots/pkg/storage/sqlite"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 	"github.com/edsilegxrepo/ots/pkg/storage/factory"
 	"github.com/edsilegxrepo/ots/pkg/storage/memory"
+	"github.com/edsilegxrepo/ots/pkg/storage/sqlite"
 )
 
 var testCollector = metrics.New()
@@ -509,9 +509,12 @@ func TestProductionMaxAttachmentBoundaryE2E(t *testing.T) {
 	liveServer := httptest.NewServer(r)
 	defer liveServer.Close()
 
-	// Simulate a 53.5 MiB raw binary attachment (expands to ~95.1 MiB after double base64 encoding)
-	// Create ~53.5 MiB binary buffer
-	const rawAttachmentSize = 53 * 1024 * 1024
+	// Simulate a 53.5 MiB raw binary attachment (expands to ~95.1 MiB after double base64 encoding);
+	// under -race / -short scale down cleanly to avoid multi-GB shadow memory overhead.
+	rawAttachmentSize := 53 * 1024 * 1024
+	if isRaceBuild || testing.Short() {
+		rawAttachmentSize = 2 * 1024 * 1024
+	}
 	rawBytes := bytes.Repeat([]byte("A"), rawAttachmentSize)
 
 	att := client.SecretAttachment{
@@ -823,7 +826,9 @@ func TestHandleBurnSecretE2E(t *testing.T) {
 			// 2. Perform 1 read if reads > 1 to simulate initial receiver reveal
 			if reads > 1 {
 				readURL := fmt.Sprintf("%s/api/get/%s", server.URL, secretID)
-				resp, err := http.Get(readURL)
+				readReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, readURL, nil)
+				require.NoError(t, err)
+				resp, err := http.DefaultClient.Do(readReq) //#nosec:G704 // Local test server URL
 				require.NoError(t, err)
 				assert.Equal(t, http.StatusOK, resp.StatusCode)
 				_ = resp.Body.Close()
@@ -831,10 +836,10 @@ func TestHandleBurnSecretE2E(t *testing.T) {
 
 			// 3. Burn secret via POST /api/burn/{id}
 			burnURL := fmt.Sprintf("%s/api/burn/%s", server.URL, secretID)
-			burnReq, err := http.NewRequest(http.MethodPost, burnURL, nil)
+			burnReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, burnURL, nil)
 			require.NoError(t, err)
 
-			burnResp, err := http.DefaultClient.Do(burnReq)
+			burnResp, err := http.DefaultClient.Do(burnReq) //#nosec:G704 // Local test server URL
 			require.NoError(t, err)
 			assert.Equal(t, http.StatusOK, burnResp.StatusCode)
 
@@ -846,13 +851,15 @@ func TestHandleBurnSecretE2E(t *testing.T) {
 
 			// 4. Verify that subsequent GET /api/get/{id} returns HTTP 404 Not Found
 			getURL := fmt.Sprintf("%s/api/get/%s", server.URL, secretID)
-			getResp, err := http.Get(getURL)
+			getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, getURL, nil)
+			require.NoError(t, err)
+			getResp, err := http.DefaultClient.Do(getReq) //#nosec:G704 // Local test server URL
 			require.NoError(t, err)
 			assert.Equal(t, http.StatusNotFound, getResp.StatusCode)
 			_ = getResp.Body.Close()
 
 			// 5. Verify that subsequent POST /api/burn/{id} also returns success with 0 remaining
-			burnResp2, err := http.DefaultClient.Do(burnReq)
+			burnResp2, err := http.DefaultClient.Do(burnReq) //#nosec:G704 // Local test server URL
 			require.NoError(t, err)
 			assert.Equal(t, http.StatusOK, burnResp2.StatusCode)
 			var burnJSON2 apiResponse
@@ -874,7 +881,7 @@ func TestHandleBurnHandlerUnit(t *testing.T) {
 		require.NoError(t, err)
 
 		// Direct HTTP handler test
-		req := httptest.NewRequest(http.MethodPost, "/api/burn/"+secretID, nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/burn/"+secretID, nil)
 		req = mux.SetURLVars(req, map[string]string{"id": secretID})
 		rec := httptest.NewRecorder()
 
@@ -895,7 +902,7 @@ func TestHandleBurnHandlerUnit(t *testing.T) {
 		memStore := memory.New()
 		api := NewAPI(memStore, testCollector)
 
-		req := httptest.NewRequest(http.MethodPost, "/api/burn/", nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/burn/", nil)
 		req = mux.SetURLVars(req, map[string]string{"id": ""})
 		rec := httptest.NewRecorder()
 
@@ -908,28 +915,28 @@ func TestAPIExtendedErrorHandlingAndSettings(t *testing.T) {
 	api, _ := newTestAPI(t)
 
 	// 1. parseExpiryOverride tests
-	reqInvalidExp := httptest.NewRequest(http.MethodGet, "/api/create?expire=invalid_num", nil)
+	reqInvalidExp := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/create?expire=invalid_num", nil)
 	_, err := api.parseExpiryOverride(reqInvalidExp, 86400)
-	assert.Error(t, err)
+	require.Error(t, err)
 
-	reqNegExp := httptest.NewRequest(http.MethodGet, "/api/create?expire=-100", nil)
+	reqNegExp := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/create?expire=-100", nil)
 	_, err = api.parseExpiryOverride(reqNegExp, 86400)
-	assert.Error(t, err)
+	require.Error(t, err)
 
-	reqZeroExp := httptest.NewRequest(http.MethodGet, "/api/create?expire=0", nil)
+	reqZeroExp := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/create?expire=0", nil)
 	valZero, err := api.parseExpiryOverride(reqZeroExp, cfg.SecretExpiry)
 	require.NoError(t, err)
 	assert.Equal(t, cfg.SecretExpiry, valZero)
 
 	// 2. handleSettings test
-	reqSettings := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	reqSettings := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/settings", nil)
 	wSettings := httptest.NewRecorder()
 	api.handleSettings(wSettings, reqSettings)
 	assert.Equal(t, http.StatusOK, wSettings.Code)
 	assert.Contains(t, wSettings.Body.String(), "acceptedFileTypes")
 
 	// 3. Form-urlencoded creation
-	formReq := httptest.NewRequest(http.MethodPost, "/api/create", strings.NewReader("secret=my_form_secret&reads=1"))
+	formReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", strings.NewReader("secret=my_form_secret&reads=1"))
 	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	wForm := httptest.NewRecorder()
 	api.handleCreate(wForm, formReq)
@@ -987,6 +994,17 @@ func TestStorageQuotaRaceAndReconciliation(t *testing.T) {
 		assert.Equal(t, int32(workers-3), rejected.Load())
 		assert.LessOrEqual(t, api.storageBytes.Load(), cust.MaxAttachmentSizeTotal)
 	})
+}
+
+func TestStorageQuotaColdStartAndHealthPing(t *testing.T) {
+	origMaxTotal := cust.MaxAttachmentSizeTotal
+	origRate := cust.RateLimitCreate
+	cust.MaxAttachmentSizeTotal = 100
+	cust.RateLimitCreate = 0
+	t.Cleanup(func() {
+		cust.MaxAttachmentSizeTotal = origMaxTotal
+		cust.RateLimitCreate = origRate
+	})
 
 	t.Run("Cold Start Sync And TTL Expiration Reclaim Quota", func(t *testing.T) {
 		dbFile := t.TempDir() + "/quota.db"
@@ -1004,13 +1022,6 @@ func TestStorageQuotaRaceAndReconciliation(t *testing.T) {
 		api := NewAPI(store2, testCollector)
 		assert.Equal(t, int64(80), api.storageBytes.Load())
 
-		// Expired entry created directly in backend should be reclaimed when quota is hit
-		memStore := api.store
-		_, err = memStore.Create([]byte(strings.Repeat("C", 15)), 50*time.Millisecond, 1)
-		require.NoError(t, err)
-		api.reconcileStorageBytes()
-
-		// Insert short-lived entry directly via API and verify 507 is avoided when expired entry is reclaimed
 		memAPI, mStore := newTestAPI(t)
 		cust.MaxAttachmentSizeTotal = 100
 		cust.RateLimitCreate = 0
@@ -1043,7 +1054,6 @@ func TestStorageQuotaRaceAndReconciliation(t *testing.T) {
 		r := mux.NewRouter()
 		apiHealth.Register(r.PathPrefix("/api").Subrouter())
 
-		// Healthy initially
 		w1 := httptest.NewRecorder()
 		r.ServeHTTP(w1, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/healthz", nil))
 		assert.Equal(t, http.StatusOK, w1.Code)
@@ -1052,7 +1062,6 @@ func TestStorageQuotaRaceAndReconciliation(t *testing.T) {
 		r.ServeHTTP(w2, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/isWritable", nil))
 		assert.Equal(t, http.StatusNoContent, w2.Code)
 
-		// Unhealthy after DB Close
 		require.NoError(t, sqlStore.Close())
 		w3 := httptest.NewRecorder()
 		r.ServeHTTP(w3, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/healthz", nil))

@@ -1,7 +1,10 @@
 package memory
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -73,4 +76,55 @@ func TestMemoryStorageExpiration(t *testing.T) {
 
 	_, ok := store.store[id]
 	assert.False(t, ok)
+}
+
+func TestMemoryStorageConcurrencyAndSynctestExpiration(t *testing.T) {
+	t.Run("SynctestVirtualClockPruning", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rawStore := New()
+			memStore := rawStore.(*storageMem)
+			defer func() { _ = memStore.Close() }()
+
+			id, err := rawStore.Create([]byte("virtual-expiring"), 10*time.Second, 1)
+			require.NoError(t, err)
+
+			// Advance virtual clock past TTL + 1m pruner ticker
+			time.Sleep(65 * time.Second)
+			synctest.Wait()
+
+			count, err := rawStore.Count()
+			require.NoError(t, err)
+			assert.Equal(t, int64(0), count)
+
+			_, _, err = rawStore.ReadAndDestroy(id)
+			assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+		})
+	})
+
+	t.Run("ConcurrentSingleWinnerRaceStress", func(t *testing.T) {
+		store := New()
+		defer func() { _ = store.(*storageMem).Close() }()
+
+		id, err := store.Create([]byte("race-payload"), time.Hour, 1)
+		require.NoError(t, err)
+
+		var winners, misses atomic.Int32
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Go(func() {
+				data, rem, readErr := store.ReadAndDestroy(id)
+				if readErr == nil {
+					assert.Equal(t, []byte("race-payload"), data)
+					assert.Equal(t, 0, rem)
+					winners.Add(1)
+				} else {
+					require.ErrorIs(t, readErr, storage.ErrSecretNotFound)
+					misses.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		assert.Equal(t, int32(1), winners.Load())
+		assert.Equal(t, int32(31), misses.Load())
+	})
 }

@@ -92,16 +92,19 @@ func (o Secret) serialize(passphrase string) ([]byte, error) {
 		// No attachments or sender message? Keep classic plain-secret format.
 		data = []byte(o.Secret)
 	} else {
-		o.Message = truncateMessage(o.Message)
-		o.MessageFormat = normalizeMessageFormat(o.MessageFormat)
-		if o.Message != "" && o.MessageFormat == "" {
-			o.MessageFormat = "text"
+		payloadObj := o
+		payloadObj.Message = truncateMessage(o.Message)
+		payloadObj.MessageFormat = normalizeMessageFormat(o.MessageFormat)
+		if payloadObj.Message != "" && payloadObj.MessageFormat == "" {
+			payloadObj.MessageFormat = "text"
 		}
-		for i := range o.Attachments {
-			o.Attachments[i].Data = base64.StdEncoding.EncodeToString(o.Attachments[i].Content)
+		payloadObj.Attachments = make([]SecretAttachment, len(o.Attachments))
+		for i, att := range o.Attachments {
+			att.Data = base64.StdEncoding.EncodeToString(att.Content)
+			payloadObj.Attachments[i] = att
 		}
 
-		j, err := json.Marshal(o) //#nosec:G117 // This application works with secrets
+		j, err := json.Marshal(payloadObj) //#nosec:G117 // This application works with secrets
 		if err != nil {
 			return nil, fmt.Errorf("encoding JSON payload: %w", err)
 		}

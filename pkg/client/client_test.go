@@ -45,7 +45,7 @@ func TestIntegration(t *testing.T) {
 		}
 		if r.URL.Path == "/api/get/local_sec_100" {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"secret":%q}`, string(storedSecret))))
+			_, _ = fmt.Fprintf(w, `{"secret":%q}`, string(storedSecret))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -59,7 +59,11 @@ func TestIntegration(t *testing.T) {
 	apiSecret, err := Fetch(secretURL)
 	require.NoError(t, err)
 
-	assert.Equal(t, s, apiSecret)
+	assert.Equal(t, s.Secret, apiSecret.Secret)
+	require.Len(t, apiSecret.Attachments, 1)
+	assert.Equal(t, s.Attachments[0].Name, apiSecret.Attachments[0].Name)
+	assert.Equal(t, s.Attachments[0].Type, apiSecret.Attachments[0].Type)
+	assert.Equal(t, s.Attachments[0].Content, apiSecret.Attachments[0].Content)
 }
 
 func TestCreateErrorHandlingAndExpireQuery(t *testing.T) {
@@ -87,7 +91,7 @@ func TestCreateErrorHandlingAndExpireQuery(t *testing.T) {
 	defer errServer.Close()
 
 	_, _, err = Create(errServer.URL, s, 0)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "http error: status 400")
 
 	// Test server returning invalid JSON
@@ -98,7 +102,7 @@ func TestCreateErrorHandlingAndExpireQuery(t *testing.T) {
 	defer invalidJSONServer.Close()
 
 	_, _, err = Create(invalidJSONServer.URL, s, 0)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decoding response")
 }
 
@@ -110,7 +114,7 @@ func TestFetchErrorHandling(t *testing.T) {
 	defer errServer.Close()
 
 	_, err := Fetch(errServer.URL + "/#dummyid|dummypass")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unexpected HTTP status 404")
 
 	// Test Fetch returning invalid JSON
@@ -121,14 +125,14 @@ func TestFetchErrorHandling(t *testing.T) {
 	defer invalidJSONServer.Close()
 
 	_, err = Fetch(invalidJSONServer.URL + "/#dummyid|dummypass")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decoding response body")
 }
 
 func TestLoadSettingsErrorHandling(t *testing.T) {
 	// Test LoadSettings with invalid URL
 	_, err := LoadSettings(":%invalid_url")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "parsing instance URL")
 
 	// Test LoadSettings returning 404 Not Found
@@ -138,7 +142,7 @@ func TestLoadSettingsErrorHandling(t *testing.T) {
 	defer notFoundServer.Close()
 
 	_, err = LoadSettings(notFoundServer.URL)
-	assert.ErrorIs(t, err, errSettingsNotFound)
+	require.ErrorIs(t, err, errSettingsNotFound)
 
 	// Test LoadSettings returning invalid JSON
 	invalidServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +152,7 @@ func TestLoadSettingsErrorHandling(t *testing.T) {
 	defer invalidServer.Close()
 
 	_, err = LoadSettings(invalidServer.URL)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decoding response")
 }
 
@@ -170,7 +174,7 @@ func TestCLICreateRawWithOpts(t *testing.T) {
 	}))
 	defer testServer.Close()
 
-	s := Secret{Secret: "CLI Raw Binary Secret Message"}
+	s := Secret{Secret: "CLI Raw Binary Secret Message"} //#nosec:G101 // Test dummy payload
 	secretURL, _, err := CreateRawWithOpts(testServer.URL, s, CreateOpts{Reads: 1})
 	require.NoError(t, err)
 	assert.Contains(t, secretURL, "#raw_secret_999")
@@ -233,7 +237,7 @@ func TestBurn(t *testing.T) {
 	defer errServer.Close()
 
 	err = Burn(errServer.URL + "/#missing_secret%7Cpass")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unexpected HTTP status 404")
 }
 
@@ -247,41 +251,41 @@ func TestSplitSecretURLAndFetchWithKey(t *testing.T) {
 
 	// Test SplitSecretURL invalid fragment format
 	_, _, err = SplitSecretURL("http://localhost:3000/#no_pipe_key")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing decryption key fragment")
 
 	// Test SplitSecretURL invalid URL
 	_, _, err = SplitSecretURL(":%invalid_url")
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	// Test FetchWithKey missing key
 	_, err = FetchWithKey("http://localhost:3000/#secret123", "")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decryption key missing")
 
 	// Test Burn invalid URL or missing secret ID
 	err = Burn(":%invalid_url")
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	err = Burn("http://localhost:3000/#")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing secret ID")
 
 	// Edge-case URL parsing errors
 	_, _, err = CreateWithOpts(":%invalid_url", Secret{}, CreateOpts{})
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	_, _, err = CreateRawWithOpts(":%invalid_url", Secret{}, CreateOpts{})
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	_, err = FetchWithKey(":%invalid_url", "key")
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	_, err = FetchWithKey("http://localhost/#invalid%XX", "")
-	assert.Error(t, err)
+	require.Error(t, err)
 
 	err = Burn("http://localhost/#invalid%XX")
-	assert.Error(t, err)
+	require.Error(t, err)
 }
 
 func TestLoadSettingsSuccessAndRequestFailure(t *testing.T) {
@@ -296,7 +300,7 @@ func TestLoadSettingsSuccessAndRequestFailure(t *testing.T) {
 	assert.Equal(t, "Test Instance", cust.AppTitle)
 
 	_, err = LoadSettings("http://127.0.0.1:0/unreachable")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrNetwork)
 }
 
@@ -320,16 +324,16 @@ func TestClientTypedErrors(t *testing.T) {
 		_, _, err := Create(srv.URL, Secret{Secret: "hello"}, time.Minute)
 		srv.Close()
 		require.Error(t, err)
-		assert.ErrorIs(t, err, tc.want)
+		require.ErrorIs(t, err, tc.want)
 
 		var statusErr *HTTPStatusError
-		assert.ErrorAs(t, err, &statusErr)
+		require.ErrorAs(t, err, &statusErr)
 		assert.Equal(t, tc.status, statusErr.StatusCode)
 	}
 
 	_, err := Fetch(":%invalid_url")
-	assert.ErrorIs(t, err, ErrInvalidURL)
+	require.ErrorIs(t, err, ErrInvalidURL)
 
 	_, err = FetchWithKey("http://localhost:3000/#secret123", "")
-	assert.ErrorIs(t, err, ErrDecryptionFailed)
+	require.ErrorIs(t, err, ErrDecryptionFailed)
 }

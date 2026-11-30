@@ -1,6 +1,7 @@
-# Base64 Optimization Architecture & Concrete Implementation Blueprint (BASE64OPT.md)
+# Base64 Optimization Architecture & Implementation Notes (BASE64OPT.md)
 
-Target Release: v1.50.0
+Target Release: v1.50.0  
+Implementation Status (v1.50.x): **Partially Implemented** *(Pillar 1 raw `[]byte` storage, SQLite WAL/BLOB, Badger ZSTD, `io.Closer` cleanup, and Pillar 5 `/api/create/raw` + `Accept: application/octet-stream` are implemented; Pillar 2 single-encoding `OTSMeta` and Pillar 3 `RawURLEncoding` are deferred; the draft Pillar 4 `DecodeBase64Pooled` helper was pruned in `v1.50.4` in favor of `*gzip.Writer` pooling).*
 
 This document provides the exhaustive, production-grade technical specification for Base64 handling, network payload efficiency, zero-allocation memory pooling, database storage normalization, and high-capacity streaming across OTS (One-Time Secrets).
 
@@ -82,16 +83,14 @@ err := db.Update(func(txn *badger.Txn) error {
 ```
 
 #### 3. Redis Key-Value Store (pkg/storage/redis/redis.go)
-- Write Command: rdb.Set(ctx, redisKey(id), payload, expireIn)
-- Atomic LUA Retrieval & Burn Script:
+- Uses a Redis Hash per secret (`HSET <key> payload <bytes> reads <n>`) so atomic read/decrement executes cleanly without key-type collisions (`WRONGTYPE`):
 ```lua
-local key = KEYS[1]
-local data = redis.call("GET", key)
+local data = redis.call("HGET", KEYS[1], "payload")
 if not data then return nil end
 
-local reads_rem = redis.call("HINCRBY", key, "r", -1)
+local reads_rem = redis.call("HINCRBY", KEYS[1], "reads", -1)
 if reads_rem <= 0 then
-    redis.call("DEL", key)
+    redis.call("DEL", KEYS[1])
 end
 return { data, reads_rem }
 ```
@@ -158,11 +157,17 @@ func DecodeStringURLSafe(s string) ([]byte, error) {
 }
 ```
 
-### JS Web SPA Implementation Guide (src/ots-meta.js)
+### JS Web SPA Safe Encoding Note (`src/ots-meta.js` / `base64-js`)
+> Large attachments (>64 KB) must **never** spread typed arrays into `String.fromCharCode(...bytes)` (which throws `RangeError: Maximum call stack size exceeded`); OTS uses `base64-js` or fixed chunked loops instead:
 ```javascript
 export function base64UrlEncode(buffer) {
-  const base64 = btoa(String.fromCharCode(...new Uint8Array(buffer)));
-  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 export function base64UrlDecode(base64url) {
@@ -241,37 +246,20 @@ func DecodeBase64Pooled(src string) ([]byte, func(), error) {
 
 ## 5. Pillar 5: Direct Binary Streaming for Large Files (>10 MB)
 
-### Endpoint Blueprint (POST /api/create/raw)
-For large file attachments exceeding 10 MB, bypass JSON and Base64 entirely via Content-Type: application/octet-stream:
+### Endpoint Overview (POST /api/create/raw)
+For large binary payloads, bypass JSON and Base64 request framing via `Content-Type: application/octet-stream` (see `api.go` `handleCreateRaw`; returns HTTP `201 Created` with `secret_id` and rejects `reads != 1` or bodies exceeding `maxSecretSize` with `413`):
 
 ```go
-// handleCreateRaw streams binary body directly into storage backend with 0% encoding overhead
-func (a *APIServer) handleCreateRaw(w http.ResponseWriter, r *http.Request) {
-    if r.Header.Get("Content-Type") != "application/octet-stream" {
-        a.respondError(w, http.StatusBadRequest, "invalid_content_type", "Expected application/octet-stream")
-        return
-    }
-
-    // Limit reader to configured maximum attachment boundary
-    limitedReader := io.LimitReader(r.Body, a.cust.MaxAttachmentSizeTotal+1024)
-    rawBytes, err := io.ReadAll(limitedReader)
-    if err != nil || int64(len(rawBytes)) > a.cust.MaxAttachmentSizeTotal {
-        a.respondError(w, http.StatusBadRequest, "payload_too_large", "Payload exceeds instance storage limit")
-        return
-    }
-
-    expireIn := a.parseExpiryQuery(r)
-    id, err := a.store.Create(rawBytes, expireIn, 1)
-    if err != nil {
-        a.respondError(w, http.StatusInternalServerError, "storage_error", "Failed to write payload")
-        return
-    }
-
-    w.WriteHeader(http.StatusCreated)
-    _ = json.NewEncoder(w).Encode(map[string]any{
-        "success":   true,
-        "id":        id,
-        "secret_url": fmt.Sprintf("%s/#%s", a.cust.BaseURL, id),
+// Conceptual shape matching api.go (reads==1, enforces rate limits, expiry override policy & MaxBytesReader)
+func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
+    r.Body = http.MaxBytesReader(res, r.Body, maxReadSize)
+    payloadBytes, err := io.ReadAll(r.Body)
+    // ...
+    id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, 1)
+    // ...
+    a.jsonResponse(res, http.StatusCreated, apiResponse{
+        Success:  true,
+        SecretID: id,
     })
 }
 ```

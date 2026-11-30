@@ -30,6 +30,14 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
+const (
+	sqliteMaxOpenConns    = 10
+	sqliteMaxIdleConns    = 5
+	sqlitePingTimeout     = 2 * time.Second
+	sqliteOpTimeout       = 5 * time.Second
+	sqliteCleanupInterval = 30 * time.Second
+)
+
 // Storage implements the storage.Storage interface backed by SQLite
 type Storage struct {
 	db        *sql.DB
@@ -65,8 +73,8 @@ func New(connStr string) (*Storage, error) {
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 	} else {
-		db.SetMaxOpenConns(10)
-		db.SetMaxIdleConns(5)
+		db.SetMaxOpenConns(sqliteMaxOpenConns)
+		db.SetMaxIdleConns(sqliteMaxIdleConns)
 		if runtime.GOOS == "windows" {
 			db.SetMaxIdleConns(2)
 		}
@@ -82,7 +90,9 @@ func New(connStr string) (*Storage, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_expires_at ON secrets(expires_at);
 	`
-	if _, err := db.Exec(schema); err != nil {
+	initCtx, initCancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
+	defer initCancel()
+	if _, err := db.ExecContext(initCtx, schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite init schema: %w", err)
 	}
@@ -109,44 +119,13 @@ func (s *Storage) Close() error {
 	return nil
 }
 
-func (s *Storage) startExpirationTicker() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-s.stopChan:
-			return
-		case <-ticker.C:
-			now := time.Now().Unix()
-			_, _ = s.db.Exec("DELETE FROM secrets WHERE expires_at > 0 AND expires_at <= ?;", now)
-		}
-	}
-}
-
-// Ping verifies SQLite database connectivity.
-func (s *Storage) Ping() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return s.db.PingContext(ctx)
-}
-
-// StorageBytes returns the sum of live non-expired payload bytes in SQLite.
-func (s *Storage) StorageBytes() (int64, error) {
-	now := time.Now().Unix()
-	var total int64
-	err := s.db.QueryRow("SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM secrets WHERE expires_at = 0 OR expires_at > ?;", now).Scan(&total)
-	if err != nil {
-		return 0, fmt.Errorf("sqlite storage bytes query: %w", err)
-	}
-	return total, nil
-}
-
 // Count returns the total number of unexpired secrets
 func (s *Storage) Count() (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
+	defer cancel()
 	now := time.Now().Unix()
 	var count int64
-	err := s.db.QueryRow("SELECT COUNT(*) FROM secrets WHERE expires_at = 0 OR expires_at > ?;", now).Scan(&count)
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM secrets WHERE expires_at = 0 OR expires_at > ?;", now).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("sqlite count query: %w", err)
 	}
@@ -155,12 +134,15 @@ func (s *Storage) Count() (int64, error) {
 
 // Create inserts a raw binary secret blob with total allowed reads and returns its ID
 func (s *Storage) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
+	defer cancel()
+
 	id := storage.GenerateUUID()
 	reads = storage.NormalizeReads(reads)
 	expiresAt := storage.CalculateExpiryUnix(expireIn)
 
 	query := "INSERT INTO secrets (id, payload, reads, expires_at) VALUES (?, ?, ?, ?);"
-	_, err := s.db.Exec(query, id, payload, reads, expiresAt)
+	_, err := s.db.ExecContext(ctx, query, id, payload, reads, expiresAt)
 	if err != nil {
 		return "", fmt.Errorf("sqlite insert secret: %w", err)
 	}
@@ -168,9 +150,59 @@ func (s *Storage) Create(payload []byte, expireIn time.Duration, reads int) (str
 	return id, nil
 }
 
+// Ping verifies SQLite database connectivity.
+func (s *Storage) Ping() error {
+	ctx, cancel := context.WithTimeout(context.Background(), sqlitePingTimeout)
+	defer cancel()
+	if err := s.db.PingContext(ctx); err != nil {
+		return fmt.Errorf("sqlite ping: %w", err)
+	}
+	return nil
+}
+
+// Purge immediately destroys a stored secret entry in a single atomic SQL transaction
+func (s *Storage) Purge(id string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
+	defer cancel()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Unix()
+	var (
+		payload   []byte
+		expiresAt int64
+	)
+	err = tx.QueryRowContext(ctx, "SELECT payload, expires_at FROM secrets WHERE id = ?;", id).Scan(&payload, &expiresAt)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, storage.ErrSecretNotFound
+		}
+		return nil, fmt.Errorf("sqlite select payload: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx, "DELETE FROM secrets WHERE id = ?;", id)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite purge delete: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("sqlite commit purge: %w", err)
+	}
+
+	if expiresAt > 0 && expiresAt <= now {
+		return nil, storage.ErrSecretNotFound
+	}
+
+	return payload, nil
+}
+
 // ReadAndDestroy returns raw binary secret payload, decrements remaining reads, and destroys entry when reads <= 0
 func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
 	defer cancel()
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -223,42 +255,32 @@ func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
 	return payload, readsRemaining, nil
 }
 
-// Purge immediately destroys a stored secret entry in a single atomic SQL transaction
-func (s *Storage) Purge(id string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// StorageBytes returns the sum of live non-expired payload bytes in SQLite.
+func (s *Storage) StorageBytes() (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
 	defer cancel()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite begin transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	now := time.Now().Unix()
-	var (
-		payload   []byte
-		expiresAt int64
-	)
-	err = tx.QueryRowContext(ctx, "SELECT payload, expires_at FROM secrets WHERE id = ?;", id).Scan(&payload, &expiresAt)
+	var total int64
+	err := s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM secrets WHERE expires_at = 0 OR expires_at > ?;", now).Scan(&total)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, storage.ErrSecretNotFound
+		return 0, fmt.Errorf("sqlite storage bytes query: %w", err)
+	}
+	return total, nil
+}
+
+func (s *Storage) startExpirationTicker() {
+	ticker := time.NewTicker(sqliteCleanupInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopChan:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
+			now := time.Now().Unix()
+			_, _ = s.db.ExecContext(ctx, "DELETE FROM secrets WHERE expires_at > 0 AND expires_at <= ?;", now)
+			cancel()
 		}
-		return nil, fmt.Errorf("sqlite select payload: %w", err)
 	}
-
-	_, err = tx.ExecContext(ctx, "DELETE FROM secrets WHERE id = ?;", id)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite purge delete: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("sqlite commit purge: %w", err)
-	}
-
-	if expiresAt > 0 && expiresAt <= now {
-		return nil, storage.ErrSecretNotFound
-	}
-
-	return payload, nil
 }

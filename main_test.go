@@ -9,7 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -237,10 +240,17 @@ func TestLogFilePathWriting(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "test_ots.log")
 
-	// #nosec G302 -- Test log file creation
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	origOut := logrus.StandardLogger().Out
+	origFmt := logrus.StandardLogger().Formatter
+
+	// #nosec G302,G304 -- Test log file created in isolated t.TempDir()
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	require.NoError(t, err)
-	defer func() { _ = logFile.Close() }()
+	defer func() {
+		logrus.SetOutput(origOut)
+		logrus.SetFormatter(origFmt)
+		_ = logFile.Close()
+	}()
 
 	logrus.SetOutput(logFile)
 	logrus.SetFormatter(&logrus.JSONFormatter{TimestampFormat: time.RFC3339})
@@ -338,4 +348,40 @@ func TestMetricsSubnetForbiddenAndWoff2MIME(t *testing.T) {
 	recAllowed := httptest.NewRecorder()
 	hdl.ServeHTTP(recAllowed, reqAllowed)
 	assert.Equal(t, http.StatusOK, recAllowed.Code)
+}
+
+func TestIPRateLimiterConcurrencyAndSynctestWindow(t *testing.T) {
+	t.Run("SynctestSlidingWindowAndCleanup", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			limiter := newIPRateLimiter(2, time.Minute)
+			defer limiter.Close()
+
+			assert.True(t, limiter.Allow("203.0.113.10"))
+			assert.True(t, limiter.Allow("203.0.113.10"))
+			assert.False(t, limiter.Allow("203.0.113.10"))
+
+			// Advance virtual clock beyond window + 5m cleanup ticker
+			time.Sleep(6 * time.Minute)
+			synctest.Wait()
+
+			assert.True(t, limiter.Allow("203.0.113.10"))
+		})
+	})
+
+	t.Run("ConcurrentAllowRaceStress", func(t *testing.T) {
+		limiter := newIPRateLimiter(10, time.Minute)
+		defer limiter.Close()
+
+		var allowed atomic.Int32
+		var wg sync.WaitGroup
+		for range 40 {
+			wg.Go(func() {
+				if limiter.Allow("198.51.100.7") {
+					allowed.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		assert.Equal(t, int32(10), allowed.Load())
+	})
 }

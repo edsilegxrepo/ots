@@ -11,6 +11,18 @@ import (
 	"time"
 )
 
+const (
+	uuidTimeHiVersionByte = 6
+	uuidClockSeqHiByte    = 8
+	uuidTimeMidEndByte    = 4
+	uuidNodeStartByte     = 10
+	uuidLowNibbleMask     = 0x0f
+	uuidVariantMask       = 0x3f
+	uuidVersion4Bits      = 0x40
+	uuidRFC4122Bits       = 0x80
+	minWindowsDriveLen    = 3
+)
+
 type (
 	// Storage is the interface to implement in each storage provider
 	Storage interface {
@@ -26,11 +38,13 @@ type (
 
 	// ByteSizeProvider is optionally implemented by backends able to report total live non-expired payload bytes.
 	ByteSizeProvider interface {
+		// StorageBytes returns the total live non-expired payload size stored in bytes.
 		StorageBytes() (int64, error)
 	}
 
 	// PingChecker is optionally implemented by backends supporting connection/liveness verification.
 	PingChecker interface {
+		// Ping verifies connectivity to the backing storage engine.
 		Ping() error
 	}
 )
@@ -46,9 +60,16 @@ func GenerateUUID() string {
 	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
 		panic(fmt.Sprintf("crypto/rand failure generating UUID: %v", err))
 	}
-	b[6] = (b[6] & 0x0f) | 0x40 // Version 4
-	b[8] = (b[8] & 0x3f) | 0x80 // Variant RFC 4122
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+	b[uuidTimeHiVersionByte] = (b[uuidTimeHiVersionByte] & uuidLowNibbleMask) | uuidVersion4Bits // Version 4
+	b[uuidClockSeqHiByte] = (b[uuidClockSeqHiByte] & uuidVariantMask) | uuidRFC4122Bits          // Variant RFC 4122
+	return fmt.Sprintf(
+		"%x-%x-%x-%x-%x",
+		b[0:uuidTimeMidEndByte],
+		b[uuidTimeMidEndByte:uuidTimeHiVersionByte],
+		b[uuidTimeHiVersionByte:uuidClockSeqHiByte],
+		b[uuidClockSeqHiByte:uuidNodeStartByte],
+		b[uuidNodeStartByte:],
+	)
 }
 
 // NormalizeReads ensures total allowed reads is at least 1
@@ -75,6 +96,23 @@ func CalculateExpiryUnix(expireIn time.Duration) int64 {
 	return 0
 }
 
+func trimStorageScheme(trimmed, scheme string) string {
+	for _, prefix := range []string{scheme + "://", scheme + ":"} {
+		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			trimmed = trimmed[len(prefix):]
+			break
+		}
+	}
+	if len(trimmed) >= len("file://") && strings.EqualFold(trimmed[:len("file://")], "file://") {
+		trimmed = trimmed[len("file://"):]
+	}
+	return trimmed
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
 // ParseStorageURIPath parses scheme-prefixed local file or ":memory:" storage URIs cross-platform,
 // preserving relative paths ("./data.db"), Unix paths ("/var/data"), and Windows drive letters ("C:\data").
 func ParseStorageURIPath(connStr, scheme string) (path string, inMemory bool) {
@@ -83,24 +121,13 @@ func ParseStorageURIPath(connStr, scheme string) (path string, inMemory bool) {
 		return "", true
 	}
 
-	prefixSlash := scheme + "://"
-	prefixColon := scheme + ":"
-	if len(trimmed) >= len(prefixSlash) && strings.EqualFold(trimmed[:len(prefixSlash)], prefixSlash) {
-		trimmed = trimmed[len(prefixSlash):]
-	} else if len(trimmed) >= len(prefixColon) && strings.EqualFold(trimmed[:len(prefixColon)], prefixColon) {
-		trimmed = trimmed[len(prefixColon):]
-	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		trimmed = trimmed[len("file://"):]
-	}
-
+	trimmed = trimStorageScheme(trimmed, scheme)
 	if trimmed == "" || trimmed == ":memory:" {
 		return "", true
 	}
 
 	// Normalize "/C:/..." URI form into "C:/..." before filepath.Clean
-	if len(trimmed) >= 3 && trimmed[0] == '/' && trimmed[2] == ':' &&
-		((trimmed[1] >= 'A' && trimmed[1] <= 'Z') || (trimmed[1] >= 'a' && trimmed[1] <= 'z')) {
+	if len(trimmed) >= minWindowsDriveLen && trimmed[0] == '/' && trimmed[2] == ':' && isASCIIAlpha(trimmed[1]) {
 		trimmed = trimmed[1:]
 	}
 

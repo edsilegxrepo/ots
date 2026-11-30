@@ -106,31 +106,39 @@ func TestSanityCheck(t *testing.T) {
 }
 
 func TestLargeAttachmentSanityCheck(t *testing.T) {
+	// Keep 600MB allocation fast & OOM-free when -race shadow memory multiplies heap usage 5x
+	limit := int64(512 * 1024 * 1024)
+	passSize := 128 * 1024 * 1024
+	failSize := 600 * 1024 * 1024
+	if isRaceBuild || testing.Short() {
+		limit = 32 * 1024 * 1024
+		passSize = 8 * 1024 * 1024
+		failSize = 40 * 1024 * 1024
+	}
+
 	m := custMockClient{&customization.Customize{
 		AcceptedFileTypes:      "@images, @archives, .iso",
 		DisableFileAttachment:  false,
-		MaxAttachmentSizeTotal: 512 * 1024 * 1024, // 512MB limit
+		MaxAttachmentSizeTotal: limit,
 	}}
 	u := "http://localhost/"
 
 	HTTPClient = &m
 	defer func() { HTTPClient = http.DefaultClient }()
 
-	// 128MB attachment should be allowed under 512MB cap
 	s1 := Secret{
 		Secret: "large_attachment",
 		Attachments: []SecretAttachment{
-			{Name: "archive.7z", Type: "application/x-7z-compressed", Content: make([]byte, 128*1024*1024)},
+			{Name: "archive.7z", Type: "application/x-7z-compressed", Content: make([]byte, passSize)},
 		},
 	}
 	err := SanityCheck(u, s1)
 	require.NoError(t, err)
 
-	// 600MB attachment should be rejected when exceeding 512MB cap
 	s2 := Secret{
 		Secret: "too_large_attachment",
 		Attachments: []SecretAttachment{
-			{Name: "disk_image.iso", Type: "application/x-iso9660-image", Content: make([]byte, 600*1024*1024)},
+			{Name: "disk_image.iso", Type: "application/x-iso9660-image", Content: make([]byte, failSize)},
 		},
 	}
 	err = SanityCheck(u, s2)

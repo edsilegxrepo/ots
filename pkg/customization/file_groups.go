@@ -15,10 +15,24 @@ package customization
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+var mimeTypeExtensions = map[string][]string{
+	"image/*":         nil, // resolved from DefaultFileGroups["@images"]
+	"video/*":         nil, // resolved from DefaultFileGroups["@video"]
+	"audio/*":         nil, // resolved from DefaultFileGroups["@audio"]
+	"text/*":          {".txt", ".md", ".rtf", ".csv", ".html"},
+	"image/png":       {".png"},
+	"image/jpeg":      {".jpg", ".jpeg"},
+	"image/jpg":       {".jpg", ".jpeg"},
+	"image/gif":       {".gif"},
+	"application/pdf": {".pdf"},
+	"application/zip": {".zip"},
+}
 
 // DefaultFileGroups defines standard extension groups for easy administration.
 var DefaultFileGroups = map[string][]string{
@@ -38,17 +52,17 @@ var DefaultFileGroups = map[string][]string{
 // LoadCustomFileGroups loads additional or overridden file groups from a JSON file.
 func LoadCustomFileGroups(path string) (map[string][]string, error) {
 	if path == "" {
-		return nil, nil
+		return make(map[string][]string), nil
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //#nosec:G304 // Operator-configured fileGroupsPath JSON file
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading custom file groups %q: %w", path, err)
 	}
 
 	groups := make(map[string][]string)
 	if err := json.Unmarshal(data, &groups); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parsing custom file groups %q: %w", path, err)
 	}
 
 	// Normalize group names and extensions
@@ -88,6 +102,45 @@ func NormalizeExtension(ext string) string {
 	return ext
 }
 
+func appendGroupExtensions(groupKey string, customGroups map[string][]string, addExt func(string)) bool {
+	found := false
+	if defaultExts, ok := DefaultFileGroups[groupKey]; ok {
+		found = true
+		for _, ext := range defaultExts {
+			addExt(ext)
+		}
+	}
+	if customExts, ok := customGroups[groupKey]; ok {
+		found = true
+		for _, ext := range customExts {
+			addExt(ext)
+		}
+	}
+	return found
+}
+
+func appendMIMEExtensions(tokenLower string, addExt func(string)) {
+	if exts, ok := mimeTypeExtensions[tokenLower]; ok {
+		if exts == nil {
+			groupAlias := "@" + strings.TrimSuffix(tokenLower, "/*")
+			if tokenLower == "image/*" {
+				groupAlias = "@images"
+			}
+			for _, ext := range DefaultFileGroups[groupAlias] {
+				addExt(ext)
+			}
+			return
+		}
+		for _, ext := range exts {
+			addExt(ext)
+		}
+		return
+	}
+	if _, sub, found := strings.Cut(tokenLower, "/"); found && sub != "*" && sub != "" {
+		addExt(sub)
+	}
+}
+
 // ExpandAcceptedFileTypes takes an acceptedFileTypes string (e.g. "@images, @packages, .pdf, zip")
 // and expands all group aliases and individual extensions into a list of normalized extensions.
 func ExpandAcceptedFileTypes(input string, customGroups map[string][]string) []string {
@@ -113,81 +166,15 @@ func ExpandAcceptedFileTypes(input string, customGroups map[string][]string) []s
 			continue
 		}
 
-		if strings.HasPrefix(token, "@") {
-			groupKey := strings.ToLower(token)
-			foundGroup := false
-
-			// Check default groups first
-			if defaultExts, ok := DefaultFileGroups[groupKey]; ok {
-				foundGroup = true
-				for _, ext := range defaultExts {
-					addExt(ext)
-				}
-			}
-
-			// Merge custom groups (appends additional custom extensions to existing or custom groups)
-			if customExts, ok := customGroups[groupKey]; ok {
-				foundGroup = true
-				for _, ext := range customExts {
-					addExt(ext)
-				}
-			}
-
-			if foundGroup {
-				continue
-			}
+		if strings.HasPrefix(token, "@") && appendGroupExtensions(strings.ToLower(token), customGroups, addExt) {
+			continue
 		}
 
 		if strings.Contains(token, "/") {
-			tokenLower := strings.ToLower(token)
-			switch tokenLower {
-			case "image/*":
-				for _, ext := range DefaultFileGroups["@images"] {
-					addExt(ext)
-				}
-				continue
-			case "video/*":
-				for _, ext := range DefaultFileGroups["@video"] {
-					addExt(ext)
-				}
-				continue
-			case "audio/*":
-				for _, ext := range DefaultFileGroups["@audio"] {
-					addExt(ext)
-				}
-				continue
-			case "text/*":
-				addExt(".txt")
-				addExt(".md")
-				addExt(".rtf")
-				addExt(".csv")
-				addExt(".html")
-				continue
-			case "image/png":
-				addExt(".png")
-				continue
-			case "image/jpeg", "image/jpg":
-				addExt(".jpg")
-				addExt(".jpeg")
-				continue
-			case "image/gif":
-				addExt(".gif")
-				continue
-			case "application/pdf":
-				addExt(".pdf")
-				continue
-			case "application/zip":
-				addExt(".zip")
-				continue
-			}
-			_, sub, found := strings.Cut(tokenLower, "/")
-			if found && sub != "*" && sub != "" {
-				addExt(sub)
-				continue
-			}
+			appendMIMEExtensions(strings.ToLower(token), addExt)
+			continue
 		}
 
-		// Individual extension or pattern
 		addExt(token)
 	}
 

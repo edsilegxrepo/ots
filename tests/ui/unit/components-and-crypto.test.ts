@@ -1,0 +1,289 @@
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises, mount } from "@vue/test-utils";
+import JSZip from "jszip";
+import appCrypto from "../../../src/crypto";
+import OTSMeta from "../../../src/ots-meta";
+import AppCreate from "../../../src/components/create.vue";
+import AppDisplayURL from "../../../src/components/display-url.vue";
+import AppSecretDisplay from "../../../src/components/secret-display.vue";
+import GrowArea from "../../../src/components/growarea.vue";
+
+beforeAll(async () => {
+  if (!window.crypto?.subtle) {
+    const nodeCrypto = await import("node:crypto");
+    Object.defineProperty(window, "crypto", {
+      configurable: true,
+      value: nodeCrypto.webcrypto,
+    });
+  }
+});
+
+describe("crypto.ts and OTSMeta serialization", () => {
+  it("encrypts and decrypts payloads using AES-256-GCM (OTSGCM1)", async () => {
+    const cipher = await appCrypto.enc("super-secret-note", "CorrectPassphrase123!");
+    expect(cipher.length).toBeGreaterThan(40);
+    const decodedBanner = atob(cipher).slice(0, 7);
+    expect(decodedBanner).toBe("OTSGCM1");
+
+    const plain = await appCrypto.dec(cipher, "CorrectPassphrase123!");
+    expect(plain).toBe("super-secret-note");
+
+    await expect(appCrypto.dec(cipher, "WrongPassphrase")).rejects.toThrow();
+    await expect(appCrypto.dec("!!!not-base64!!!", "any")).rejects.toThrow();
+  });
+
+  it("serializes and deserializes plain secrets vs OTSMeta with sender note & files", async () => {
+    const plainMeta = new OTSMeta();
+    plainMeta.secret = "just-text";
+    expect(await plainMeta.serialize()).toBe("just-text");
+    expect(new OTSMeta("just-text").secret).toBe("just-text");
+
+    const richMeta = new OTSMeta();
+    richMeta.secret = "payload-with-meta";
+    richMeta.message = "x".repeat(250);
+    richMeta.messageFormat = "invalid-format";
+    expect(richMeta.message.length).toBe(200);
+    expect(richMeta.messageFormat).toBe("text");
+
+    richMeta.messageFormat = "md";
+    richMeta.message = "Read carefully";
+    richMeta.files.push(new File(["hello-file"], "hello.txt", { type: "text/plain" }));
+
+    const encoded = await richMeta.serialize();
+    expect(encoded.startsWith("OTSMeta")).toBe(true);
+
+    const parsed = new OTSMeta(encoded);
+    expect(parsed.secret).toBe("payload-with-meta");
+    expect(parsed.message).toBe("Read carefully");
+    expect(parsed.messageFormat).toBe("md");
+    expect(parsed.files).toHaveLength(1);
+    expect(parsed.files[0].name).toBe("hello.txt");
+  });
+});
+
+describe("GrowArea pasteFile event", () => {
+  it("emits pasteFile when pasting non-string clipboard items", async () => {
+    const wrapper = mount(GrowArea, { props: { modelValue: "" } });
+    const fakeFile = new File(["png"], "clip.png", { type: "image/png" });
+    const textarea = wrapper.find("textarea");
+
+    await textarea.trigger("paste", {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => fakeFile }],
+      },
+    });
+
+    expect(wrapper.emitted("pasteFile")).toBeTruthy();
+    expect(wrapper.emitted("pasteFile")?.[0]).toEqual([fakeFile]);
+  });
+});
+
+describe("AppDisplayURL component", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("builds full/split URLs, updates countdown, and burns secret", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+      }),
+    );
+
+    const future = new Date(Date.now() + 90_000);
+    const wrapper = mount(AppDisplayURL, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          "app-burn-modal": {
+            props: ["show", "secretId"],
+            template: '<button data-test="confirm-burn" @click="$emit(\'confirm\')" />',
+          },
+          "app-burned-display": { template: '<div data-test="burned-view">burned</div>' },
+          "app-clipboard-button": true,
+          "app-message-modal-button": true,
+          "app-qr-button": true,
+        },
+      },
+      props: {
+        expiresAt: future,
+        secretId: "sec-123",
+        securePassword: "pw|pipe",
+      },
+    });
+
+    expect(wrapper.find('input[readonly]').element).toBeDefined();
+    expect((wrapper.find("input[readonly]").element as HTMLInputElement).value).toContain(
+      "#sec-123%7Cpw%7Cpipe",
+    );
+
+    // Switch to Split-Channel Delivery tab
+    const tabs = wrapper.findAll('button[role="tab"]');
+    await tabs[1].trigger("click");
+    const inputs = wrapper.findAll("input[readonly]");
+    expect((inputs[0].element as HTMLInputElement).value).toContain("#sec-123");
+    expect((inputs[1].element as HTMLInputElement).value).toBe("pw|pipe");
+
+    // Burn flow
+    await wrapper.find('[data-test="confirm-burn"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-test="burned-view"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+});
+
+describe("AppSecretDisplay two-phase retry & ZIP bundle", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("caches fetched ciphertext across wrong-key retries without re-fetching", async () => {
+    const cipher = await appCrypto.enc(
+      `OTSMeta${JSON.stringify({
+        attachments: [
+          { data: btoa("abc"), name: "../../evil.txt", type: "text/plain" },
+        ],
+        message: "Note **bold**",
+        messageFormat: "md",
+        secret: "two-phase-decrypted",
+        v: 1,
+      })}`,
+      "RightPass99!",
+    );
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      json: async () => ({ reads_remaining: 0, secret: cipher }),
+      status: 200,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const origCreate = window.URL.createObjectURL;
+    const origRevoke = window.URL.revokeObjectURL;
+    window.URL.createObjectURL = () => "blob:mock-item";
+    window.URL.revokeObjectURL = vi.fn();
+
+    try {
+      const wrapper = mount(AppSecretDisplay, {
+        global: {
+          mocks: { $t: (k: string) => k },
+          stubs: {
+            "app-burn-modal": true,
+            "app-burned-display": true,
+            "app-clipboard-button": true,
+            "app-qr-button": true,
+            FilesDisplay: true,
+            GrowArea: true,
+          },
+        },
+        props: {
+          secretId: "sec-two-phase",
+          securePassword: null,
+        },
+      });
+
+      // Attempt 1 with wrong key (WebCrypto PBKDF2 runs asynchronously on threadpool)
+      await wrapper.find("#decryptionKeyInput").setValue("WrongPass");
+      await wrapper.find("button.btn-success").trigger("click");
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(wrapper.emitted("error")?.length).toBeGreaterThanOrEqual(2);
+      }, { timeout: 5000 });
+
+      // Attempt 2 with right key reuses cached ciphertext (still only 1 fetch call!)
+      await wrapper.find("#decryptionKeyInput").setValue("RightPass99!");
+      await wrapper.find("button.btn-success").trigger("click");
+      await vi.waitFor(() => {
+        expect(wrapper.vm.$data.secret).toBe("two-phase-decrypted");
+      }, { timeout: 5000 });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Test downloadBundle produces ZIP with sanitized entry + SHA256SUMS
+      let capturedBlob: Blob | null = null;
+      window.URL.createObjectURL = (b: Blob) => {
+        capturedBlob = b;
+        return "blob:bundle";
+      };
+      await (wrapper.vm as unknown as { downloadBundle: () => Promise<void> }).downloadBundle();
+      expect(capturedBlob).not.toBeNull();
+      const loadedZip = await JSZip.loadAsync(await capturedBlob!.arrayBuffer());
+      expect(Object.keys(loadedZip.files)).toContain("secret.txt");
+      expect(Object.keys(loadedZip.files)).toContain("note.md");
+      expect(Object.keys(loadedZip.files)).toContain("evil.txt");
+      expect(Object.keys(loadedZip.files)).toContain("SHA256SUMS");
+      expect(Object.keys(loadedZip.files).some((n) => n.includes(".."))).toBe(false);
+
+      wrapper.unmount();
+    } finally {
+      window.URL.createObjectURL = origCreate;
+      window.URL.revokeObjectURL = origRevoke;
+    }
+  });
+});
+
+describe("AppCreate component", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("checks write access, sanitizes custom banner HTML, and submits encrypted secret", async () => {
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === "/api/isWritable") {
+        return { ok: true, status: 204 };
+      }
+      if (input.startsWith("/api/create")) {
+        return {
+          json: async () => ({
+            expires_at: "2027-01-01T00:00:00Z",
+            secret_id: "created-id-1",
+          }),
+          status: 201,
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const win = window as unknown as Record<string, unknown>;
+    win.OTSCustomize = {
+      acceptedFileTypes: ".txt",
+      customBannerHTML: '<b>Notice</b><script>alert(1)</script><img src=x onerror=alert(2)>',
+      disableFileAttachment: false,
+      maxAttachmentSizeTotal: 1024,
+      maxSecretReads: 3,
+    };
+    win.maxSecretExpire = 3600;
+
+    const wrapper = mount(AppCreate, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          FilesDisplay: true,
+          GrowArea: {
+            emits: ["update:modelValue"],
+            props: ["modelValue"],
+            template: '<textarea :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+          },
+        },
+      },
+    });
+
+    await flushPromises();
+    const banner = wrapper.find(".alert.alert-info");
+    expect(banner.exists()).toBe(true);
+    expect(banner.html()).toContain("<b>Notice</b>");
+    expect(banner.html()).not.toContain("<script");
+    expect(banner.html()).not.toContain("onerror");
+
+    await wrapper.find("textarea").setValue("my create.vue unit test secret");
+    await wrapper.find("form").trigger("submit.prevent");
+    await vi.waitFor(() => {
+      expect(wrapper.emitted("navigate")).toBeTruthy();
+    }, { timeout: 5000 });
+
+    const navEvents = wrapper.emitted("navigate");
+    expect(navEvents).toBeDefined();
+    expect((navEvents![0][0] as { path: string }).path).toBe("/display-secret-url");
+  });
+});

@@ -4,8 +4,16 @@
       <div class="d-flex align-items-center">
         <!-- Safe: Trusted internal translation string from i18n.yaml -->
         <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
-        <span v-if="!burned" v-html="$t('title-reading-secret')" />
-        <span v-else class="d-flex align-items-center">
+        <!-- eslint-disable vue/no-v-html -->
+        <span
+          v-if="!burned"
+          v-html="$t('title-reading-secret')"
+        />
+        <!-- eslint-enable vue/no-v-html -->
+        <span
+          v-else
+          class="d-flex align-items-center"
+        >
           <i class="fas fa-fire me-2 text-danger" /> Secret Permanently Burned
         </span>
         <span
@@ -16,7 +24,10 @@
           {{ $t('text-message-received') }}
         </span>
       </div>
-      <div v-if="(secret !== null || files.length > 0 || senderNote) && !burned" class="d-flex gap-2">
+      <div
+        v-if="(secret !== null || files.length > 0 || senderNote) && !burned"
+        class="d-flex gap-2"
+      >
         <button
           class="btn btn-sm btn-outline-primary shadow-sm"
           :disabled="isGeneratingBundle"
@@ -28,13 +39,23 @@
       </div>
     </div>
     <app-burned-display v-if="burned" />
-    <div v-else class="card-body">
+    <div
+      v-else
+      class="card-body"
+    >
       <template v-if="secret === null && files.length === 0 && !senderNote">
         <!-- Safe: Trusted internal translation string from i18n.yaml -->
         <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
+        <!-- eslint-disable-next-line vue/no-v-html -->
         <p v-html="$t('text-pre-reveal-hint')" />
-        <div v-if="!securePassword" class="mb-3">
-          <label for="decryptionKeyInput" class="form-label">Enter Decryption Key:</label>
+        <div
+          v-if="!securePassword"
+          class="mb-3"
+        >
+          <label
+            for="decryptionKeyInput"
+            class="form-label"
+          >Enter Decryption Key:</label>
           <div class="input-group">
             <input
               id="decryptionKeyInput"
@@ -70,7 +91,10 @@
       </template>
       <template v-else>
         <!-- Sender Note Display Container -->
-        <div v-if="senderNote" class="card border-info-subtle mb-3 shadow-sm">
+        <div
+          v-if="senderNote"
+          class="card border-info-subtle mb-3 shadow-sm"
+        >
           <div class="card-header bg-info-subtle d-flex justify-content-between align-items-center py-2">
             <span class="fw-semibold text-info-emphasis">
               <i class="fas fa-envelope-open-text me-1" /> {{ $t('text-message-title') }}
@@ -95,16 +119,31 @@
           </div>
           <div class="card-body p-3">
             <!-- Raw Source Mode -->
-            <pre v-if="showRawNote" class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border">{{ senderNote }}</pre>
+            <pre
+              v-if="showRawNote"
+              class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border"
+            >{{ senderNote }}</pre>
 
             <!-- Plain Text Format -->
-            <pre v-else-if="senderMessageFormat === 'text'" class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border">{{ senderNote }}</pre>
-            
-            <!-- JSON Format -->
-            <pre v-else-if="senderMessageFormat === 'json'" class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border">{{ formattedJSONMessage }}</pre>
+            <pre
+              v-else-if="senderMessageFormat === 'text'"
+              class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border"
+            >{{ senderNote }}</pre>
 
-            <!-- Markdown / HTML Format -->
-            <div v-else class="formatted-note-content p-2" v-html="renderedFormattedMessage" />
+            <!-- JSON Format -->
+            <pre
+              v-else-if="senderMessageFormat === 'json'"
+              class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border"
+            >{{ formattedJSONMessage }}</pre>
+
+            <!-- Markdown / HTML Format (Safe: sanitized with DOMPurify inside renderedFormattedMessage) -->
+            <!-- eslint-disable vue/no-v-html -->
+            <div
+              v-else
+              class="formatted-note-content p-2"
+              v-html="renderedFormattedMessage"
+            />
+            <!-- eslint-enable vue/no-v-html -->
           </div>
         </div>
 
@@ -142,10 +181,15 @@
         <template v-if="files.length > 0">
           <!-- Safe: Trusted internal translation string from i18n.yaml -->
           <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
+          <!-- eslint-disable-next-line vue/no-v-html -->
           <p v-html="$t('text-attached-files')" />
           <FilesDisplay :files="files" />
         </template>
-        <div v-if="readsRemaining > 0" class="alert alert-info mt-3 shadow-sm d-flex justify-content-between align-items-center" role="alert">
+        <div
+          v-if="readsRemaining > 0"
+          class="alert alert-info mt-3 shadow-sm d-flex justify-content-between align-items-center"
+          role="alert"
+        >
           <div class="d-flex align-items-center">
             <i class="fas fa-circle-info me-2" />
             <span>{{ $t('text-reads-remaining-info', { count: readsRemaining }) }}</span>
@@ -172,10 +216,16 @@
           @confirm="confirmBurnSecret"
         />
         <!-- Burn Alert Warning Banner at Bottom -->
-        <div v-if="readsRemaining === 0" class="alert alert-warning border-warning-subtle shadow-sm mt-3 mb-0 d-flex align-items-center" role="alert">
+        <div
+          v-if="readsRemaining === 0"
+          class="alert alert-warning border-warning-subtle shadow-sm mt-3 mb-0 d-flex align-items-center"
+          role="alert"
+        >
           <i class="fas fa-fire fa-2x text-warning me-3" />
           <div>
-            <h6 class="fw-bold text-warning-emphasis mb-1">Secret Permanently Deleted</h6>
+            <h6 class="fw-bold text-warning-emphasis mb-1">
+              Secret Permanently Deleted
+            </h6>
             <span class="small text-secondary">
               This secret has been permanently purged from server memory. Copy or save your content now before closing this tab.
             </span>
@@ -187,24 +237,24 @@
 </template>
 
 <script lang="ts">
-import DOMPurify from "dompurify";
-import JSZip from "jszip";
-import { defineComponent } from "vue";
-import appCrypto from "../crypto.ts";
-import { escapeHTML, sanitizeArchiveFilename } from "../helpers";
-import OTSMeta from "../ots-meta";
-import appBurnModal from "./burn-modal.vue";
-import appBurnedDisplay from "./burned-display.vue";
-import appClipboardButton from "./clipboard-button.vue";
-import FilesDisplay from "./fileDisplay.vue";
-import GrowArea from "./growarea.vue";
-import appQrButton from "./qr-button.vue";
+import { escapeHTML, sanitizeArchiveFilename } from '../helpers'
+import appBurnedDisplay from './burned-display.vue'
+import appBurnModal from './burn-modal.vue'
+import appClipboardButton from './clipboard-button.vue'
+import appCrypto from '../crypto.ts'
+import appQrButton from './qr-button.vue'
+import { defineComponent } from 'vue'
+import DOMPurify from 'dompurify'
+import FilesDisplay from './fileDisplay.vue'
+import GrowArea from './growarea.vue'
+import JSZip from 'jszip'
+import OTSMeta from '../ots-meta'
 
-DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-	if ("target" in node && node.getAttribute("target") === "_blank") {
-		node.setAttribute("rel", "noopener noreferrer");
-	}
-});
+DOMPurify.addHook('afterSanitizeAttributes', node => {
+  if ('target' in node && node.getAttribute('target') === '_blank') {
+    node.setAttribute('rel', 'noopener noreferrer')
+  }
+})
 
 interface FileEntry {
 	buffer?: ArrayBuffer;
@@ -216,334 +266,338 @@ interface FileEntry {
 }
 
 export default defineComponent({
-	components: { FilesDisplay, GrowArea, appBurnModal, appBurnedDisplay, appClipboardButton, appQrButton },
+  components: { FilesDisplay, GrowArea, appBurnModal, appBurnedDisplay, appClipboardButton, appQrButton },
 
-	data() {
-		return {
-			burned: false,
-			fetchedCiphertext: null as null | string,
-			files: [] as FileEntry[],
-			inputPassword: "",
-			isBurning: false,
-			isGeneratingBundle: false,
-			popover: null,
-			readsRemaining: 0,
-			secret: null as null | string,
-			secretContentBlobURL: null as null | string,
-			secretLoading: false,
-			senderMessageFormat: "text",
-			senderNote: "",
-			showBurnModal: false,
-			showDecryptionKey: false,
-			showRawNote: false,
-		};
-	},
+  computed: {
+    formattedJSONMessage(): string {
+      if (!this.senderNote) {
+        return ''
+      }
+      try {
+        const parsed = JSON.parse(this.senderNote)
+        return JSON.stringify(parsed, null, 2)
+      } catch {
+        return this.senderNote
+      }
+    },
 
-	computed: {
-		formattedJSONMessage(): string {
-			if (!this.senderNote) return "";
-			try {
-				const parsed = JSON.parse(this.senderNote);
-				return JSON.stringify(parsed, null, 2);
-			} catch {
-				return this.senderNote;
-			}
-		},
+    renderedFormattedMessage(): string {
+      if (!this.senderNote) {
+        return ''
+      }
 
-		renderedFormattedMessage(): string {
-			if (!this.senderNote) return "";
+      const purifyOptions = {
+        ADD_ATTR: ['target'],
+        ALLOWED_ATTR: ['href', 'title', 'target', 'rel', 'class'],
+        ALLOWED_TAGS: [
+          'div', 'span', 'p', 'strong', 'b', 'em', 'i', 'u', 'code', 'pre',
+          'ul', 'ol', 'li', 'br', 'hr', 'a', 'table', 'thead', 'tbody', 'tr',
+          'th', 'td', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
+        ],
 
-			const purifyOptions = {
-				ADD_ATTR: ["target"],
-				ALLOWED_ATTR: ["href", "title", "target", "rel", "class"],
-				ALLOWED_TAGS: [
-					"div", "span", "p", "strong", "b", "em", "i", "u", "code", "pre",
-					"ul", "ol", "li", "br", "hr", "a", "table", "thead", "tbody", "tr",
-					"th", "td", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"
-				],
-				ALLOW_DATA_ATTR: false,
-				FORBID_ATTR: ["style", "onerror", "onload", "onclick", "onmouseover"],
-				FORBID_TAGS: [
-					"script", "style", "iframe", "object", "embed", "form", "input",
-					"button", "select", "option", "meta", "link", "base", "svg", "math"
-				],
-			};
+        ALLOW_DATA_ATTR: false,
+        FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'onmouseover'],
+        FORBID_TAGS: [
+          'script', 'style', 'iframe', 'object', 'embed', 'form', 'input',
+          'button', 'select', 'option', 'meta', 'link', 'base', 'svg', 'math',
+        ],
+      }
 
-			if (this.senderMessageFormat === "md") {
-				const convertedMD = escapeHTML(this.senderNote)
-					.replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
-					.replace(/\*(.*?)\*/g, "<em>$1</em>")
-					.replace(/`(.*?)`/g, "<code class='bg-body-tertiary px-1 rounded'>$1</code>")
-					.replace(/\n/g, "<br>");
-				return DOMPurify.sanitize(convertedMD, purifyOptions);
-			}
+      if (this.senderMessageFormat === 'md') {
+        const convertedMD = escapeHTML(this.senderNote)
+          .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+          .replace(/\*(.*?)\*/g, '<em>$1</em>')
+          .replace(/`(.*?)`/g, '<code class=\'bg-body-tertiary px-1 rounded\'>$1</code>')
+          .replace(/\n/g, '<br>')
+        return DOMPurify.sanitize(convertedMD, purifyOptions)
+      }
 
-			if (this.senderMessageFormat === "html") {
-				return DOMPurify.sanitize(this.senderNote, purifyOptions);
-			}
+      if (this.senderMessageFormat === 'html') {
+        return DOMPurify.sanitize(this.senderNote, purifyOptions)
+      }
 
-			return DOMPurify.sanitize(this.senderNote.replace(/\n/g, "<br>"), purifyOptions);
-		},
+      return DOMPurify.sanitize(this.senderNote.replace(/\n/g, '<br>'), purifyOptions)
+    },
 
-		secretDownloadFilename(): string {
-			const prefix = this.secretId ? this.secretId.substring(0, 8) : "payload";
-			return `secret-${prefix}.txt`;
-		},
-	},
+    secretDownloadFilename(): string {
+      const prefix = this.secretId ? this.secretId.substring(0, 8) : 'payload'
+      return `secret-${prefix}.txt`
+    },
+  },
 
-	emits: ["error"],
+  data() {
+    return {
+      burned: false,
+      fetchedCiphertext: null as null | string,
+      files: [] as FileEntry[],
+      inputPassword: '',
+      isBurning: false,
+      isGeneratingBundle: false,
+      popover: null,
+      readsRemaining: 0,
+      secret: null as null | string,
+      secretContentBlobURL: null as null | string,
+      secretLoading: false,
+      senderMessageFormat: 'text',
+      senderNote: '',
+      showBurnModal: false,
+      showDecryptionKey: false,
+      showRawNote: false,
+    }
+  },
 
-	methods: {
-		revokeAllBlobURLs(): void {
-			if (this.secretContentBlobURL) {
-				window.URL.revokeObjectURL(this.secretContentBlobURL);
-				this.secretContentBlobURL = null;
-			}
-			for (const f of this.files) {
-				if (f.url) {
-					window.URL.revokeObjectURL(f.url);
-				}
-			}
-		},
+  emits: ['error'],
 
-		confirmBurnSecret(): void {
-			if (this.isBurning || !this.secretId) return;
-			this.isBurning = true;
+  methods: {
+    async computeSHA256(data: ArrayBuffer | ArrayBufferView): Promise<string> {
+      if (!window.crypto || !window.crypto.subtle) {
+        throw new Error('Web Crypto API is unavailable in this browser context')
+      }
+      const hashBuffer = await window.crypto.subtle.digest('SHA-256', data as unknown as ArrayBuffer)
+      const bytes = new Uint8Array(hashBuffer)
+      let hex = ''
+      for (let i = 0; i < bytes.length; i++) {
+        hex += bytes[i].toString(16).padStart(2, '0')
+      }
+      return hex
+    },
 
-			fetch(`/api/burn/${this.secretId}`, { method: "POST" })
-				.then((resp) => {
-					if (!resp.ok) {
-						throw new Error(`HTTP ${resp.status}`);
-					}
-					return resp.json();
-				})
-				.then((data) => {
-					if (data && data.success) {
-						this.revokeAllBlobURLs();
-						this.readsRemaining = 0;
-						this.secret = null;
-						this.fetchedCiphertext = null;
-						this.senderNote = "";
-						this.files = [];
-						this.showBurnModal = false;
-						this.burned = true;
-						return;
-					}
-					this.$emit("error", this.$t("alert-something-went-wrong"));
-				})
-				.catch((err) => {
-					console.error("Failed to burn secret:", err);
-					this.$emit("error", this.$t("alert-something-went-wrong"));
-				})
-				.finally(() => {
-					this.isBurning = false;
-				});
-		},
+    confirmBurnSecret(): void {
+      if (this.isBurning || !this.secretId) {
+        return
+      }
+      this.isBurning = true
 
-		async computeSHA256(data: BufferSource): Promise<string> {
-			if (!window.crypto || !window.crypto.subtle) {
-				throw new Error("Web Crypto API is unavailable in this browser context");
-			}
-			const hashBuffer = await window.crypto.subtle.digest("SHA-256", data);
-			const bytes = new Uint8Array(hashBuffer);
-			let hex = "";
-			for (let i = 0; i < bytes.length; i++) {
-				hex += bytes[i].toString(16).padStart(2, "0");
-			}
-			return hex;
-		},
+      fetch(`/api/burn/${this.secretId}`, { method: 'POST' })
+        .then(resp => {
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`)
+          }
+          return resp.json()
+        })
+        .then(data => {
+          if (data && data.success) {
+            this.revokeAllBlobURLs()
+            this.readsRemaining = 0
+            this.secret = null
+            this.fetchedCiphertext = null
+            this.senderNote = ''
+            this.files = []
+            this.showBurnModal = false
+            this.burned = true
+            return
+          }
+          this.$emit('error', this.$t('alert-something-went-wrong'))
+        })
+        .catch(err => {
+          console.error('Failed to burn secret:', err)
+          this.$emit('error', this.$t('alert-something-went-wrong'))
+        })
+        .finally(() => {
+          this.isBurning = false
+        })
+    },
 
-		async downloadBundle(): Promise<void> {
-			if (this.isGeneratingBundle) return;
-			this.isGeneratingBundle = true;
+    async decryptAndDisplay(ciphertext: string, keyToUse: string): Promise<void> {
+      const decrypted = await appCrypto.dec(ciphertext, keyToUse)
+      const meta = new OTSMeta(decrypted)
+      const fileEntries = await Promise.all(meta.files.map(async file => {
+        const ab = await file.arrayBuffer()
+        const blobURL = window.URL.createObjectURL(new Blob([ab], { type: file.type }))
+        return {
+          buffer: ab,
+          id: window.crypto.randomUUID(),
+          name: file.name,
+          size: ab.byteLength,
+          type: file.type,
+          url: blobURL,
+        }
+      }))
 
-			try {
-				const zip = new JSZip();
-				const itemsToHash: { name: string; bytes: Uint8Array }[] = [];
+      this.secret = meta.secret
+      this.senderNote = meta.message
+      this.senderMessageFormat = meta.messageFormat || 'text'
+      this.files = fileEntries
+      this.fetchedCiphertext = null
+      window.history.replaceState({}, '', window.location.href.split('#')[0])
+    },
 
-				// 1. Prepare secret text
-				if (this.secret) {
-					itemsToHash.push({
-						name: "secret.txt",
-						bytes: new TextEncoder().encode(this.secret),
-					});
-				}
+    async downloadBundle(): Promise<void> {
+      if (this.isGeneratingBundle) {
+        return
+      }
+      this.isGeneratingBundle = true
 
-				// 2. Prepare sender context note (if present)
-				if (this.senderNote) {
-					let noteFilename = "note.txt";
-					if (this.senderMessageFormat === "md") {
-						noteFilename = "note.md";
-					} else if (this.senderMessageFormat === "html") {
-						noteFilename = "note.html";
-					} else if (this.senderMessageFormat === "json") {
-						noteFilename = "note.json";
-					}
-					itemsToHash.push({
-						name: noteFilename,
-						bytes: new TextEncoder().encode(this.senderNote),
-					});
-				}
+      try {
+        const zip = new JSZip()
+        const itemsToHash: { bytes: Uint8Array; name: string }[] = []
 
-				// 2. Prepare attached files with Zip Slip path sanitization
-				const usedNames = new Set<string>(itemsToHash.map((i) => i.name));
-				for (const [idx, f] of this.files.entries()) {
-					let buf = f.buffer;
-					if (!buf && f.url) {
-						buf = await fetch(f.url).then((res) => res.arrayBuffer());
-					}
-					if (buf) {
-						itemsToHash.push({
-							name: sanitizeArchiveFilename(f.name, idx, usedNames),
-							bytes: new Uint8Array(buf),
-						});
-					}
-				}
+        // 1. Prepare secret text
+        if (this.secret) {
+          itemsToHash.push({
+            bytes: new TextEncoder().encode(this.secret),
+            name: 'secret.txt',
+          })
+        }
 
-				// 3. Compute hardware SHA-256 hashes IN PARALLEL via Web Crypto API
-				const hashResults = await Promise.all(
-					itemsToHash.map(async (item) => {
-						const hash = await this.computeSHA256(item.bytes);
-						return `${hash}  ${item.name}`;
-					}),
-				);
+        // 2. Prepare sender context note (if present)
+        if (this.senderNote) {
+          let noteFilename = 'note.txt'
+          if (this.senderMessageFormat === 'md') {
+            noteFilename = 'note.md'
+          } else if (this.senderMessageFormat === 'html') {
+            noteFilename = 'note.html'
+          } else if (this.senderMessageFormat === 'json') {
+            noteFilename = 'note.json'
+          }
+          itemsToHash.push({
+            bytes: new TextEncoder().encode(this.senderNote),
+            name: noteFilename,
+          })
+        }
 
-				// 4. Add items to ZIP container with zero-copy STORE compression
-				itemsToHash.forEach((item) => {
-					zip.file(item.name, item.bytes, { compression: "STORE" });
-				});
+        // 2. Prepare attached files with Zip Slip path sanitization
+        const usedNames = new Set<string>(itemsToHash.map(i => i.name))
+        for (const [idx, f] of this.files.entries()) {
+          let buf = f.buffer
+          if (!buf && f.url) {
+            buf = await fetch(f.url).then(res => res.arrayBuffer())
+          }
+          if (buf) {
+            itemsToHash.push({
+              bytes: new Uint8Array(buf),
+              name: sanitizeArchiveFilename(f.name, idx, usedNames),
+            })
+          }
+        }
 
-				// 5. Add SHA256SUMS manifest file
-				zip.file("SHA256SUMS", hashResults.join("\n") + "\n");
+        // 3. Compute hardware SHA-256 hashes IN PARALLEL via Web Crypto API
+        const hashResults = await Promise.all(itemsToHash.map(async item => {
+          const hash = await this.computeSHA256(item.bytes)
+          return `${hash}  ${item.name}`
+        }))
 
-				// 6. Asynchronously generate ZIP Blob
-				const zipBlob = await zip.generateAsync({ type: "blob" });
+        // 4. Add items to ZIP container with zero-copy STORE compression
+        itemsToHash.forEach(item => {
+          zip.file(item.name, item.bytes, { compression: 'STORE' })
+        })
 
-				// Yield to event loop to allow Chrome disk stream to flush instantly
-				await new Promise((resolve) => setTimeout(resolve, 0));
+        // 5. Add SHA256SUMS manifest file
+        zip.file('SHA256SUMS', `${hashResults.join('\n')}\n`)
 
-				const blobUrl = window.URL.createObjectURL(zipBlob);
-				const link = document.createElement("a");
-				const prefix = this.secretId ? this.secretId.substring(0, 8) : "bundle";
-				link.href = blobUrl;
-				link.download = `secret-bundle-${prefix}.zip`;
-				document.body.appendChild(link);
-				link.click();
-				document.body.removeChild(link);
+        // 6. Asynchronously generate ZIP Blob
+        const zipBlob = await zip.generateAsync({ type: 'blob' })
 
-				// Revoke blob object URL after 3s to finalize browser download bar
-				setTimeout(() => {
-					window.URL.revokeObjectURL(blobUrl);
-				}, 3000);
-			} catch (err) {
-				console.error("Failed to generate zip bundle:", err);
-			} finally {
-				this.isGeneratingBundle = false;
-			}
-		},
+        // Yield to event loop to allow Chrome disk stream to flush instantly
+        await new Promise<void>(resolve => {
+          setTimeout(() => resolve(), 0)
+        })
 
-		async decryptAndDisplay(ciphertext: string, keyToUse: string): Promise<void> {
-			const decrypted = await appCrypto.dec(ciphertext, keyToUse);
-			const meta = new OTSMeta(decrypted);
-			const fileEntries = await Promise.all(
-				meta.files.map(async (file) => {
-					const ab = await file.arrayBuffer();
-					const blobURL = window.URL.createObjectURL(
-						new Blob([ab], { type: file.type }),
-					);
-					return {
-						buffer: ab,
-						id: window.crypto.randomUUID(),
-						name: file.name,
-						size: ab.byteLength,
-						type: file.type,
-						url: blobURL,
-					};
-				}),
-			);
+        const blobUrl = window.URL.createObjectURL(zipBlob)
+        const link = document.createElement('a')
+        const prefix = this.secretId ? this.secretId.substring(0, 8) : 'bundle'
+        link.href = blobUrl
+        link.download = `secret-bundle-${prefix}.zip`
+        document.body.appendChild(link)
+        link.click()
+        document.body.removeChild(link)
 
-			this.secret = meta.secret;
-			this.senderNote = meta.message;
-			this.senderMessageFormat = meta.messageFormat || "text";
-			this.files = fileEntries;
-			this.fetchedCiphertext = null;
-			window.history.replaceState({}, "", window.location.href.split("#")[0]);
-		},
+        // Revoke blob object URL after 3s to finalize browser download bar
+        setTimeout(() => {
+          window.URL.revokeObjectURL(blobUrl)
+        }, 3000)
+      } catch (err) {
+        console.error('Failed to generate zip bundle:', err)
+      } finally {
+        this.isGeneratingBundle = false
+      }
+    },
 
-		// requestSecret requests the encrypted secret from the backend (or retries locally if already fetched)
-		async requestSecret(): Promise<void> {
-			this.secretLoading = true;
-			this.$emit("error", "");
-			const keyToUse = this.securePassword || this.inputPassword;
+    // requestSecret requests the encrypted secret from the backend (or retries locally if already fetched)
+    async requestSecret(): Promise<void> {
+      this.secretLoading = true
+      this.$emit('error', '')
+      const keyToUse = this.securePassword || this.inputPassword
 
-			try {
-				if (this.fetchedCiphertext !== null) {
-					await this.decryptAndDisplay(this.fetchedCiphertext, keyToUse);
-					return;
-				}
+      try {
+        if (this.fetchedCiphertext !== null) {
+          await this.decryptAndDisplay(this.fetchedCiphertext, keyToUse)
+          return
+        }
 
-				const resp = await fetch(`/api/get/${this.secretId}`);
-				if (resp.status === 404) {
-					this.$emit("error", this.$t("alert-secret-not-found"));
-					return;
-				}
+        const resp = await fetch(`/api/get/${this.secretId}`)
+        if (resp.status === 404) {
+          this.$emit('error', this.$t('alert-secret-not-found'))
+          return
+        }
 
-				if (resp.status !== 200) {
-					this.$emit("error", this.$t("alert-something-went-wrong"));
-					return;
-				}
+        if (resp.status !== 200) {
+          this.$emit('error', this.$t('alert-something-went-wrong'))
+          return
+        }
 
-				const data = await resp.json();
-				this.readsRemaining = data.reads_remaining || 0;
-				const ciphertext = data.secret;
+        const data = await resp.json()
+        this.readsRemaining = data.reads_remaining || 0
+        const ciphertext = data.secret
 
-				if (!keyToUse) {
-					this.secret = ciphertext;
-					window.history.replaceState({}, "", window.location.href.split("#")[0]);
-					return;
-				}
+        if (!keyToUse) {
+          this.secret = ciphertext
+          window.history.replaceState({}, '', window.location.href.split('#')[0])
+          return
+        }
 
-				// Retain fetchedCiphertext in memory until decryption succeeds so mistyped manual passphrases can retry
-				this.fetchedCiphertext = ciphertext;
-				await this.decryptAndDisplay(ciphertext, keyToUse);
-			} catch {
-				this.$emit("error", this.$t("alert-something-went-wrong"));
-			} finally {
-				this.secretLoading = false;
-			}
-		},
-	},
+        // Retain fetchedCiphertext in memory until decryption succeeds so mistyped manual passphrases can retry
+        this.fetchedCiphertext = ciphertext
+        await this.decryptAndDisplay(ciphertext, keyToUse)
+      } catch {
+        this.$emit('error', this.$t('alert-something-went-wrong'))
+      } finally {
+        this.secretLoading = false
+      }
+    },
 
-	unmounted(): void {
-		this.revokeAllBlobURLs();
-	},
+    revokeAllBlobURLs(): void {
+      if (this.secretContentBlobURL) {
+        window.URL.revokeObjectURL(this.secretContentBlobURL)
+        this.secretContentBlobURL = null
+      }
+      for (const f of this.files) {
+        if (f.url) {
+          window.URL.revokeObjectURL(f.url)
+        }
+      }
+    },
+  },
 
-	name: "AppSecretDisplay",
-	props: {
-		secretId: {
-			required: true,
-			type: String,
-		},
+  name: 'AppSecretDisplay',
 
-		securePassword: {
-			default: null,
-			required: false,
-			type: String,
-		},
-	},
+  props: {
+    secretId: {
+      required: true,
+      type: String,
+    },
 
-	watch: {
-		secret(to) {
-			if (this.secretContentBlobURL) {
-				window.URL.revokeObjectURL(this.secretContentBlobURL);
-				this.secretContentBlobURL = null;
-			}
-			if (to !== null) {
-				this.secretContentBlobURL = window.URL.createObjectURL(
-					new Blob([to], { type: "text/plain" }),
-				);
-			}
-		},
-	},
-});
+    securePassword: {
+      default: null,
+      required: false,
+      type: String,
+    },
+  },
+
+  unmounted(): void {
+    this.revokeAllBlobURLs()
+  },
+
+  watch: {
+    secret(to) {
+      if (this.secretContentBlobURL) {
+        window.URL.revokeObjectURL(this.secretContentBlobURL)
+        this.secretContentBlobURL = null
+      }
+      if (to !== null) {
+        this.secretContentBlobURL = window.URL.createObjectURL(new Blob([to], { type: 'text/plain' }))
+      }
+    },
+  },
+})
 </script>

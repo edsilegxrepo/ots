@@ -103,58 +103,6 @@ func TestLocalArgon2idAuthenticator(t *testing.T) {
 		assert.Nil(t, identity)
 	})
 
-	t.Run("User Management Operations", func(t *testing.T) {
-		// Add disabled user
-		err := la.AddUser(UserRecord{
-			Username: "disabled_user",
-			Hash:     passHash,
-			Disabled: true,
-		})
-		require.NoError(t, err)
-
-		// Update existing user
-		err = la.AddUser(UserRecord{
-			Username: "disabled_user",
-			Hash:     passHash,
-			Disabled: true,
-		})
-		require.NoError(t, err)
-
-		// List users
-		users := la.ListUsers()
-		require.Len(t, users, 2)
-
-		// Authenticate disabled user returns ErrUserDisabled
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", nil)
-		req.SetBasicAuth("disabled_user", "SuperSecret123!")
-		_, err = la.AuthenticateBasic(req)
-		require.ErrorIs(t, err, ErrUserDisabled)
-
-		// Authenticate non-existent user returns ErrUserNotFound
-		req.SetBasicAuth("unknown_user", "SuperSecret123!")
-		_, err = la.AuthenticateBasic(req)
-		require.ErrorIs(t, err, ErrUserNotFound)
-
-		// Delete user
-		err = la.DeleteUser("bob")
-		require.NoError(t, err)
-
-		// SaveUsers error on empty path
-		emptyLA := &LocalAuthenticator{}
-		require.Error(t, emptyLA.SaveUsers())
-		require.NoError(t, emptyLA.loadUsersLocked())
-	})
-
-	t.Run("Argon2id Verification Failures", func(t *testing.T) {
-		assert.False(t, VerifyPassword("any", "invalid_argon_string"))
-		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=3,p=2$invalid_b64_salt$invalid_b64_hash"))
-		// Bounded Argon2id parameter DoS / zero guards
-		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=0,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
-		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=4294967295,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
-		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=0,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
-		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=3,p=0$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
-	})
-
 	t.Run("Empty Hash and Cross-Provider Bypass Prevention", func(t *testing.T) {
 		secDir := t.TempDir()
 		secFile := filepath.Join(secDir, "users_sec.yaml")
@@ -183,6 +131,60 @@ func TestLocalArgon2idAuthenticator(t *testing.T) {
 		reqSSO.SetBasicAuth("sso_user", "SuperSecret123!")
 		_, err = secAuth.AuthenticateBasic(reqSSO)
 		require.ErrorIs(t, err, ErrInvalidCredentials)
+	})
+}
+
+func TestLocalAuthUserManagementAndFailures(t *testing.T) {
+	tmpDir := t.TempDir()
+	passHash, err := HashPassword("SuperSecret123!")
+	require.NoError(t, err)
+
+	la, err := NewLocalAuthenticator(filepath.Join(tmpDir, "users_mgmt.yaml"))
+	require.NoError(t, err)
+	require.NoError(t, la.AddUser(UserRecord{Username: "bob", Hash: passHash, Groups: []string{"OTS-Creators"}}))
+	require.NoError(t, la.SaveUsers())
+
+	t.Run("User Management Operations", func(t *testing.T) {
+		err := la.AddUser(UserRecord{
+			Username: "disabled_user",
+			Hash:     passHash,
+			Disabled: true,
+		})
+		require.NoError(t, err)
+
+		err = la.AddUser(UserRecord{
+			Username: "disabled_user",
+			Hash:     passHash,
+			Disabled: true,
+		})
+		require.NoError(t, err)
+
+		users := la.ListUsers()
+		require.Len(t, users, 2)
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", nil)
+		req.SetBasicAuth("disabled_user", "SuperSecret123!")
+		_, err = la.AuthenticateBasic(req)
+		require.ErrorIs(t, err, ErrUserDisabled)
+
+		req.SetBasicAuth("unknown_user", "SuperSecret123!")
+		_, err = la.AuthenticateBasic(req)
+		require.ErrorIs(t, err, ErrUserNotFound)
+
+		require.NoError(t, la.DeleteUser("bob"))
+
+		emptyLA := &LocalAuthenticator{}
+		require.Error(t, emptyLA.SaveUsers())
+		require.NoError(t, emptyLA.loadUsersLocked())
+	})
+
+	t.Run("Argon2id Verification Failures", func(t *testing.T) {
+		assert.False(t, VerifyPassword("any", "invalid_argon_string"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=3,p=2$invalid_b64_salt$invalid_b64_hash"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=0,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=4294967295,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=0,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+		assert.False(t, VerifyPassword("any", "$argon2id$v=19$m=65536,t=3,p=0$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
 	})
 }
 
@@ -348,24 +350,37 @@ func TestLocalAuthenticatorConcurrencyAndReload(t *testing.T) {
 	}))
 	require.NoError(t, la.SaveUsers())
 
+	const (
+		authWorkers = 12
+		saveWorkers = 4
+	)
+	authErrs := make([]error, authWorkers)
+	saveErrs := make([]error, saveWorkers)
+
 	var wg sync.WaitGroup
-	for range 12 {
+	for i := range authWorkers {
 		wg.Go(func() {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/create", nil)
 			req.SetBasicAuth("alice", "ParallelPass123!")
 			id, authErr := la.AuthenticateBasic(req)
-			assert.NoError(t, authErr)
+			authErrs[i] = authErr
 			if id != nil {
 				assert.Equal(t, "alice", id.Username)
 			}
 		})
 	}
-	for range 4 {
+	for i := range saveWorkers {
 		wg.Go(func() {
 			users := la.ListUsers()
 			assert.NotEmpty(t, users)
-			assert.NoError(t, la.SaveUsers())
+			saveErrs[i] = la.SaveUsers()
 		})
 	}
 	wg.Wait()
+	for _, err := range authErrs {
+		require.NoError(t, err)
+	}
+	for _, err := range saveErrs {
+		require.NoError(t, err)
+	}
 }

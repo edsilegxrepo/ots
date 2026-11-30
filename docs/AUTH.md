@@ -2,7 +2,7 @@
 
 **Document Version:** 1.0.0  
 **Target Audience:** Senior Software Architects, Security Engineers, Enterprise Platform Administrators  
-**Status:** Approved Architectural Specification  
+**Status:** Partially Implemented Architecture Spec *(Implemented in v1.50.x: two-file `iam.yaml` + `users.yaml`, `ForwardAuth`, `LocalAuthenticator` with Argon2id, `RBACEvaluator`, `ots-cli user add/list/disable/delete`. Deferred/unimplemented: `LDAP`, `OIDC`, `fsnotify`, `user hash-password`; unimplemented `HTPasswd` stub removed in v1.50.4.)*  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -169,18 +169,15 @@ users:
     createdAt: "2026-07-31T15:42:00Z"
 ```
 
+### Section 3C: Connector Blocks (Inside `iam.yaml`)
+```yaml
   # Connector Configurations (Only the active connector is loaded)
   connectors:
-    # 1. Local Structured Accounts (Argon2id)
+    # 1. Local Structured Accounts (Argon2id via users.yaml)
     local:
       enabled: true
 
-    # 2. Apache HTPasswd Legacy Migration File
-    htpasswd:
-      enabled: true
-      file: "/etc/httpd/auth/security.user.ots"
-
-    # 3. Authelia / ForwardAuth Proxy (Active in this example)
+    # 2. Authelia / ForwardAuth Proxy (Active in this example)
     forwardauth:
       enabled: true
       userHeader: "Remote-User"
@@ -196,12 +193,13 @@ users:
 
 ## 4. Local Identity Subsystem & Argon2id Hashing
 
-For local authentication without external identity providers, OTS manages accounts in `iam.yaml` using OWASP-compliant **Argon2id** password hashing.
+For local authentication without external identity providers, OTS manages accounts in a dedicated `users.yaml` directory file (referenced by `usersFilePath` in `iam.yaml`) using OWASP-compliant **Argon2id** password hashing.
 
-### `iam.yaml` Local Users Definition
+### `users.yaml` Local Users Definition
 ```yaml
-localUsers:
+users:
   - username: "svcotsfdw08"
+    provider: "local"
     hash: "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$W2g+6J50/K..."
     email: "svcotsfdw08@example.com"
     groups: ["OTS-Creators", "DevOps"]
@@ -339,13 +337,13 @@ ots-cli user hash-password
 
 #### 3. List Provisioned Local Accounts
 ```bash
-ots-cli user list --iam-file /etc/ots/iam.yaml
+ots-cli user list --users-file /etc/ots/users.yaml
 ```
 
 #### 4. Disable or Delete Account
 ```bash
-ots-cli user disable --username alice --iam-file /etc/ots/iam.yaml
-ots-cli user delete --username alice --iam-file /etc/ots/iam.yaml
+ots-cli user disable --username alice --users-file /etc/ots/users.yaml
+ots-cli user delete --username alice --users-file /etc/ots/users.yaml
 ```
 
 ---
@@ -450,7 +448,7 @@ iam:
 
 ---
 
-## 9. Comprehensive Architectural & Edge Cases Audit
+## 10. Comprehensive Architectural & Edge Cases Audit
 
 ### A. Zero-Knowledge Cryptographic Boundary Audit
 * **Audit Finding:** Does authentication compromise zero-knowledge cryptography?

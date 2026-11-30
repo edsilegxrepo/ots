@@ -143,18 +143,20 @@ spec:
             - mountPath: /custom
               name: custom
           resources:
+            requests:
+              memory: 128Mi
             limits:
-              memory: 32Mi
+              memory: 256Mi
           ports:
             - containerPort: 3000
           livenessProbe:
             httpGet:
-              path: /
+              path: /api/healthz
               port: 3000
             initialDelaySeconds: 5
           readinessProbe:
             httpGet:
-              path: /
+              path: /api/healthz
               port: 3000
             initialDelaySeconds: 5
 ---

@@ -32,7 +32,10 @@ import (
 // 65MiB and increase it by double base64 encoding:
 //
 // 65 MiB * 16/9 (twice 4/3 base64 size increase)
-const defaultMaxSecretSize = 65 * 1024 * 1024 * 16 / 9 // = 115.55MiB
+const (
+	defaultMaxSecretSize   = 65 * 1024 * 1024 * 16 / 9 // = 115.55MiB
+	defaultRateLimitCreate = 30
+)
 
 type (
 	// Customize holds the structure of the customization file
@@ -111,25 +114,7 @@ func Load(filename string) (cust Customize, err error) {
 	return cust, nil
 }
 
-// ToJSON is a templating helper which returns the customization
-// serialized as JSON in a string
-func (c Customize) ToJSON() (string, error) {
-	j, err := json.Marshal(c)
-	if err != nil {
-		return "", fmt.Errorf("marshalling JSON: %w", err)
-	}
-
-	return string(j), nil
-}
-
-// IsSearchIndexDisabled returns true if search index is disabled (defaults to true for privacy).
-func (c Customize) IsSearchIndexDisabled() bool {
-	if c.DisableSearchIndex == nil {
-		return true
-	}
-	return *c.DisableSearchIndex
-}
-
+// ApplyFixes normalizes customization fields, enforces defaults, and expands file groups.
 func (c *Customize) ApplyFixes() {
 	if len(c.AppTitle) == 0 {
 		c.AppTitle = "OTS - One Time Secrets"
@@ -148,7 +133,7 @@ func (c *Customize) ApplyFixes() {
 	}
 
 	if c.RateLimitCreate <= 0 {
-		c.RateLimitCreate = 30
+		c.RateLimitCreate = defaultRateLimitCreate
 	}
 
 	if c.DisableSearchIndex == nil {
@@ -191,4 +176,23 @@ func (c *Customize) ApplyFixes() {
 		}
 		logrus.WithField("proxy", entry).Warn("invalid trusted proxy entry in customization file")
 	}
+}
+
+// IsSearchIndexDisabled returns true if search index is disabled (defaults to true for privacy).
+func (c Customize) IsSearchIndexDisabled() bool {
+	if c.DisableSearchIndex == nil {
+		return true
+	}
+	return *c.DisableSearchIndex
+}
+
+// ToJSON is a templating helper which returns the customization
+// serialized as JSON in a string
+func (c Customize) ToJSON() (string, error) {
+	j, err := json.Marshal(c)
+	if err != nil {
+		return "", fmt.Errorf("marshalling JSON: %w", err)
+	}
+
+	return string(j), nil
 }

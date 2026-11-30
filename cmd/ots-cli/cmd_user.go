@@ -13,6 +13,8 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/client"
 )
 
+const generatedUserPassLength = 32
+
 var (
 	userCmd = &cobra.Command{
 		Use:   "user",
@@ -96,9 +98,9 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("invalid provider %q: must be 'local' or 'forwardauth'", provider)
 	}
 
-	groups := make([]string, 0)
+	var groups []string
 	if groupsStr != "" {
-		for _, g := range strings.Split(groupsStr, ",") {
+		for g := range strings.SplitSeq(groupsStr, ",") {
 			clean := strings.TrimSpace(g)
 			if clean != "" {
 				groups = append(groups, clean)
@@ -106,31 +108,13 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 		}
 	}
 
-	var password string
-	var hash string
-	var err error
-
-	if provider == "local" {
-		if passwordStdin {
-			inputBytes, err := io.ReadAll(os.Stdin)
-			if err != nil {
-				return fmt.Errorf("failed to read password from stdin: %w", err)
-			}
-			password = strings.TrimSpace(string(inputBytes))
-			if password == "" {
-				return fmt.Errorf("password read from stdin was empty")
-			}
-		} else {
-			password, err = client.GeneratePassword(32)
-			if err != nil {
-				return fmt.Errorf("failed to generate random password: %w", err)
-			}
-		}
-
-		hash, err = auth.HashPassword(password)
-		if err != nil {
-			return fmt.Errorf("failed to hash password: %w", err)
-		}
+	var passwordReader io.Reader
+	if passwordStdin {
+		passwordReader = os.Stdin
+	}
+	password, hash, err := resolveUserCredentials(provider, passwordReader)
+	if err != nil {
+		return err
 	}
 
 	la, err := auth.NewLocalAuthenticator(usersFile)
@@ -156,33 +140,69 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to save users file '%s': %w", usersFile, err)
 	}
 
-	fmt.Printf("=========================================================================\n")
-	fmt.Printf(" SUCCESS: User '%s' provisioned in %s\n", username, usersFile)
-	fmt.Printf("=========================================================================\n")
+	out := cmd.OutOrStdout()
+	_, _ = fmt.Fprintf(out, "=========================================================================\n")
+	_, _ = fmt.Fprintf(out, " SUCCESS: User '%s' provisioned in %s\n", username, usersFile)
+	_, _ = fmt.Fprintf(out, "=========================================================================\n")
 	if provider == "local" && password != "" {
 		if createOTSLink {
-			onboardingText := fmt.Sprintf("Hello %s,\nYour OTS account has been created.\nUsername: %s\nPassword: %s", username, username, password)
-			secretURL, expiresAt, err := client.Create(otsURL, client.Secret{Secret: onboardingText}, 0)
-			if err != nil {
-				return fmt.Errorf("creating OTS onboarding link: %w", err)
-			}
-			fmt.Printf(" Single-Use OTS Secret Link Generated (Expires: %s):\n", expiresAt.Format(time.RFC3339))
-			fmt.Printf(" %s\n", secretURL)
-			fmt.Printf(" (Share this single-use link with %s. It burns after one read!)\n", username)
-			fmt.Printf("-------------------------------------------------------------------------\n")
-		} else {
-			fmt.Printf(" Generated Password:  %s\n", password)
-			fmt.Printf("-------------------------------------------------------------------------\n")
-			fmt.Printf(" ONBOARDING MESSAGE TEMPLATE:\n")
-			fmt.Printf(" Hello %s,\n", username)
-			fmt.Printf(" Your OTS account has been created.\n")
-			fmt.Printf(" Username: %s\n", username)
-			fmt.Printf(" Password: %s\n", password)
-			fmt.Printf("-------------------------------------------------------------------------\n")
+			return renderProvisionedOTSLink(out, username, password, otsURL)
 		}
+		renderProvisionedPlainPassword(out, username, password)
 	}
 
 	return nil
+}
+
+func resolveUserCredentials(provider string, passwordReader io.Reader) (password, hash string, err error) {
+	if provider != "local" {
+		return "", "", nil
+	}
+	if passwordReader != nil {
+		inputBytes, err := io.ReadAll(passwordReader)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to read password from stdin: %w", err)
+		}
+		password = strings.TrimSpace(string(inputBytes))
+		if password == "" {
+			return "", "", fmt.Errorf("password read from stdin was empty")
+		}
+	} else {
+		password, err = client.GeneratePassword(generatedUserPassLength)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to generate random password: %w", err)
+		}
+	}
+
+	hash, err = auth.HashPassword(password)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to hash password: %w", err)
+	}
+	return password, hash, nil
+}
+
+func renderProvisionedOTSLink(out io.Writer, username, password, otsURL string) error {
+	onboardingText := fmt.Sprintf("Hello %s,\nYour OTS account has been created.\nUsername: %s\nPassword: %s", username, username, password)
+	secretURL, expiresAt, err := client.Create(otsURL, client.Secret{Secret: onboardingText}, 0)
+	if err != nil {
+		return fmt.Errorf("creating OTS onboarding link: %w", err)
+	}
+	_, _ = fmt.Fprintf(out, " Single-Use OTS Secret Link Generated (Expires: %s):\n", expiresAt.Format(time.RFC3339))
+	_, _ = fmt.Fprintf(out, " %s\n", secretURL)
+	_, _ = fmt.Fprintf(out, " (Share this single-use link with %s. It burns after one read!)\n", username)
+	_, _ = fmt.Fprintf(out, "-------------------------------------------------------------------------\n")
+	return nil
+}
+
+func renderProvisionedPlainPassword(out io.Writer, username, password string) {
+	_, _ = fmt.Fprintf(out, " Generated Password:  %s\n", password)
+	_, _ = fmt.Fprintf(out, "-------------------------------------------------------------------------\n")
+	_, _ = fmt.Fprintf(out, " ONBOARDING MESSAGE TEMPLATE:\n")
+	_, _ = fmt.Fprintf(out, " Hello %s,\n", username)
+	_, _ = fmt.Fprintf(out, " Your OTS account has been created.\n")
+	_, _ = fmt.Fprintf(out, " Username: %s\n", username)
+	_, _ = fmt.Fprintf(out, " Password: %s\n", password)
+	_, _ = fmt.Fprintf(out, "-------------------------------------------------------------------------\n")
 }
 
 func runUserList(cmd *cobra.Command, _ []string) error {
@@ -193,12 +213,13 @@ func runUserList(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to load user authenticator: %w", err)
 	}
 
+	out := cmd.OutOrStdout()
 	users := la.ListUsers()
-	fmt.Printf("=========================================================================\n")
-	fmt.Printf(" PROVISIONED USERS (%s)\n", usersFile)
-	fmt.Printf("=========================================================================\n")
+	_, _ = fmt.Fprintf(out, "=========================================================================\n")
+	_, _ = fmt.Fprintf(out, " PROVISIONED USERS (%s)\n", usersFile)
+	_, _ = fmt.Fprintf(out, "=========================================================================\n")
 	if len(users) == 0 {
-		fmt.Println(" (No user accounts found)")
+		_, _ = fmt.Fprintln(out, " (No user accounts found)")
 		return nil
 	}
 
@@ -207,10 +228,10 @@ func runUserList(cmd *cobra.Command, _ []string) error {
 		if u.Disabled {
 			status = "Disabled"
 		}
-		fmt.Printf(" Username: %s | Provider: %s | Status: %s | Groups: [%s]\n",
+		_, _ = fmt.Fprintf(out, " Username: %s | Provider: %s | Status: %s | Groups: [%s]\n",
 			u.Username, u.Provider, status, strings.Join(u.Groups, ", "))
 	}
-	fmt.Printf("=========================================================================\n")
+	_, _ = fmt.Fprintf(out, "=========================================================================\n")
 
 	return nil
 }
@@ -243,7 +264,7 @@ func runUserDisable(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to save users file: %w", err)
 	}
 
-	fmt.Printf("User '%s' has been disabled.\n", username)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "User '%s' has been disabled.\n", username)
 	return nil
 }
 
@@ -260,6 +281,6 @@ func runUserDelete(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to delete user '%s': %w", username, err)
 	}
 
-	fmt.Printf("User '%s' deleted successfully.\n", username)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "User '%s' deleted successfully.\n", username)
 	return nil
 }

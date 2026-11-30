@@ -150,12 +150,15 @@
                     :value="currentTab.content"
                   />
                 </div>
+                <!-- Safe: Preview HTML sanitized via DOMPurify inside sanitizePreviewHTML -->
+                <!-- eslint-disable vue/no-v-html -->
                 <div
                   v-if="selectedFormat === 'html'"
                   :id="currentTab.previewId"
                   class="rendered-html-preview border rounded p-3 mb-2 bg-body-tertiary text-body shadow-sm"
                   v-html="sanitizePreviewHTML(currentTab.content)"
                 />
+                <!-- eslint-enable vue/no-v-html -->
                 <div class="d-flex flex-wrap justify-content-end gap-2">
                   <button
                     v-if="selectedFormat === 'html'"
@@ -210,102 +213,15 @@
 </template>
 
 <script lang="ts">
-import DOMPurify from 'dompurify'
-import { defineComponent } from 'vue'
 import { escapeHTML, sanitizeURL } from '../helpers'
 import AppClipboardButton from './clipboard-button.vue'
+import { defineComponent } from 'vue'
+import DOMPurify from 'dompurify'
 
 export default defineComponent({
   components: { AppClipboardButton },
 
   computed: {
-    deliveryTabs(): Array<{
-      id: string
-      navLabel: string
-      iconClass: string
-      description: string
-      content: string
-      previewId: string
-      copyTitle: string
-      copyLabel: string
-      rows: number
-    }> {
-      return [
-        {
-          id: 'full-link',
-          navLabel: 'Full Link',
-          iconClass: 'fas fa-link',
-          description: 'Complete delivery template containing full secret decryption URL.',
-          content: this.fullLinkTemplate,
-          previewId: 'preview-tab1',
-          copyTitle: 'Copy Full Link Message',
-          copyLabel: 'Copy Message',
-          rows: 10,
-        },
-        {
-          id: 'dual-link',
-          navLabel: 'Dual (Link)',
-          iconClass: 'fas fa-shield-halved',
-          description: 'Channel 1 Template (Email/Ticket): Short link without key.',
-          content: this.dualLinkTemplate,
-          previewId: 'preview-tab2',
-          copyTitle: 'Copy Dual Link Message',
-          copyLabel: 'Copy Link Message',
-          rows: 10,
-        },
-        {
-          id: 'dual-key',
-          navLabel: 'Dual (Key)',
-          iconClass: 'fas fa-key',
-          description: 'Channel 2 Template (SMS/Teams/Slack): Decryption key only.',
-          content: this.dualKeyTemplate,
-          previewId: 'preview-tab3',
-          copyTitle: 'Copy Decryption Key Message',
-          copyLabel: 'Copy Key Message',
-          rows: 8,
-        },
-        {
-          id: 'dual-combined',
-          navLabel: 'Combined Chat',
-          iconClass: 'fas fa-comments',
-          description: 'Combined notice formatted for instant pasting into internal chat tools or API pipelines.',
-          content: this.combinedChatTemplate,
-          previewId: 'preview-tab4',
-          copyTitle: 'Copy Combined Chat Notice',
-          copyLabel: 'Copy Combined Notice',
-          rows: 8,
-        },
-      ]
-    },
-
-    currentTab() {
-      return this.deliveryTabs.find((t) => t.id === this.activeTab) || this.deliveryTabs[0]
-    },
-
-    mailtoHref(): string {
-      const subject = `Confidential One-Time Secret [${this.secretId}]`
-      const raw = this.currentTab?.content || this.fullLinkTemplate
-      const body = this.selectedFormat === 'html'
-        ? this.stripHTMLToPlainText(raw)
-        : raw
-      return `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
-    },
-
-    isoExpiration(): string {
-      if (this.expiresAt) {
-        return this.expiresAt.toISOString()
-      }
-      if (this.burnTime) {
-        return this.burnTime
-      }
-      return 'Configured retention policy'
-    },
-
-    secretId(): string {
-      const match = this.secretUrl.match(/#([a-f0-9-]+)/i)
-      return match ? match[1].substring(0, 8) : 'ID'
-    },
-
     combinedChatTemplate(): string {
       const expNote = this.burnTime
         ? `Secret expires on ${this.burnTime}.`
@@ -350,6 +266,69 @@ export default defineComponent({
 
       // Plain Text Default
       return `\`\`\`\n===================================================================\n       DUAL-CHANNEL SECURE DELIVERY NOTICE [${this.secretId}]\n===================================================================\n\nNOTE: ${expNote}\n\n  Link (Channel 1): ${this.shortUrl}\n  Key  (Channel 2): ${this.securePassword}\n\nNOTICE: Opening the link decrypts and burns the secret immediately.\n===================================================================\n\`\`\``
+    },
+
+    currentTab() {
+      return this.deliveryTabs.find(t => t.id === this.activeTab) || this.deliveryTabs[0]
+    },
+
+    deliveryTabs(): Array<{
+      content: string
+      copyLabel: string
+      copyTitle: string
+      description: string
+      iconClass: string
+      id: string
+      navLabel: string
+      previewId: string
+      rows: number
+    }> {
+      return [
+        {
+          content: this.fullLinkTemplate,
+          copyLabel: 'Copy Message',
+          copyTitle: 'Copy Full Link Message',
+          description: 'Complete delivery template containing full secret decryption URL.',
+          iconClass: 'fas fa-link',
+          id: 'full-link',
+          navLabel: 'Full Link',
+          previewId: 'preview-tab1',
+          rows: 10,
+        },
+        {
+          content: this.dualLinkTemplate,
+          copyLabel: 'Copy Link Message',
+          copyTitle: 'Copy Dual Link Message',
+          description: 'Channel 1 Template (Email/Ticket): Short link without key.',
+          iconClass: 'fas fa-shield-halved',
+          id: 'dual-link',
+          navLabel: 'Dual (Link)',
+          previewId: 'preview-tab2',
+          rows: 10,
+        },
+        {
+          content: this.dualKeyTemplate,
+          copyLabel: 'Copy Key Message',
+          copyTitle: 'Copy Decryption Key Message',
+          description: 'Channel 2 Template (SMS/Teams/Slack): Decryption key only.',
+          iconClass: 'fas fa-key',
+          id: 'dual-key',
+          navLabel: 'Dual (Key)',
+          previewId: 'preview-tab3',
+          rows: 8,
+        },
+        {
+          content: this.combinedChatTemplate,
+          copyLabel: 'Copy Combined Notice',
+          copyTitle: 'Copy Combined Chat Notice',
+          description: 'Combined notice formatted for instant pasting into internal chat tools or API pipelines.',
+          iconClass: 'fas fa-comments',
+          id: 'dual-combined',
+          navLabel: 'Combined Chat',
+          previewId: 'preview-tab4',
+          rows: 8,
+        },
+      ]
     },
 
     dualKeyTemplate(): string {
@@ -510,6 +489,30 @@ export default defineComponent({
       // Plain Text Default
       return `===================================================================\n             CONFIDENTIAL ONE-TIME SECRET [${this.secretId}]\n===================================================================\n\nNOTE: ${expNote}\n\nA secure, encrypted one-time secret has been generated for you.\n\n-------------------------------------------------------------------\nSECRET URL:\n${this.secretUrl}\n-------------------------------------------------------------------\n\nIMPORTANT INSTRUCTIONS:\n1. Accessing this URL decrypts the payload and PERMANENTLY BURNS\n   (deletes) the secret from the server.\n2. Please copy or store the content immediately upon opening.\n\n===================================================================`
     },
+
+    isoExpiration(): string {
+      if (this.expiresAt) {
+        return this.expiresAt.toISOString()
+      }
+      if (this.burnTime) {
+        return this.burnTime
+      }
+      return 'Configured retention policy'
+    },
+
+    mailtoHref(): string {
+      const subject = `Confidential One-Time Secret [${this.secretId}]`
+      const raw = this.currentTab?.content || this.fullLinkTemplate
+      const body = this.selectedFormat === 'html'
+        ? this.stripHTMLToPlainText(raw)
+        : raw
+      return `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
+    },
+
+    secretId(): string {
+      const match = this.secretUrl.match(/#([a-f0-9-]+)/i)
+      return match ? match[1].substring(0, 8) : 'ID'
+    },
   },
 
   data() {
@@ -524,23 +527,6 @@ export default defineComponent({
   },
 
   methods: {
-    sanitizePreviewHTML(html: string): string {
-      return DOMPurify.sanitize(html || '')
-    },
-
-    stripHTMLToPlainText(html: string): string {
-      return html
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/(p|div|h[1-6]|li|tr)>/gi, '\n')
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/\n\s*\n+/g, '\n\n')
-        .trim()
-    },
-
     async copyFormattedHTML(templateText: string): Promise<void> {
       let success = false
 
@@ -589,6 +575,23 @@ export default defineComponent({
           this.copyRichSuccess = false
         }, 2500)
       }
+    },
+
+    sanitizePreviewHTML(html: string): string {
+      return DOMPurify.sanitize(html || '')
+    },
+
+    stripHTMLToPlainText(html: string): string {
+      return html
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(p|div|h[1-6]|li|tr)>/gi, '\n')
+        .replace(/<[^>]*>/g, '')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/\n\s*\n+/g, '\n\n')
+        .trim()
     },
   },
 

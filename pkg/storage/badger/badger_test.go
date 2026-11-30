@@ -7,6 +7,8 @@
 package badger
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,9 +129,9 @@ func TestBadgerPurgeAndExpiredFallback(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	_, _, err = store.ReadAndDestroy(expID)
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 	_, err = store.Purge(expPurgeID)
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }
 
 func TestBadgerDiskRestartInitializesCount(t *testing.T) {
@@ -152,4 +154,26 @@ func TestBadgerDiskRestartInitializesCount(t *testing.T) {
 	bytesTotal, err := s2.StorageBytes()
 	require.NoError(t, err)
 	assert.Equal(t, int64(len("persisted_one")), bytesTotal)
+}
+
+func TestBadgerConcurrencyStress(t *testing.T) {
+	store, err := New("badger://" + t.TempDir())
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	raceID, err := store.Create([]byte("badger-race-secret"), time.Hour, 1)
+	require.NoError(t, err)
+
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			_, _, readErr := store.ReadAndDestroy(raceID)
+			if readErr == nil {
+				winners.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int32(1), winners.Load())
 }

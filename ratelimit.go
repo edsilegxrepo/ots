@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	numRateLimiterShards        = 32
-	fnvOffsetBasis       uint32 = 2166136261
-	fnvPrime             uint32 = 16777619
+	numRateLimiterShards            = 32
+	fnvOffsetBasis           uint32 = 2166136261
+	fnvPrime                 uint32 = 16777619
+	rateLimiterCleanupPeriod        = 5 * time.Minute
 )
 
 type ipRateLimiterShard struct {
@@ -52,7 +53,7 @@ func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 	}
 
 	limiter.wg.Go(func() {
-		ticker := time.NewTicker(5 * time.Minute)
+		ticker := time.NewTicker(rateLimiterCleanupPeriod)
 		defer ticker.Stop()
 		for {
 			select {
@@ -65,17 +66,6 @@ func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 	})
 
 	return limiter
-}
-
-// Close stops the background cleanup goroutine and waits for exit.
-func (l *ipRateLimiter) Close() {
-	if l == nil {
-		return
-	}
-	l.closeOnce.Do(func() {
-		close(l.stopChan)
-		l.wg.Wait()
-	})
 }
 
 // Allow checks whether the specified IP has exceeded the allowed request limit in the current sliding window.
@@ -107,6 +97,17 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 	valid = append(valid, now)
 	shard.requests[ip] = valid
 	return true
+}
+
+// Close stops the background cleanup goroutine and waits for exit.
+func (l *ipRateLimiter) Close() {
+	if l == nil {
+		return
+	}
+	l.closeOnce.Do(func() {
+		close(l.stopChan)
+		l.wg.Wait()
+	})
 }
 
 // cleanup removes expired timestamp entries from all sharded rate limiter maps.

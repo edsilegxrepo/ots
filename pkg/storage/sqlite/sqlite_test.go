@@ -7,6 +7,9 @@
 package sqlite
 
 import (
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,9 +133,9 @@ func TestSQLitePurgeAndCleanup(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 
 	_, _, err = store.ReadAndDestroy(expID)
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 	_, err = store.Purge(expPurgeID)
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 
 	c, err := store.Count()
 	require.NoError(t, err)
@@ -145,4 +148,46 @@ func TestSQLitePurgeAndCleanup(t *testing.T) {
 	winPath, mem := storage.ParseStorageURIPath("sqlite:///C:/temp/ots.db", "sqlite")
 	assert.False(t, mem)
 	assert.Contains(t, winPath, "C:")
+}
+
+func TestSQLiteDiskRestartAndConcurrencyStress(t *testing.T) {
+	dbFile := filepath.Join(t.TempDir(), "persist.db")
+
+	s1, err := New("sqlite://" + dbFile)
+	require.NoError(t, err)
+
+	id, err := s1.Create([]byte("across-restart-secret"), time.Hour, 2)
+	require.NoError(t, err)
+	got1, rem1, err := s1.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("across-restart-secret"), got1)
+	assert.Equal(t, 1, rem1)
+	require.NoError(t, s1.Close())
+
+	// Reopen DB and verify remaining read survived cleanly
+	s2, err := New("sqlite://" + dbFile)
+	require.NoError(t, err)
+	defer func() { _ = s2.Close() }()
+
+	got2, rem2, err := s2.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("across-restart-secret"), got2)
+	assert.Equal(t, 0, rem2)
+
+	// Concurrent single-winner ReadAndDestroy stress
+	raceID, err := s2.Create([]byte("sqlite-race-secret"), time.Hour, 1)
+	require.NoError(t, err)
+
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			_, _, readErr := s2.ReadAndDestroy(raceID)
+			if readErr == nil {
+				winners.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int32(1), winners.Load())
 }

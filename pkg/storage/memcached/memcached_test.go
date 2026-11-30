@@ -176,9 +176,10 @@ func TestMockMemcachedStorageLifecycle(t *testing.T) {
 			_, _, readErr := store.ReadAndDestroy(raceID)
 			mu.Lock()
 			defer mu.Unlock()
-			if readErr == nil {
+			switch readErr {
+			case nil:
 				winners++
-			} else if readErr == storage.ErrSecretNotFound {
+			case storage.ErrSecretNotFound:
 				misses++
 			}
 		})

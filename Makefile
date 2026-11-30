@@ -37,7 +37,6 @@ build-local: frontend generate-apidocs
 
 generate-apidocs: node_modules
 	$(PNPM) redocly \
-		--disableGoogleFont true \
 		-o frontend/api.html \
 		build-docs docs/openapi.yaml
 
@@ -95,6 +94,14 @@ ifdef IS_WINDOWS
 else
 	pnpm test:ui:e2e
 endif
+
+lint:
+	golangci-lint run ./...
+	golangci-lint run --build-tags=e2e ./...
+	pnpm exec tsc --noEmit
+	pnpm exec oxlint
+	pnpm exec eslint src --max-warnings 0
+	pnpm exec redocly lint docs/openapi.yaml
 
 # -- Vulnerability scanning --
 

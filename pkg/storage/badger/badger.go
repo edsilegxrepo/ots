@@ -30,7 +30,11 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
-const badgerMaxConflictRetries = 8
+const (
+	badgerMaxConflictRetries = 8
+	badgerGCInterval         = 5 * time.Minute
+	badgerGCDiscardRatio     = 0.5
+)
 
 type badgerSecretEntry struct {
 	Content        []byte    `json:"c"`
@@ -60,7 +64,7 @@ func New(connStr string) (*Storage, error) {
 
 	db, err := badgerdb.Open(opts)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("badger open db: %w", err)
 	}
 
 	s := &Storage{
@@ -78,50 +82,59 @@ func New(connStr string) (*Storage, error) {
 	return s, nil
 }
 
-func (s *Storage) initCount() {
-	now := time.Now()
-	var count int64
-	_ = s.db.View(func(txn *badgerdb.Txn) error {
-		it := txn.NewIterator(badgerdb.DefaultIteratorOptions)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			var entry badgerSecretEntry
-			if err := it.Item().Value(func(val []byte) error {
-				return json.Unmarshal(val, &entry)
-			}); err != nil {
-				continue
-			}
-			if !entry.ExpiresAt.IsZero() && !now.Before(entry.ExpiresAt) {
-				continue
-			}
-			count++
-		}
-		return nil
-	})
-	s.countTracker.Store(count)
-}
-
 // Close closes the BadgerDB database and stops background tickers
 func (s *Storage) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.stopChan)
 	})
-	return s.db.Close()
+	if err := s.db.Close(); err != nil {
+		return fmt.Errorf("badger close db: %w", err)
+	}
+	return nil
 }
 
-func (s *Storage) startGCTicker() {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-s.stopChan:
-			return
-		case <-ticker.C:
-			for s.db.RunValueLogGC(0.5) == nil {
-			}
-		}
+// Count returns the estimated number of active secrets
+func (s *Storage) Count() (int64, error) {
+	c := s.countTracker.Load()
+	if c < 0 {
+		return 0, nil
 	}
+	return c, nil
+}
+
+// Create inserts a raw binary secret blob with native TTL expiration and total allowed reads
+func (s *Storage) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
+	id := storage.GenerateUUID()
+	reads = storage.NormalizeReads(reads)
+	expiresAt := storage.CalculateExpiry(expireIn)
+
+	entry := badgerSecretEntry{
+		Content:        payload,
+		ExpiresAt:      expiresAt,
+		ReadsRemaining: reads,
+	}
+
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return "", fmt.Errorf("badger marshal entry: %w", err)
+	}
+
+	err = s.updateWithRetry(func(txn *badgerdb.Txn) error {
+		e := badgerdb.NewEntry([]byte(id), data)
+		if expireIn > 0 {
+			e = e.WithTTL(expireIn)
+		}
+		if setErr := txn.SetEntry(e); setErr != nil {
+			return fmt.Errorf("badger set entry: %w", setErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	s.countTracker.Add(1)
+	return id, nil
 }
 
 // Ping verifies that the BadgerDB instance is still open.
@@ -130,6 +143,127 @@ func (s *Storage) Ping() error {
 		return errors.New("badger database is closed")
 	}
 	return nil
+}
+
+// Purge immediately destroys a stored secret entry in BadgerDB
+func (s *Storage) Purge(id string) ([]byte, error) {
+	var (
+		content  []byte
+		notFound bool
+		expired  bool
+	)
+
+	err := s.updateWithRetry(func(txn *badgerdb.Txn) error {
+		content = nil
+		notFound = false
+		expired = false
+
+		item, err := txn.Get([]byte(id))
+		if err != nil {
+			if errors.Is(err, badgerdb.ErrKeyNotFound) {
+				notFound = true
+				return storage.ErrSecretNotFound
+			}
+			return fmt.Errorf("badger get purge item: %w", err)
+		}
+
+		var entry badgerSecretEntry
+		err = item.Value(func(val []byte) error {
+			return json.Unmarshal(val, &entry)
+		})
+		if err != nil {
+			return fmt.Errorf("badger read purge value: %w", err)
+		}
+
+		if !entry.ExpiresAt.IsZero() && !time.Now().Before(entry.ExpiresAt) {
+			expired = true
+		} else {
+			content = entry.Content
+		}
+		if delErr := txn.Delete([]byte(id)); delErr != nil {
+			return fmt.Errorf("badger purge delete: %w", delErr)
+		}
+		return nil
+	})
+
+	if notFound || errors.Is(err, badgerdb.ErrKeyNotFound) || errors.Is(err, storage.ErrSecretNotFound) {
+		return nil, storage.ErrSecretNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("badger purge transaction: %w", err)
+	}
+
+	s.countTracker.Add(-1)
+	if expired {
+		return nil, storage.ErrSecretNotFound
+	}
+
+	return content, nil
+}
+
+// ReadAndDestroy returns raw binary secret payload, decrements remaining reads, and destroys entry when reads <= 0
+func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
+	var (
+		content        []byte
+		readsRemaining int
+		notFound       bool
+		expiredDeleted bool
+		destroyed      bool
+	)
+
+	err := s.updateWithRetry(func(txn *badgerdb.Txn) error {
+		content = nil
+		readsRemaining = 0
+		notFound = false
+		expiredDeleted = false
+		destroyed = false
+
+		item, err := txn.Get([]byte(id))
+		if err != nil {
+			if errors.Is(err, badgerdb.ErrKeyNotFound) {
+				notFound = true
+				return storage.ErrSecretNotFound
+			}
+			return fmt.Errorf("badger get item: %w", err)
+		}
+
+		var entry badgerSecretEntry
+		err = item.Value(func(val []byte) error {
+			return json.Unmarshal(val, &entry)
+		})
+		if err != nil {
+			return fmt.Errorf("badger read value: %w", err)
+		}
+
+		// Check expiration fallback
+		if !entry.ExpiresAt.IsZero() && !time.Now().Before(entry.ExpiresAt) {
+			if delErr := txn.Delete([]byte(id)); delErr != nil {
+				return fmt.Errorf("badger delete expired entry: %w", delErr)
+			}
+			expiredDeleted = true
+			return nil
+		}
+
+		content = entry.Content
+		readsRemaining, destroyed, err = decrementOrDeleteBadgerTx(txn, id, entry)
+		return err
+	})
+
+	if notFound || errors.Is(err, storage.ErrSecretNotFound) {
+		return nil, 0, storage.ErrSecretNotFound
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("badger update transaction: %w", err)
+	}
+	if expiredDeleted {
+		s.countTracker.Add(-1)
+		return nil, 0, storage.ErrSecretNotFound
+	}
+	if destroyed {
+		s.countTracker.Add(-1)
+	}
+
+	return content, readsRemaining, nil
 }
 
 // StorageBytes returns the total payload byte size of all non-expired secrets in BadgerDB.
@@ -159,13 +293,45 @@ func (s *Storage) StorageBytes() (int64, error) {
 	return total, nil
 }
 
-// Count returns the estimated number of active secrets
-func (s *Storage) Count() (int64, error) {
-	c := s.countTracker.Load()
-	if c < 0 {
-		return 0, nil
+func (s *Storage) initCount() {
+	now := time.Now()
+	var count int64
+	_ = s.db.View(func(txn *badgerdb.Txn) error {
+		it := txn.NewIterator(badgerdb.DefaultIteratorOptions)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			var entry badgerSecretEntry
+			if err := it.Item().Value(func(val []byte) error {
+				return json.Unmarshal(val, &entry)
+			}); err != nil {
+				continue
+			}
+			if !entry.ExpiresAt.IsZero() && !now.Before(entry.ExpiresAt) {
+				continue
+			}
+			count++
+		}
+		return nil
+	})
+	s.countTracker.Store(count)
+}
+
+func (s *Storage) startGCTicker() {
+	ticker := time.NewTicker(badgerGCInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopChan:
+			return
+		case <-ticker.C:
+			for {
+				if err := s.db.RunValueLogGC(badgerGCDiscardRatio); err != nil {
+					break
+				}
+			}
+		}
 	}
-	return c, nil
 }
 
 func (s *Storage) updateWithRetry(fn func(*badgerdb.Txn) error) error {
@@ -173,180 +339,40 @@ func (s *Storage) updateWithRetry(fn func(*badgerdb.Txn) error) error {
 	for range badgerMaxConflictRetries {
 		err = s.db.Update(fn)
 		if err == nil || !errors.Is(err, badgerdb.ErrConflict) {
-			return err
-		}
-	}
-	return err
-}
-
-// Create inserts a raw binary secret blob with native TTL expiration and total allowed reads
-func (s *Storage) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
-	id := storage.GenerateUUID()
-	reads = storage.NormalizeReads(reads)
-	expiresAt := storage.CalculateExpiry(expireIn)
-
-	entry := badgerSecretEntry{
-		Content:        payload,
-		ExpiresAt:      expiresAt,
-		ReadsRemaining: reads,
-	}
-
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return "", err
-	}
-
-	err = s.updateWithRetry(func(txn *badgerdb.Txn) error {
-		e := badgerdb.NewEntry([]byte(id), data)
-		if expireIn > 0 {
-			e = e.WithTTL(expireIn)
-		}
-		return txn.SetEntry(e)
-	})
-	if err != nil {
-		return "", err
-	}
-
-	s.countTracker.Add(1)
-	return id, nil
-}
-
-// ReadAndDestroy returns raw binary secret payload, decrements remaining reads, and destroys entry when reads <= 0
-func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
-	var (
-		content        []byte
-		readsRemaining int
-		notFound       bool
-		expiredDeleted bool
-		destroyed      bool
-	)
-
-	err := s.updateWithRetry(func(txn *badgerdb.Txn) error {
-		content = nil
-		readsRemaining = 0
-		notFound = false
-		expiredDeleted = false
-		destroyed = false
-
-		item, err := txn.Get([]byte(id))
-		if err != nil {
-			if err == badgerdb.ErrKeyNotFound {
-				notFound = true
-				return storage.ErrSecretNotFound
+			if err != nil {
+				return fmt.Errorf("badger transaction failed: %w", err)
 			}
-			return err
-		}
-
-		var entry badgerSecretEntry
-		err = item.Value(func(val []byte) error {
-			return json.Unmarshal(val, &entry)
-		})
-		if err != nil {
-			return err
-		}
-
-		// Check expiration fallback
-		if !entry.ExpiresAt.IsZero() && !time.Now().Before(entry.ExpiresAt) {
-			if delErr := txn.Delete([]byte(id)); delErr != nil {
-				return delErr
-			}
-			expiredDeleted = true
 			return nil
 		}
-
-		entry.ReadsRemaining--
-		content = entry.Content
-		readsRemaining = entry.ReadsRemaining
-
-		if entry.ReadsRemaining <= 0 {
-			destroyed = true
-			return txn.Delete([]byte(id))
-		}
-
-		// Re-save with updated remaining reads and remaining TTL
-		updatedData, err := json.Marshal(entry)
-		if err != nil {
-			return err
-		}
-
-		e := badgerdb.NewEntry([]byte(id), updatedData)
-		if !entry.ExpiresAt.IsZero() {
-			remainingTTL := time.Until(entry.ExpiresAt)
-			if remainingTTL > 0 {
-				e = e.WithTTL(remainingTTL)
-			}
-		}
-
-		return txn.SetEntry(e)
-	})
-
-	if notFound || errors.Is(err, storage.ErrSecretNotFound) {
-		return nil, 0, storage.ErrSecretNotFound
 	}
-	if err != nil {
-		return nil, 0, fmt.Errorf("badger update transaction: %w", err)
-	}
-	if expiredDeleted {
-		s.countTracker.Add(-1)
-		return nil, 0, storage.ErrSecretNotFound
-	}
-	if destroyed {
-		s.countTracker.Add(-1)
-	}
-
-	return content, readsRemaining, nil
+	return fmt.Errorf("badger transaction conflict retries exhausted: %w", err)
 }
 
-// Purge immediately destroys a stored secret entry in BadgerDB
-func (s *Storage) Purge(id string) ([]byte, error) {
-	var (
-		content  []byte
-		notFound bool
-		expired  bool
-	)
+func decrementOrDeleteBadgerTx(txn *badgerdb.Txn, id string, entry badgerSecretEntry) (readsRemaining int, destroyed bool, err error) {
+	entry.ReadsRemaining--
+	readsRemaining = entry.ReadsRemaining
 
-	err := s.updateWithRetry(func(txn *badgerdb.Txn) error {
-		content = nil
-		notFound = false
-		expired = false
-
-		item, err := txn.Get([]byte(id))
-		if err != nil {
-			if errors.Is(err, badgerdb.ErrKeyNotFound) {
-				notFound = true
-				return storage.ErrSecretNotFound
-			}
-			return err
+	if entry.ReadsRemaining <= 0 {
+		if delErr := txn.Delete([]byte(id)); delErr != nil {
+			return 0, false, fmt.Errorf("badger delete read entry: %w", delErr)
 		}
-
-		var entry badgerSecretEntry
-		err = item.Value(func(val []byte) error {
-			return json.Unmarshal(val, &entry)
-		})
-		if err != nil {
-			return err
-		}
-
-		if !entry.ExpiresAt.IsZero() && !time.Now().Before(entry.ExpiresAt) {
-			expired = true
-			return txn.Delete([]byte(id))
-		}
-
-		content = entry.Content
-		return txn.Delete([]byte(id))
-	})
-
-	if notFound || errors.Is(err, badgerdb.ErrKeyNotFound) || errors.Is(err, storage.ErrSecretNotFound) {
-		return nil, storage.ErrSecretNotFound
+		return 0, true, nil
 	}
+
+	updatedData, err := json.Marshal(entry)
 	if err != nil {
-		return nil, fmt.Errorf("badger purge transaction: %w", err)
+		return 0, false, fmt.Errorf("badger marshal updated entry: %w", err)
 	}
 
-	s.countTracker.Add(-1)
-	if expired {
-		return nil, storage.ErrSecretNotFound
+	e := badgerdb.NewEntry([]byte(id), updatedData)
+	if !entry.ExpiresAt.IsZero() {
+		if remainingTTL := time.Until(entry.ExpiresAt); remainingTTL > 0 {
+			e = e.WithTTL(remainingTTL)
+		}
 	}
 
-	return content, nil
+	if setErr := txn.SetEntry(e); setErr != nil {
+		return 0, false, fmt.Errorf("badger update entry: %w", setErr)
+	}
+	return readsRemaining, false, nil
 }

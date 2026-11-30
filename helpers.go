@@ -20,6 +20,121 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
+const (
+	CSPSrcSelf       = "'self'"
+	CSPSrcNone       = "'none'"
+	CSPSrcSchemeData = "data:"
+)
+
+type (
+	// fsStack provides a layered fs.ReadFileFS implementation over multiple fs.FS instances.
+	fsStack []fs.FS
+
+	gzipResponseWriter struct {
+		http.ResponseWriter
+		gz          *gzip.Writer
+		wroteHeader bool
+		compressed  bool
+	}
+
+	statusResponseWriter struct {
+		http.ResponseWriter
+		statusCode int
+	}
+
+	// CSP helps build Content-Security-Policy header strings.
+	CSP map[string][]string
+)
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
+func (f fsStack) Open(name string) (fs.File, error) {
+	for _, fsys := range f {
+		if file, err := fsys.Open(name); err == nil {
+			return file, nil
+		}
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (f fsStack) ReadFile(name string) ([]byte, error) {
+	for _, fsys := range f {
+		if rfs, ok := fsys.(fs.ReadFileFS); ok {
+			if data, err := rfs.ReadFile(name); err == nil {
+				return data, nil
+			}
+		} else if file, err := fsys.Open(name); err == nil {
+			data, err := io.ReadAll(file)
+			_ = file.Close()
+			if err == nil {
+				return data, nil
+			}
+		}
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.compressed {
+		n, err := w.gz.Write(b)
+		if err != nil {
+			return n, fmt.Errorf("gzip write: %w", err)
+		}
+		return n, nil
+	}
+	n, err := w.ResponseWriter.Write(b)
+	if err != nil {
+		return n, fmt.Errorf("response write: %w", err)
+	}
+	return n, nil
+}
+
+func (w *gzipResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+
+	// Skip gzip encoding for 204 No Content, 304 Not Modified, or 1xx statuses
+	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= http.StatusContinue && code < http.StatusOK) {
+		w.Header().Del("Content-Encoding")
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+
+	w.compressed = true
+	w.Header().Set("Content-Encoding", "gzip")
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *statusResponseWriter) WriteHeader(code int) {
+	rw.statusCode = code
+	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (c CSP) Add(directive, src string) {
+	c[directive] = append(c[directive], src)
+}
+
+func (c CSP) String() string {
+	parts := make([]string, 0, len(c))
+	for _, k := range slices.Sorted(maps.Keys(c)) {
+		parts = append(parts, fmt.Sprintf("%s %s", k, strings.Join(c[k], " ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (c CSP) ToHeaderValue() string {
+	return c.String()
+}
+
 func parseCIDRs(subnets []string) []*net.IPNet {
 	if len(subnets) == 0 {
 		return nil
@@ -75,41 +190,6 @@ func updateStoredSecretsCount(store storage.Storage, collector *metrics.Collecto
 	collector.UpdateSecretsCount(n)
 }
 
-// fsStack provides a layered fs.ReadFileFS implementation over multiple fs.FS instances.
-type fsStack []fs.FS
-
-func (f fsStack) Open(name string) (fs.File, error) {
-	for _, fsys := range f {
-		if file, err := fsys.Open(name); err == nil {
-			return file, nil
-		}
-	}
-	return nil, fs.ErrNotExist
-}
-
-func (f fsStack) ReadFile(name string) ([]byte, error) {
-	for _, fsys := range f {
-		if rfs, ok := fsys.(fs.ReadFileFS); ok {
-			if data, err := rfs.ReadFile(name); err == nil {
-				return data, nil
-			}
-		} else if file, err := fsys.Open(name); err == nil {
-			data, err := io.ReadAll(file)
-			_ = file.Close()
-			if err == nil {
-				return data, nil
-			}
-		}
-	}
-	return nil, fs.ErrNotExist
-}
-
-var gzipWriterPool = sync.Pool{
-	New: func() any {
-		return gzip.NewWriter(io.Discard)
-	},
-}
-
 func isPrecompressedAsset(urlPath string) bool {
 	switch strings.ToLower(path.Ext(urlPath)) {
 	case ".woff2", ".woff", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gz", ".zip", ".br":
@@ -117,41 +197,6 @@ func isPrecompressedAsset(urlPath string) bool {
 	default:
 		return false
 	}
-}
-
-type gzipResponseWriter struct {
-	http.ResponseWriter
-	gz          *gzip.Writer
-	wroteHeader bool
-	compressed  bool
-}
-
-func (w *gzipResponseWriter) WriteHeader(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-
-	// Skip gzip encoding for 204 No Content, 304 Not Modified, or 1xx statuses
-	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200) {
-		w.Header().Del("Content-Encoding")
-		w.ResponseWriter.WriteHeader(code)
-		return
-	}
-
-	w.compressed = true
-	w.Header().Set("Content-Encoding", "gzip")
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *gzipResponseWriter) Write(b []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.compressed {
-		return w.gz.Write(b)
-	}
-	return w.ResponseWriter.Write(b)
 }
 
 func gzipMiddleware(next http.Handler) http.Handler {
@@ -196,41 +241,6 @@ func httpLoggerMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-type statusResponseWriter struct {
-	http.ResponseWriter
-	statusCode int
-}
-
-func (rw *statusResponseWriter) WriteHeader(code int) {
-	rw.statusCode = code
-	rw.ResponseWriter.WriteHeader(code)
-}
-
-// CSP helps build Content-Security-Policy header strings.
-type CSP map[string][]string
-
-func (c CSP) Add(directive, src string) {
-	c[directive] = append(c[directive], src)
-}
-
-func (c CSP) String() string {
-	parts := make([]string, 0, len(c))
-	for _, k := range slices.Sorted(maps.Keys(c)) {
-		parts = append(parts, fmt.Sprintf("%s %s", k, strings.Join(c[k], " ")))
-	}
-	return strings.Join(parts, "; ")
-}
-
-const (
-	CSPSrcSelf       = "'self'"
-	CSPSrcNone       = "'none'"
-	CSPSrcSchemeData = "data:"
-)
-
 func CSPSrcNonce(nonce string) string {
 	return fmt.Sprintf("'nonce-%s'", nonce)
-}
-
-func (c CSP) ToHeaderValue() string {
-	return c.String()
 }

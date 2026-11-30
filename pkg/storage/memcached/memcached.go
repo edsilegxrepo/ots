@@ -42,7 +42,7 @@ type memcachedSecretEntry struct {
 }
 
 // MemcachedClient abstracts the gomemcache.Client methods for dependency injection and mocking.
-type MemcachedClient interface {
+type MemcachedClient interface { //nolint:revive // Preserves public pkg/storage/memcached interface name for callers
 	// Get retrieves a key item from Memcached.
 	Get(key string) (*memcache.Item, error)
 	// Set stores an item in Memcached.
@@ -89,14 +89,6 @@ func NewWithClient(client MemcachedClient) *Storage {
 
 // Close satisfies io.Closer for uniform server shutdown cleanup.
 func (*Storage) Close() error {
-	return nil
-}
-
-// Ping verifies connectivity to configured Memcached servers when supported by the underlying client.
-func (s *Storage) Ping() error {
-	if p, ok := s.client.(interface{ Ping() error }); ok {
-		return p.Ping()
-	}
 	return nil
 }
 
@@ -147,6 +139,16 @@ func (s *Storage) Create(payload []byte, expireIn time.Duration, reads int) (str
 
 	s.countTracker.Add(1)
 	return id, nil
+}
+
+// Ping verifies connectivity to configured Memcached servers when supported by the underlying client.
+func (s *Storage) Ping() error {
+	if p, ok := s.client.(interface{ Ping() error }); ok {
+		if err := p.Ping(); err != nil {
+			return fmt.Errorf("memcached ping: %w", err)
+		}
+	}
+	return nil
 }
 
 // Purge immediately destroys a stored secret entry in Memcached

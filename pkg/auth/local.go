@@ -25,6 +25,9 @@ const (
 	argonSaltLen        = 16
 	argonKeyLen         = 32
 	argonHashPartsCount = 6
+	argonParamsPartIdx  = 3
+	argonSaltPartIdx    = 4
+	argonHashPartIdx    = 5
 	minArgonMemory      = 8 * 1024   // 8 MiB floor
 	maxArgonMemory      = 512 * 1024 // 512 MiB cap against OOM DoS
 	minArgonIterations  = 1
@@ -100,57 +103,7 @@ func (la *LocalAuthenticator) AddUser(rec UserRecord) error {
 	return nil
 }
 
-// reloadIfNeeded refreshes the in-memory directory only when usersFilePath mtime advances.
-func (la *LocalAuthenticator) reloadIfNeeded() error {
-	if la.usersFilePath == "" {
-		return nil
-	}
-
-	la.lock.RLock()
-	lastMod := la.lastModTime
-	la.lock.RUnlock()
-
-	info, err := os.Stat(la.usersFilePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("stat users file: %w", err)
-	}
-	if !info.ModTime().After(lastMod) {
-		return nil
-	}
-
-	la.lock.Lock()
-	defer la.lock.Unlock()
-
-	info, err = os.Stat(la.usersFilePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("stat users file: %w", err)
-	}
-	if !info.ModTime().After(la.lastModTime) {
-		return nil
-	}
-
-	return la.loadUsersWithRetryLocked()
-}
-
-func (la *LocalAuthenticator) lookupUserCopy(username string) (UserRecord, bool) {
-	la.lock.RLock()
-	defer la.lock.RUnlock()
-
-	for _, u := range la.directory.Users {
-		if strings.EqualFold(u.Username, username) {
-			copied := u
-			copied.Groups = slices.Clone(u.Groups)
-			return copied, true
-		}
-	}
-	return UserRecord{}, false
-}
+// reloadIfNeeded/lookupUserCopy/loadUsers* placed after exported methods below for funcorder compliance.
 
 // AuthenticateBasic parses and verifies HTTP Basic Auth credentials against local users.yaml directory.
 func (la *LocalAuthenticator) AuthenticateBasic(r *http.Request) (*UserIdentity, error) {
@@ -234,21 +187,6 @@ func (la *LocalAuthenticator) LoadUsers() error {
 	return la.loadUsersLocked()
 }
 
-func retryFileOp(op func() error) error {
-	var err error
-	delay := fileRetryBaseDelay
-	for attempt := range fileRetryAttempts {
-		if err = op(); err == nil {
-			return nil
-		}
-		if attempt < fileRetryAttempts-1 {
-			time.Sleep(delay)
-			delay *= 2
-		}
-	}
-	return err
-}
-
 // SaveUsers persists the current UserDirectory atomically to disk.
 func (la *LocalAuthenticator) SaveUsers() error {
 	la.lock.Lock()
@@ -299,10 +237,6 @@ func (la *LocalAuthenticator) SaveUsers() error {
 	return nil
 }
 
-func (la *LocalAuthenticator) loadUsersWithRetryLocked() error {
-	return retryFileOp(la.loadUsersLocked)
-}
-
 func (la *LocalAuthenticator) loadUsersLocked() error {
 	if la.usersFilePath == "" {
 		la.directory = UserDirectory{}
@@ -329,15 +263,60 @@ func (la *LocalAuthenticator) loadUsersLocked() error {
 	return nil
 }
 
-func decodeB64(s string) ([]byte, error) {
-	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-		return b, nil
+func (la *LocalAuthenticator) loadUsersWithRetryLocked() error {
+	return retryFileOp(la.loadUsersLocked)
+}
+
+func (la *LocalAuthenticator) lookupUserCopy(username string) (UserRecord, bool) {
+	la.lock.RLock()
+	defer la.lock.RUnlock()
+
+	for _, u := range la.directory.Users {
+		if strings.EqualFold(u.Username, username) {
+			copied := u
+			copied.Groups = slices.Clone(u.Groups)
+			return copied, true
+		}
 	}
-	b, err := base64.StdEncoding.DecodeString(s)
+	return UserRecord{}, false
+}
+
+// reloadIfNeeded refreshes the in-memory directory only when usersFilePath mtime advances.
+func (la *LocalAuthenticator) reloadIfNeeded() error {
+	if la.usersFilePath == "" {
+		return nil
+	}
+
+	la.lock.RLock()
+	lastMod := la.lastModTime
+	la.lock.RUnlock()
+
+	info, err := os.Stat(la.usersFilePath)
 	if err != nil {
-		return nil, fmt.Errorf("base64 decode: %w", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat users file: %w", err)
 	}
-	return b, nil
+	if !info.ModTime().After(lastMod) {
+		return nil
+	}
+
+	la.lock.Lock()
+	defer la.lock.Unlock()
+
+	info, err = os.Stat(la.usersFilePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat users file: %w", err)
+	}
+	if !info.ModTime().After(la.lastModTime) {
+		return nil
+	}
+
+	return la.loadUsersWithRetryLocked()
 }
 
 // HashPassword generates an OWASP-compliant Argon2id hash string for a plaintext password.
@@ -360,44 +339,74 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword checks if a plaintext password matches an encoded Argon2id hash.
 func VerifyPassword(password, encodedHash string) bool {
-	parts := strings.Split(encodedHash, "$")
-	if len(parts) != argonHashPartsCount || parts[1] != "argon2id" {
+	salt, decodedHash, memory, iterations, parallelism, ok := parseArgon2Hash(encodedHash)
+	if !ok {
 		return false
 	}
 
-	var version int
-	var memory uint32
-	var iterations uint32
-	var parallelism uint8
-
-	_, err := fmt.Sscanf(parts[2], "v=%d", &version)
-	if err != nil || version != argon2.Version {
-		return false
-	}
-
-	_, err = fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &parallelism)
-	if err != nil {
-		return false
-	}
-
-	if memory < minArgonMemory || memory > maxArgonMemory ||
-		iterations < minArgonIterations || iterations > maxArgonIterations ||
-		parallelism < minArgonParallelism || parallelism > maxArgonParallelism {
-		return false
-	}
-
-	salt, err := decodeB64(parts[4])
-	if err != nil || len(salt) < minSaltLen || len(salt) > maxSaltLen {
-		return false
-	}
-
-	decodedHash, err := decodeB64(parts[5])
-	if err != nil || len(decodedHash) < minDecodedHashLen || len(decodedHash) > maxDecodedHashLen {
-		return false
-	}
-
-	// #nosec G115 -- Length of decoded hash is explicitly bounded <= 1024 bytes above
+	// #nosec G115 -- Length of decoded hash is explicitly bounded <= 1024 bytes inside parseArgon2Hash
 	calculatedHash := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(decodedHash)))
 
 	return subtle.ConstantTimeCompare(decodedHash, calculatedHash) == 1
+}
+
+func retryFileOp(op func() error) error {
+	var err error
+	delay := fileRetryBaseDelay
+	for attempt := range fileRetryAttempts {
+		if err = op(); err == nil {
+			return nil
+		}
+		if attempt < fileRetryAttempts-1 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+	}
+	return err
+}
+
+func decodeB64(s string) ([]byte, error) {
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("base64 decode: %w", err)
+	}
+	return b, nil
+}
+
+func validArgon2CostParams(memory, iterations uint32, parallelism uint8) bool {
+	return memory >= minArgonMemory && memory <= maxArgonMemory &&
+		iterations >= minArgonIterations && iterations <= maxArgonIterations &&
+		parallelism >= minArgonParallelism && parallelism <= maxArgonParallelism
+}
+
+func parseArgon2Hash(encodedHash string) (salt, decodedHash []byte, memory, iterations uint32, parallelism uint8, ok bool) {
+	parts := strings.Split(encodedHash, "$")
+	if len(parts) != argonHashPartsCount || parts[1] != "argon2id" {
+		return nil, nil, 0, 0, 0, false
+	}
+
+	var version int
+	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
+		return nil, nil, 0, 0, 0, false
+	}
+
+	if _, err := fmt.Sscanf(parts[argonParamsPartIdx], "m=%d,t=%d,p=%d", &memory, &iterations, &parallelism); err != nil ||
+		!validArgon2CostParams(memory, iterations, parallelism) {
+		return nil, nil, 0, 0, 0, false
+	}
+
+	salt, err := decodeB64(parts[argonSaltPartIdx])
+	if err != nil || len(salt) < minSaltLen || len(salt) > maxSaltLen {
+		return nil, nil, 0, 0, 0, false
+	}
+
+	decodedHash, err = decodeB64(parts[argonHashPartIdx])
+	if err != nil || len(decodedHash) < minDecodedHashLen || len(decodedHash) > maxDecodedHashLen {
+		return nil, nil, 0, 0, 0, false
+	}
+
+	return salt, decodedHash, memory, iterations, parallelism, true
 }

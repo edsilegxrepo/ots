@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	redisDefaultPrefix = "io.ots.secret"
-	redisScanCount     = 10
-	redisPingTimeout   = 5 * time.Second
+	redisDefaultPrefix   = "io.ots.secret"
+	redisScanCount       = 10
+	redisPingTimeout     = 5 * time.Second
+	redisLuaTupleWithEnc = 3
 )
 
 type (
@@ -34,6 +35,7 @@ type (
 	}
 )
 
+//nolint:dupword // Lua nested if blocks end with matching "end" terminators
 var luaReadAndDestroy = redis.NewScript(`
 local key = KEYS[1]
 local data = redis.call("GET", key)
@@ -69,8 +71,8 @@ if string.sub(data, 1, 1) == "{" then
             encoding = "raw"
         end
         return { secret, reads_remaining, encoding }
-    end
-end
+    end -- close pcall check
+end -- close JSON check
 
 redis.call("DEL", key)
 return { secret, reads_remaining, encoding }
@@ -124,14 +126,10 @@ func New(storageURL ...string) (storage.Storage, error) {
 
 // Close closes the underlying Redis client connection pool.
 func (s storageRedis) Close() error {
-	return s.conn.Close()
-}
-
-// Ping verifies live Redis connectivity for readiness/health checks.
-func (s storageRedis) Ping() error {
-	ctx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
-	defer cancel()
-	return s.conn.Ping(ctx).Err()
+	if err := s.conn.Close(); err != nil {
+		return fmt.Errorf("closing redis client: %w", err)
+	}
+	return nil
 }
 
 func (s storageRedis) Count() (n int64, err error) {
@@ -155,14 +153,16 @@ func (s storageRedis) Count() (n int64, err error) {
 }
 
 func (s storageRedis) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
-	if payload == nil {
-		payload = []byte{}
+	payloadBytes := payload
+	if payloadBytes == nil {
+		//nolint:revive // Non-nil empty slice required so JSON encodes "" instead of null
+		payloadBytes = make([]byte, 0)
 	}
 	reads = storage.NormalizeReads(reads)
 	id := storage.GenerateUUID()
 	// #nosec G117 -- Storage engine payload serialization for encrypted zero-knowledge blob persistence
 	data, err := json.Marshal(redisPayload{
-		Payload:        payload,
+		Payload:        payloadBytes,
 		ReadsRemaining: reads,
 	})
 	if err != nil {
@@ -177,59 +177,14 @@ func (s storageRedis) Create(payload []byte, expireIn time.Duration, reads int) 
 	return id, nil
 }
 
-func decodeLuaString(v any) string {
-	switch s := v.(type) {
-	case string:
-		return s
-	case []byte:
-		return string(s)
-	default:
-		return ""
+// Ping verifies live Redis connectivity for readiness/health checks.
+func (s storageRedis) Ping() error {
+	ctx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
+	defer cancel()
+	if err := s.conn.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("pinging redis server: %w", err)
 	}
-}
-
-func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
-	res, err := luaReadAndDestroy.Run(context.Background(), s.conn, []string{s.redisKey(id)}).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, 0, storage.ErrSecretNotFound
-		}
-		return nil, 0, fmt.Errorf("getting and updating redis key: %w", err)
-	}
-
-	arr, ok := res.([]any)
-	if !ok || len(arr) < 2 {
-		return nil, 0, storage.ErrSecretNotFound
-	}
-
-	rawSecret := decodeLuaString(arr[0])
-	encoding := "raw"
-	if len(arr) >= 3 {
-		encoding = decodeLuaString(arr[2])
-	}
-
-	var secBytes []byte
-	if encoding == "b64" {
-		secBytes, err = base64.StdEncoding.DecodeString(rawSecret)
-		if err != nil {
-			return nil, 0, fmt.Errorf("decoding redis payload: %w", err)
-		}
-	} else {
-		secBytes = []byte(rawSecret)
-	}
-
-	readsRem, _ := arr[1].(int64)
-
-	return secBytes, int(readsRem), nil
-}
-
-func (storageRedis) redisKey(id string) string {
-	prefix := redisDefaultPrefix
-	if prfx := os.Getenv("REDIS_KEY"); prfx != "" {
-		prefix = prfx
-	}
-
-	return strings.Join([]string{prefix, id}, ":")
+	return nil
 }
 
 // Purge immediately and atomically destroys a stored secret entry in Redis
@@ -262,4 +217,59 @@ func (s storageRedis) Purge(id string) ([]byte, error) {
 	}
 
 	return []byte(rawStr), nil
+}
+
+func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
+	res, err := luaReadAndDestroy.Run(context.Background(), s.conn, []string{s.redisKey(id)}).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, 0, storage.ErrSecretNotFound
+		}
+		return nil, 0, fmt.Errorf("getting and updating redis key: %w", err)
+	}
+
+	arr, ok := res.([]any)
+	if !ok || len(arr) < 2 {
+		return nil, 0, storage.ErrSecretNotFound
+	}
+
+	rawSecret := decodeLuaString(arr[0])
+	encoding := "raw"
+	if len(arr) >= redisLuaTupleWithEnc {
+		encoding = decodeLuaString(arr[2])
+	}
+
+	var secBytes []byte
+	if encoding == "b64" {
+		secBytes, err = base64.StdEncoding.DecodeString(rawSecret)
+		if err != nil {
+			return nil, 0, fmt.Errorf("decoding redis payload: %w", err)
+		}
+	} else {
+		secBytes = []byte(rawSecret)
+	}
+
+	readsRem, _ := arr[1].(int64)
+
+	return secBytes, int(readsRem), nil
+}
+
+func (storageRedis) redisKey(id string) string {
+	prefix := redisDefaultPrefix
+	if prfx := os.Getenv("REDIS_KEY"); prfx != "" {
+		prefix = prfx
+	}
+
+	return strings.Join([]string{prefix, id}, ":")
+}
+
+func decodeLuaString(v any) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case []byte:
+		return string(s)
+	default:
+		return ""
+	}
 }

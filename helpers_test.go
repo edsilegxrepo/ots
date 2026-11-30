@@ -69,7 +69,7 @@ func TestFSStack(t *testing.T) {
 
 	// Read non-existent file
 	_, err = stack.ReadFile("missing.txt")
-	assert.ErrorIs(t, err, fs.ErrNotExist)
+	require.ErrorIs(t, err, fs.ErrNotExist)
 
 	// Open file1
 	f1, err := stack.Open("file1.txt")

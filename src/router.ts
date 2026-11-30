@@ -1,4 +1,4 @@
-import { createMemoryHistory, createRouter } from "vue-router";
+import { createMemoryHistory, createRouter, type RouteLocationNormalized } from "vue-router";
 
 import AppCreate from "./components/create.vue";
 import AppDisplayURL from "./components/display-url.vue";
@@ -15,8 +15,8 @@ const routes = [
     component: AppDisplayURL,
     name: "display-secret-url",
     path: "/display-secret-url",
-    props: (route) => ({
-      expiresAt: route.query.expiresAt ? new Date(route.query.expiresAt) : null,
+    props: (route: RouteLocationNormalized) => ({
+      expiresAt: typeof route.query.expiresAt === "string" ? new Date(route.query.expiresAt) : null,
       secretId: route.query.secretId,
       securePassword: route.query.securePassword,
     }),
@@ -30,7 +30,7 @@ const routes = [
     component: AppSecretDisplay,
     name: "secret",
     path: "/secret",
-    props: (route) => ({
+    props: (route: RouteLocationNormalized) => ({
       secretId: route.query.secretId,
       securePassword: route.query.securePassword,
     }),

@@ -124,83 +124,83 @@
 </template>
 
 <script lang="ts">
-import { defineComponent } from "vue";
+import { defineComponent } from 'vue'
 
 export default defineComponent({
-	computed: {
-		appIcon(): string | null {
-			const appIcon = this.customize?.appIcon || null;
-			const darkIcon = this.customize?.appIconDark || appIcon;
-			const resolvedTheme =
-				this.theme === "auto"
-					? typeof window.getTheme === "function"
-						? window.getTheme()
-						: "light"
-					: this.theme;
+  computed: {
+    appIcon(): string | null {
+      const appIcon = this.customize?.appIcon || null
+      const darkIcon = this.customize?.appIconDark || appIcon
+      const resolvedTheme =
+				this.theme === 'auto'
+				  ? typeof window.getTheme === 'function'
+				    ? window.getTheme()
+				    : 'light'
+				  : this.theme
 
-			return resolvedTheme === "dark" ? darkIcon : appIcon;
-		},
+      return resolvedTheme === 'dark' ? darkIcon : appIcon
+    },
 
-		availableLocales(): string[] {
-			const locales = (this.$i18n as any)?.availableLocales;
-			return Array.isArray(locales) ? locales : [];
-		},
-	},
+    availableLocales(): string[] {
+      const locales = (this.$i18n as any)?.availableLocales
+      return Array.isArray(locales) ? locales : []
+    },
+  },
 
-	data() {
-		return {
-			intTheme: "",
-			isNavCollapsed: true,
-			selectedLocale: ((this.$i18n as any)?.locale as string) || "en",
-		};
-	},
+  data() {
+    return {
+      intTheme: '',
+      isNavCollapsed: true,
+      selectedLocale: ((this.$i18n as any)?.locale as string) || 'en',
+    }
+  },
 
-	emits: ["navigate", "update:theme", "show-explanation"],
+  emits: ['navigate', 'update:theme', 'show-explanation'],
 
-	methods: {
-		changeLocale(): void {
-			if (this.$i18n) {
-				(this.$i18n as any).locale = this.selectedLocale;
-			}
-			document.cookie = `lang=${encodeURIComponent(this.selectedLocale)}; path=/; max-age=31536000; SameSite=Lax`;
-		},
-	},
+  methods: {
+    changeLocale(): void {
+      if (this.$i18n) {
+        (this.$i18n as any).locale = this.selectedLocale
+      }
+      document.cookie = `lang=${encodeURIComponent(this.selectedLocale)}; path=/; max-age=31536000; SameSite=Lax`
+    },
+  },
 
-	mounted(): void {
-		this.intTheme = this.theme;
-	},
+  mounted(): void {
+    this.intTheme = this.theme
+  },
 
-	name: "AppNavbar",
+  name: 'AppNavbar',
 
-	props: {
-		customize: {
-			default: () => window.OTSCustomize || {},
-			required: false,
-			type: Object,
-		},
+  props: {
+    customize: {
+      default: () => window.OTSCustomize || {},
+      required: false,
+      type: Object,
+    },
 
-		theme: {
-			required: true,
-			type: String,
-		},
-	},
+    theme: {
+      required: true,
+      type: String,
+    },
+  },
 
-	watch: {
-		intTheme(to: string, from: string): void {
-			if (to === from) {
-				return;
-			}
+  watch: {
+    intTheme(to: string, from: string): void {
+      if (to === from) {
+        return
+      }
 
-			this.$emit("update:theme", to);
-		},
+      this.$emit('update:theme', to)
+    },
 
-		theme(to: string, from: string): void {
-			if (to === from) {
-				return;
-			}
+    theme(to: string, from: string): void {
+      if (to === from) {
+        return
+      }
 
-			this.intTheme = to;
-		},
-	},
-});
+      this.intTheme = to
+    },
+  },
+})
 </script>

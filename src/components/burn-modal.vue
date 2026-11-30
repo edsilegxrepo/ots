@@ -37,11 +37,16 @@
           <div class="mb-3">
             <i class="fas fa-triangle-exclamation fa-3x text-danger opacity-75" />
           </div>
-          <h5 class="fw-bold mb-2">Permanently Destroy Secret?</h5>
+          <h5 class="fw-bold mb-2">
+            Permanently Destroy Secret?
+          </h5>
           <p class="text-secondary mb-2">
             Secret ID: <code class="bg-body-tertiary px-2 py-1 rounded border text-danger-emphasis font-monospace">{{ secretId ? secretId.substring(0, 8) : 'payload' }}</code>
           </p>
-          <p v-if="readsRemaining !== undefined && readsRemaining > 0" class="text-secondary small mb-2">
+          <p
+            v-if="readsRemaining !== undefined && readsRemaining > 0"
+            class="text-secondary small mb-2"
+          >
             This secret has <strong>{{ readsRemaining }} allowed view(s) remaining</strong>.
           </p>
           <p class="small text-danger-emphasis bg-danger-subtle p-2 rounded border border-danger-subtle mb-0">
@@ -74,30 +79,33 @@
 </template>
 
 <script lang="ts">
-import { defineComponent } from "vue";
+import { defineComponent } from 'vue'
 
 export default defineComponent({
-	name: "AppBurnModal",
+  emits: ['close', 'confirm'],
 
-	props: {
-		isBurning: {
-			default: false,
-			type: Boolean,
-		},
-		readsRemaining: {
-			default: undefined,
-			type: Number,
-		},
-		secretId: {
-			default: "",
-			type: String,
-		},
-		show: {
-			default: false,
-			type: Boolean,
-		},
-	},
+  name: 'AppBurnModal',
 
-	emits: ["close", "confirm"],
-});
+  props: {
+    isBurning: {
+      default: false,
+      type: Boolean,
+    },
+
+    readsRemaining: {
+      default: undefined,
+      type: Number,
+    },
+
+    secretId: {
+      default: '',
+      type: String,
+    },
+
+    show: {
+      default: false,
+      type: Boolean,
+    },
+  },
+})
 </script>

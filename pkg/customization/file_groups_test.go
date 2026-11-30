@@ -117,7 +117,7 @@ func TestLoadCustomFileGroups(t *testing.T) {
 		"@3d": [".stl", "obj"]
 	}`)
 
-	if err := os.WriteFile(jsonPath, content, 0o644); err != nil {
+	if err := os.WriteFile(jsonPath, content, 0o600); err != nil {
 		t.Fatalf("failed to write temp file: %v", err)
 	}
 

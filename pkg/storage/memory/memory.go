@@ -47,25 +47,6 @@ func (s *storageMem) Close() error {
 	return nil
 }
 
-// StorageBytes returns the sum of live non-expired payload bytes stored in memory.
-func (s *storageMem) StorageBytes() (int64, error) {
-	s.RLock()
-	defer s.RUnlock()
-
-	var total int64
-	for _, entry := range s.store {
-		if !entry.hasExpired() {
-			total += int64(len(entry.Payload))
-		}
-	}
-	return total, nil
-}
-
-// Ping verifies in-memory storage readiness.
-func (*storageMem) Ping() error {
-	return nil
-}
-
 func (s *storageMem) Count() (int64, error) {
 	s.RLock()
 	defer s.RUnlock()
@@ -94,6 +75,11 @@ func (s *storageMem) Create(payload []byte, expireIn time.Duration, reads int) (
 	}
 
 	return id, nil
+}
+
+// Ping verifies in-memory storage readiness.
+func (*storageMem) Ping() error {
+	return nil
 }
 
 // Purge immediately destroys a stored secret entry in memory
@@ -138,6 +124,20 @@ func (s *storageMem) ReadAndDestroy(id string) ([]byte, int, error) {
 	}
 
 	return secret.Payload, secret.ReadsRemaining, nil
+}
+
+// StorageBytes returns the sum of live non-expired payload bytes stored in memory.
+func (s *storageMem) StorageBytes() (int64, error) {
+	s.RLock()
+	defer s.RUnlock()
+
+	var total int64
+	for _, entry := range s.store {
+		if !entry.hasExpired() {
+			total += int64(len(entry.Payload))
+		}
+	}
+	return total, nil
 }
 
 func (s *storageMem) pruneStore() {

@@ -38,6 +38,6 @@ func genpassRunE(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("generating password: %w", err)
 	}
 
-	fmt.Println(pass)
+	_, _ = fmt.Fprintln(cmd.OutOrStdout(), pass)
 	return nil
 }

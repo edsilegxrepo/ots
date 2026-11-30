@@ -8,10 +8,10 @@ import (
 )
 
 func TestOTSMetaSerializationAndDeserialization(t *testing.T) {
-	passphrase := "MySecurePass123"
+	passphrase := "MySecurePass123" //#nosec:G101 // Test dummy passphrase
 
 	// 1. Plain Secret (no attachments)
-	plain := Secret{Secret: "Simple text secret"}
+	plain := Secret{Secret: "Simple text secret"} //#nosec:G101 // Test dummy payload
 	encPlain, err := plain.serialize(passphrase)
 	require.NoError(t, err)
 	assert.NotEmpty(t, encPlain)
@@ -47,7 +47,7 @@ func TestOTSMetaSerializationAndDeserialization(t *testing.T) {
 	// 3. Wrong Passphrase Decryption Error
 	var decWrongPass Secret
 	err = decWrongPass.read(encFiles, "WrongPassphrase")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decrypting data")
 
 	// 4. Corrupted Attachment Base64 Error
@@ -58,14 +58,14 @@ func TestOTSMetaSerializationAndDeserialization(t *testing.T) {
 
 	var decCorrupted Secret
 	err = decCorrupted.read(corruptedJSON, "") // unencrypted call with bad base64
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decoding attachment 0")
 
 	// 5. Malformed OTSMeta JSON Error
 	malformedJSON := []byte(`OTSMeta{invalid_json_here}`)
 	var decMalformed Secret
 	err = decMalformed.read(malformedJSON, "")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decoding JSON payload")
 
 	// 6. Sender Message & Format Sync (compatible with src/ots-meta.js)

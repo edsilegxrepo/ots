@@ -1,3 +1,4 @@
+// Package main provides the i18n translation verification and JS bundle generation utility.
 package main
 
 import (
@@ -40,24 +41,26 @@ var (
 	version = "dev"
 )
 
-func parseFlags() {
-	flag.BoolVar(&cfg.AutoTranslate, "auto-translate", getEnvOrDefaultBool("AUTO_TRANSLATE", false), "Enable auto-translation through DeepL")
-	flag.StringVar(&cfg.DeeplAPIEndpoint, "deepl-api-endpoint", getEnvOrDefault("DEEPL_API_ENDPOINT", "https://api-free.deepl.com/v2/translate"), "DeepL API endpoint")
-	flag.StringVar(&cfg.DeeplAPIKey, "deepl-api-key", getEnvOrDefault("DEEPL_API_KEY", ""), "API key for DeepL")
-	flag.StringVar(&cfg.IssueFile, "issue-file", getEnvOrDefault("ISSUE_FILE", "translate-issue.md"), "Where to create translate issue")
-	flag.StringVar(&cfg.OutputFile, "output-file", getEnvOrDefault("OUTPUT_FILE", "src/langs/langs.js"), "Where to put rendered translations")
-	flag.StringVar(&cfg.OutputFile, "o", getEnvOrDefault("OUTPUT_FILE", "src/langs/langs.js"), "Where to put rendered translations (shorthand)")
-	flag.StringVar(&cfg.Template, "template", getEnvOrDefault("TEMPLATE", "src/langs/langs.tpl.js"), "Template JS file")
-	flag.StringVar(&cfg.TranslationFile, "translation-file", getEnvOrDefault("TRANSLATION_FILE", "i18n.yaml"), "File for translations")
-	flag.StringVar(&cfg.TranslationFile, "t", getEnvOrDefault("TRANSLATION_FILE", "i18n.yaml"), "File for translations (shorthand)")
-	flag.StringVar(&cfg.LogLevel, "log-level", getEnvOrDefault("LOG_LEVEL", "info"), "Log level")
-	flag.BoolVar(&cfg.Verify, "verify", getEnvOrDefaultBool("VERIFY", true), "Run verification against translation file")
-	flag.BoolVar(&cfg.VersionAndExit, "version", false, "Prints version information and exits")
-	flag.BoolVar(&cfg.WriteIssueFile, "write-issue-file", getEnvOrDefaultBool("WRITE_ISSUE_FILE", false), "Generates issue body for missing translations")
+func parseFlags(args []string) error {
+	fs := flag.NewFlagSet("translate", flag.ContinueOnError)
+	fs.BoolVar(&cfg.AutoTranslate, "auto-translate", getEnvOrDefaultBool("AUTO_TRANSLATE", false), "Enable auto-translation through DeepL")
+	fs.StringVar(&cfg.DeeplAPIEndpoint, "deepl-api-endpoint", getEnvOrDefault("DEEPL_API_ENDPOINT", "https://api-free.deepl.com/v2/translate"), "DeepL API endpoint")
+	fs.StringVar(&cfg.DeeplAPIKey, "deepl-api-key", getEnvOrDefault("DEEPL_API_KEY", ""), "API key for DeepL")
+	fs.StringVar(&cfg.IssueFile, "issue-file", getEnvOrDefault("ISSUE_FILE", "translate-issue.md"), "Where to create translate issue")
+	fs.StringVar(&cfg.OutputFile, "output-file", getEnvOrDefault("OUTPUT_FILE", "src/langs/langs.js"), "Where to put rendered translations")
+	fs.StringVar(&cfg.OutputFile, "o", getEnvOrDefault("OUTPUT_FILE", "src/langs/langs.js"), "Where to put rendered translations (shorthand)")
+	fs.StringVar(&cfg.Template, "template", getEnvOrDefault("TEMPLATE", "src/langs/langs.tpl.js"), "Template JS file")
+	fs.StringVar(&cfg.TranslationFile, "translation-file", getEnvOrDefault("TRANSLATION_FILE", "i18n.yaml"), "File for translations")
+	fs.StringVar(&cfg.TranslationFile, "t", getEnvOrDefault("TRANSLATION_FILE", "i18n.yaml"), "File for translations (shorthand)")
+	fs.StringVar(&cfg.LogLevel, "log-level", getEnvOrDefault("LOG_LEVEL", "info"), "Log level")
+	fs.BoolVar(&cfg.Verify, "verify", getEnvOrDefaultBool("VERIFY", true), "Run verification against translation file")
+	fs.BoolVar(&cfg.VersionAndExit, "version", false, "Prints version information and exits")
+	fs.BoolVar(&cfg.WriteIssueFile, "write-issue-file", getEnvOrDefaultBool("WRITE_ISSUE_FILE", false), "Generates issue body for missing translations")
 
-	if !flag.Parsed() {
-		flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("parsing flags: %w", err)
 	}
+	return nil
 }
 
 func getEnvOrDefault(key, fallback string) string {
@@ -77,7 +80,9 @@ func getEnvOrDefaultBool(key string, fallback bool) bool {
 }
 
 func initApp() error {
-	parseFlags()
+	if err := parseFlags(os.Args[1:]); err != nil {
+		return err
+	}
 
 	l, err := logrus.ParseLevel(cfg.LogLevel)
 	if err != nil {
@@ -86,6 +91,27 @@ func initApp() error {
 	logrus.SetLevel(l)
 
 	return nil
+}
+
+func buildCompleteRenderTF(tf translationFile) translationFile {
+	// Omit incomplete (<100%) translations from JS output while preserving all languages in i18n.yaml
+	renderTF := translationFile{
+		Reference:    tf.Reference,
+		Translations: make(map[string]*translationMapping, len(tf.Translations)+1),
+	}
+	for lang, tm := range tf.Translations {
+		missing, extra, wrongType := tm.Translations.GetErrorKeys(tf.Reference.Translations)
+		if len(missing) == 0 && len(extra) == 0 && len(wrongType) == 0 {
+			renderTF.Translations[lang] = tm
+		} else {
+			logrus.WithFields(logrus.Fields{
+				"lang":    lang,
+				"missing": len(missing),
+			}).Warn("omitting incomplete (<100%) translation from rendered JS")
+		}
+	}
+	renderTF.Translations[tf.Reference.LanguageKey] = &tf.Reference
+	return renderTF
 }
 
 func main() {
@@ -141,25 +167,7 @@ func main() {
 
 	logrus.Info("updating JS embedded translations...")
 
-	// Omit incomplete (<100%) translations from JS output while preserving all languages in i18n.yaml
-	renderTF := translationFile{
-		Reference:    tf.Reference,
-		Translations: make(map[string]*translationMapping, len(tf.Translations)+1),
-	}
-	for lang, tm := range tf.Translations {
-		missing, extra, wrongType := tm.Translations.GetErrorKeys(tf.Reference.Translations)
-		if len(missing) == 0 && len(extra) == 0 && len(wrongType) == 0 {
-			renderTF.Translations[lang] = tm
-		} else {
-			logrus.WithFields(logrus.Fields{
-				"lang":    lang,
-				"missing": len(missing),
-			}).Warn("omitting incomplete (<100%) translation from rendered JS")
-		}
-	}
-	renderTF.Translations[tf.Reference.LanguageKey] = &tf.Reference
-
-	if err = renderJSFile(renderTF); err != nil {
+	if err = renderJSFile(buildCompleteRenderTF(tf)); err != nil {
 		logrus.WithError(err).Fatal("rendering JS output")
 	}
 }
@@ -319,11 +327,15 @@ func renderJSFile(tf translationFile) error {
 	}
 
 	if err = tpl.Execute(f, tf); err != nil {
-		f.Close() //nolint:errcheck,gosec // Short-lived fd-leak
+		if closeErr := f.Close(); closeErr != nil {
+			logrus.WithError(closeErr).Warn("closing temp js output file")
+		}
 		return fmt.Errorf("rendering js template: %w", err)
 	}
 
-	f.Close() //nolint:errcheck,gosec // Short-lived fd-leak
+	if err = f.Close(); err != nil {
+		return fmt.Errorf("closing temp js output file: %w", err)
+	}
 
 	if err = os.Rename(cfg.OutputFile+".tmp", cfg.OutputFile); err != nil {
 		return fmt.Errorf("moving file in place: %w", err)
@@ -342,11 +354,15 @@ func saveTranslationFile(tf translationFile) error {
 	encoder.SetIndent(2)
 
 	if err = encoder.Encode(tf); err != nil {
-		f.Close() //nolint:errcheck,gosec // Short-lived fd-leak
+		if closeErr := f.Close(); closeErr != nil {
+			logrus.WithError(closeErr).Warn("closing temp translation file")
+		}
 		return fmt.Errorf("encoding translation file: %w", err)
 	}
 
-	f.Close() //nolint:errcheck,gosec // Short-lived fd-leak
+	if err = f.Close(); err != nil {
+		return fmt.Errorf("closing temp translation file: %w", err)
+	}
 
 	if err = os.Rename(cfg.TranslationFile+".tmp", cfg.TranslationFile); err != nil {
 		return fmt.Errorf("moving file in place: %w", err)

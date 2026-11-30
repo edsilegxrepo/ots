@@ -91,11 +91,11 @@ func checkDirWritable(dir string) error {
 func fetchRunE(cmd *cobra.Command, args []string) error {
 	cmd.SilenceUsage = true
 
-	if httpClient, err := constructHTTPClient(cmd); err != nil {
+	httpClient, err := constructHTTPClient(cmd)
+	if err != nil {
 		return fmt.Errorf("constructing HTTP client: %w", err)
-	} else {
-		client.HTTPClient = httpClient
 	}
+	client.HTTPClient = httpClient
 
 	fileDir, err := cmd.Flags().GetString("file-dir")
 	if err != nil {

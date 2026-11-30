@@ -2,7 +2,7 @@
 
 **Document Version:** 1.0.0  
 **Target Audience:** Security Engineers, Compliance Officers, System Administrators, SIEM Operators  
-**Status:** Approved Architectural Specification  
+**Status:** Proposed / Deferred Design Blueprint *(Not yet implemented in v1.50.x; structured server logging currently uses `--log-file-path` & `--log-format` in `main.go`. Future implementation should emit an `ots_audit_events_dropped_total` metric, support fail-closed mode, drain cleanly on shutdown, and cover `secret_burned`, `auth_success`, and `authz_denied`.)*  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -127,7 +127,7 @@ Every audit event is emitted on a single line as a JSON object matching the sche
     "type": "create",
     "http_method": "POST",
     "path": "/api/create",
-    "status_code": 200,
+    "status_code": 201,
     "duration_ms": 12.4
   }
 }
@@ -141,7 +141,7 @@ Every audit event is emitted on a single line as a JSON object matching the sche
 Emitted when a secret is successfully encrypted and stored.
 
 ```json
-{"timestamp":"2026-08-11T21:45:00.123Z","event_id":"evt_8f1a2b3c","event_type":"secret_created","actor":{"ip":"10.0.1.42","user":"alice@example.com","groups":["DevOps"],"auth_provider":"forwardauth","user_agent":"ots-cli/1.50.1"},"resource":{"secret_id_prefix":"4f8a...","redis_key_hash":"a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e","storage_backend":"redis","payload_size_bytes":2048,"expiry_seconds":3600,"has_attachment":true},"access":{"type":"create","http_method":"POST","path":"/api/create","status_code":200,"duration_ms":8.1}}
+{"timestamp":"2026-08-11T21:45:00.123Z","event_id":"evt_8f1a2b3c","event_type":"secret_created","actor":{"ip":"10.0.1.42","user":"alice@example.com","groups":["DevOps"],"auth_provider":"forwardauth","user_agent":"ots-cli/1.50.1"},"resource":{"secret_id_prefix":"4f8a...","redis_key_hash":"a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e","storage_backend":"redis","payload_size_bytes":2048,"expiry_seconds":3600,"has_attachment":true},"access":{"type":"create","http_method":"POST","path":"/api/create","status_code":201,"duration_ms":8.1}}
 ```
 
 ### Event 2: Secret Accessed & Burned (`secret_accessed`)
@@ -205,6 +205,7 @@ filter {
     target => "@timestamp"
   }
 }
+```
 
 ---
 

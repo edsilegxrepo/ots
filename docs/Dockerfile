@@ -30,7 +30,7 @@ LABEL org.opencontainers.image.authors='Knut Ahlers <knut@ahlers.me>' \
     org.opencontainers.image.source='https://github.com/<repo>/ots' \
     org.opencontainers.image.licenses='Apache-2.0'
 
-COPY --from=builder /src/ots/ots /usr/local/bin/ots
+COPY --from=builder /src/ots/testfiles/bin/ots /usr/local/bin/ots
 
 EXPOSE 3000
 

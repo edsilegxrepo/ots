@@ -30,7 +30,7 @@ appTitle: "Custom OTS Title"
 acceptedFileTypes: "@images, .pdf"
 disableSearchIndex: false
 `)
-	require.NoError(t, os.WriteFile(custPath, yamlContent, 0o644))
+	require.NoError(t, os.WriteFile(custPath, yamlContent, 0o600))
 
 	c2, err := Load(custPath)
 	require.NoError(t, err)

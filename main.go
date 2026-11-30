@@ -48,19 +48,20 @@ import (
 )
 
 const (
-	scriptNonceSize    = 32
-	defaultLogFileMode = 0o644
-	serverHeaderTimeout = 5 * time.Second
-	serverIOTimeout     = 2 * time.Minute
-	serverIdleTimeout   = 120 * time.Second
-	serverShutdownGrace = 10 * time.Second
-	maxHTTPHeaderBytes  = 1 << 20 // 1 MiB
-	ExitSuccess         = 0
-	ExitConfigError     = 2
-	ExitNetworkError    = 3
-	ExitStorageError    = 4
-	ExitAuthError       = 5
-	ExitFileIOError     = 6
+	scriptNonceSize        = 32
+	defaultLogFileMode     = 0o644
+	defaultSecretExpirySec = 86400
+	serverHeaderTimeout    = 5 * time.Second
+	serverIOTimeout        = 2 * time.Minute
+	serverIdleTimeout      = 120 * time.Second
+	serverShutdownGrace    = 10 * time.Second
+	maxHTTPHeaderBytes     = 1 << 20 // 1 MiB
+	ExitSuccess            = 0
+	ExitConfigError        = 2
+	ExitNetworkError       = 3
+	ExitStorageError       = 4
+	ExitAuthError          = 5
+	ExitFileIOError        = 6
 )
 
 type serverConfig struct {
@@ -98,6 +99,8 @@ var (
 	indexTpl          *template.Template
 
 	version = "dev"
+
+	errFileIO = errors.New("file I/O error")
 )
 
 //go:embed frontend/*
@@ -136,24 +139,28 @@ func hardenListener(listen string, enableTLS bool) string {
 	return listen
 }
 
-func parseFlags() {
-	flag.StringVar(&cfg.Customize, "customize", getEnvOrDefault("CUSTOMIZE", ""), "Customize-File to load")
-	flag.StringVar(&cfg.Listen, "listen", getEnvOrDefault("LISTEN", ":3000"), "IP/Port to listen on")
-	flag.BoolVar(&cfg.LogRequests, "log-requests", getEnvOrDefaultBool("LOG_REQUESTS", true), "Enable request logging")
-	flag.StringVar(&cfg.LogLevel, "log-level", getEnvOrDefault("LOG_LEVEL", "info"), "Set log level")
-	flag.StringVar(&cfg.LogFilePath, "log-file-path", getEnvOrDefault("LOG_FILE_PATH", ""), "Path to file for appending log output")
-	flag.StringVar(&cfg.LogFormat, "log-format", getEnvOrDefault("LOG_FORMAT", "text"), "Set log output format")
-	flag.Int64Var(&cfg.SecretExpiry, "secret-expiry", getEnvOrDefaultInt64("SECRET_EXPIRY", 86400), "Maximum expiry in seconds")
-	flag.StringVar(&cfg.StorageType, "storage-type", getEnvOrDefault("STORAGE_TYPE", "mem"), "Storage engine type")
-	flag.BoolVar(&cfg.VersionAndExit, "version", false, "Print version information and exit")
-	flag.BoolVar(&cfg.EnableTLS, "enable-tls", getEnvOrDefaultBool("ENABLE_TLS", false), "Enable HTTPS/TLS")
-	flag.StringVar(&cfg.CertFile, "cert-file", getEnvOrDefault("CERT_FILE", ""), "Path to TLS cert")
-	flag.StringVar(&cfg.KeyFile, "key-file", getEnvOrDefault("KEY_FILE", ""), "Path to TLS key")
-	flag.StringVar(&cfg.IAMConfigFile, "iam-config", getEnvOrDefault("IAM_CONFIG", ""), "Path to IAM config file")
+func parseFlags() error {
+	flagSet := flag.NewFlagSet("ots", flag.ContinueOnError)
+	flagSet.StringVar(&cfg.Customize, "customize", getEnvOrDefault("CUSTOMIZE", ""), "Customize-File to load")
+	flagSet.StringVar(&cfg.Listen, "listen", getEnvOrDefault("LISTEN", ":3000"), "IP/Port to listen on")
+	flagSet.BoolVar(&cfg.LogRequests, "log-requests", getEnvOrDefaultBool("LOG_REQUESTS", true), "Enable request logging")
+	flagSet.StringVar(&cfg.LogLevel, "log-level", getEnvOrDefault("LOG_LEVEL", "info"), "Set log level")
+	flagSet.StringVar(&cfg.LogFilePath, "log-file-path", getEnvOrDefault("LOG_FILE_PATH", ""), "Path to file for appending log output")
+	flagSet.StringVar(&cfg.LogFormat, "log-format", getEnvOrDefault("LOG_FORMAT", "text"), "Set log output format")
+	flagSet.Int64Var(&cfg.SecretExpiry, "secret-expiry", getEnvOrDefaultInt64("SECRET_EXPIRY", defaultSecretExpirySec), "Maximum expiry in seconds")
+	flagSet.StringVar(&cfg.StorageType, "storage-type", getEnvOrDefault("STORAGE_TYPE", "mem"), "Storage engine type")
+	flagSet.BoolVar(&cfg.VersionAndExit, "version", false, "Print version information and exit")
+	flagSet.BoolVar(&cfg.EnableTLS, "enable-tls", getEnvOrDefaultBool("ENABLE_TLS", false), "Enable HTTPS/TLS")
+	flagSet.StringVar(&cfg.CertFile, "cert-file", getEnvOrDefault("CERT_FILE", ""), "Path to TLS cert")
+	flagSet.StringVar(&cfg.KeyFile, "key-file", getEnvOrDefault("KEY_FILE", ""), "Path to TLS key")
+	flagSet.StringVar(&cfg.IAMConfigFile, "iam-config", getEnvOrDefault("IAM_CONFIG", ""), "Path to IAM config file")
 
 	if !flag.Parsed() {
-		flag.Parse()
+		if err := flagSet.Parse(os.Args[1:]); err != nil {
+			return fmt.Errorf("parsing flags: %w", err)
+		}
 	}
+	return nil
 }
 
 func getEnvOrDefault(key, fallback string) string {
@@ -182,7 +189,9 @@ func getEnvOrDefaultInt64(key string, fallback int64) int64 {
 }
 
 func initApp() (*os.File, error) {
-	parseFlags()
+	if err := parseFlags(); err != nil {
+		return nil, err
+	}
 
 	l, err := logrus.ParseLevel(cfg.LogLevel)
 	if err != nil {
@@ -250,7 +259,17 @@ func initApp() (*os.File, error) {
 	return logFile, nil
 }
 
-var errFileIO = errors.New("file I/O error")
+func loadIndexTemplate() (*template.Template, error) {
+	source, err := assets.ReadFile("index.html")
+	if err != nil {
+		return nil, fmt.Errorf("reading index.html template: %w", err)
+	}
+	tpl, err := template.New("index.html").Funcs(tplFuncs).Parse(string(source))
+	if err != nil {
+		return nil, fmt.Errorf("parsing index.html template: %w", err)
+	}
+	return tpl, nil
+}
 
 func run() int {
 	logFile, err := initApp()
@@ -262,12 +281,7 @@ func run() int {
 		return ExitConfigError
 	}
 	if logFile != nil {
-		defer func() {
-			logrus.SetOutput(os.Stderr)
-			if closeErr := logFile.Close(); closeErr != nil {
-				logrus.WithError(closeErr).Error("closing log file")
-			}
-		}()
+		defer closeLogFile(logFile)
 	}
 
 	if overlayRootHandle != nil {
@@ -287,22 +301,25 @@ func run() int {
 		return ExitConfigError
 	}
 
-	// Initialize metrics collector
+	indexTpl, err = loadIndexTemplate()
+	if err != nil {
+		logrus.WithError(err).Error("loading index.html Go template")
+		return ExitConfigError
+	}
+
+	return startAndServe()
+}
+
+func closeLogFile(logFile *os.File) {
+	logrus.SetOutput(os.Stderr)
+	if closeErr := logFile.Close(); closeErr != nil {
+		logrus.WithError(closeErr).Error("closing log file")
+	}
+}
+
+func startAndServe() int {
 	collector := metrics.New()
 
-	// Initialize index template in order not to parse it multiple times
-	source, err := assets.ReadFile("index.html")
-	if err != nil {
-		logrus.WithError(err).Error("frontend folder should contain index.html Go template")
-		return ExitConfigError
-	}
-	indexTpl, err = template.New("index.html").Funcs(tplFuncs).Parse(string(source))
-	if err != nil {
-		logrus.WithError(err).Error("parsing index.html Go template")
-		return ExitConfigError
-	}
-
-	// Initialize storage
 	store, err := getStorageByType(cfg.StorageType)
 	if err != nil {
 		logrus.WithError(err).Error("initializing storage")
@@ -337,7 +354,6 @@ func run() int {
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
-	// Start periodic stored metrics update tracked by WaitGroup for clean shutdown
 	var bgWG sync.WaitGroup
 	bgWG.Go(func() {
 		ticker := time.NewTicker(time.Minute)
@@ -357,6 +373,10 @@ func run() int {
 		bgWG.Wait()
 	}()
 
+	return serveAndShutdown(rootCtx, server, stopSignals)
+}
+
+func serveAndShutdown(rootCtx context.Context, server *http.Server, stopSignals context.CancelFunc) int {
 	serveErrCh := make(chan error, 1)
 	go func() {
 		logrus.WithFields(logrus.Fields{
@@ -387,7 +407,7 @@ func run() int {
 		logrus.Info("Shutting down server gracefully...")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownGrace)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(rootCtx), serverShutdownGrace)
 	defer cancel()
 
 	if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
@@ -416,6 +436,106 @@ func newDefaultServer(api *APIServer) *Server {
 
 func setupHTTPHandler(api *APIServer) (http.Handler, int, error) {
 	return newDefaultServer(api).handler()
+}
+
+func assetDelivery(w http.ResponseWriter, r *http.Request) {
+	newDefaultServer(nil).assetDelivery(w, r)
+}
+
+func handleIndex(w http.ResponseWriter, r *http.Request) {
+	newDefaultServer(nil).handleIndex(w, r)
+}
+
+func handleRobots(w http.ResponseWriter, r *http.Request) {
+	newDefaultServer(nil).handleRobots(w, r)
+}
+
+func handleRemoveAcceptEncoding(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Accept-Encoding")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) assetDelivery(w http.ResponseWriter, r *http.Request) {
+	assetName := strings.TrimLeft(r.URL.Path, "/")
+
+	dot := strings.LastIndex(assetName, ".")
+	if dot < 0 {
+		// There are no assets with no dot in it
+		http.Error(w, "404 not found", http.StatusNotFound)
+		return
+	}
+
+	ext := assetName[dot:]
+	assetData, err := s.assets.ReadFile(assetName)
+	if err != nil {
+		http.Error(w, "404 not found", http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", mime.TypeByExtension(ext))
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Safe: Serving static binary/text frontend asset bytes read from embedded filesystem
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+	if _, err = w.Write(assetData); err != nil { //#nosec:G705 // False positive
+		logrus.WithError(err).Error("writing asset data")
+	}
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
+	inlineContentNonce := make([]byte, scriptNonceSize)
+	if _, err := rand.Read(inlineContentNonce); err != nil {
+		logrus.WithError(err).Error("generating script nonce")
+		http.Error(w, "something went wrong", http.StatusInternalServerError)
+		return
+	}
+
+	inlineContentNonceStr := base64.StdEncoding.EncodeToString(inlineContentNonce)
+
+	policy := defaultCSP()
+	policy.Add("script-src", CSPSrcNonce(inlineContentNonceStr))
+	policy.Add("style-src", CSPSrcNonce(inlineContentNonceStr))
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-XSS-Protection", "1; mode=block")
+	w.Header().Set("Content-Security-Policy", policy.ToHeaderValue())
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if s.cust.IsSearchIndexDisabled() {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
+	}
+
+	if err := s.indexTpl.Execute(w, struct {
+		Customize          customization.Customize
+		InlineContentNonce string
+		MaxSecretExpiry    int64
+		Version            string
+	}{
+		Customize:          s.cust,
+		InlineContentNonce: inlineContentNonceStr,
+		MaxSecretExpiry:    s.cfg.SecretExpiry,
+		Version:            version,
+	}); err != nil {
+		logrus.WithError(err).Error("executing index template")
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+}
+
+func (s *Server) handleRobots(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if s.cust.IsSearchIndexDisabled() {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
+		_, _ = fmt.Fprintln(w, "User-agent: *")
+		_, _ = fmt.Fprintln(w, "Disallow: /")
+		return
+	}
+
+	_, _ = fmt.Fprintln(w, "User-agent: *")
+	_, _ = fmt.Fprintln(w, "Allow: /")
 }
 
 func (s *Server) handler() (http.Handler, int, error) {
@@ -490,106 +610,6 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		if s.cfg.EnableTLS {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func assetDelivery(w http.ResponseWriter, r *http.Request) {
-	newDefaultServer(nil).assetDelivery(w, r)
-}
-
-func (s *Server) assetDelivery(w http.ResponseWriter, r *http.Request) {
-	assetName := strings.TrimLeft(r.URL.Path, "/")
-
-	dot := strings.LastIndex(assetName, ".")
-	if dot < 0 {
-		// There are no assets with no dot in it
-		http.Error(w, "404 not found", http.StatusNotFound)
-		return
-	}
-
-	ext := assetName[dot:]
-	assetData, err := s.assets.ReadFile(assetName)
-	if err != nil {
-		http.Error(w, "404 not found", http.StatusNotFound)
-		return
-	}
-
-	w.Header().Set("Content-Type", mime.TypeByExtension(ext))
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// Safe: Serving static binary/text frontend asset bytes read from embedded filesystem
-	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
-	if _, err = w.Write(assetData); err != nil { //#nosec:G705 // False positive
-		logrus.WithError(err).Error("writing asset data")
-	}
-}
-
-func handleRobots(w http.ResponseWriter, r *http.Request) {
-	newDefaultServer(nil).handleRobots(w, r)
-}
-
-func (s *Server) handleRobots(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if s.cust.IsSearchIndexDisabled() {
-		w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
-		_, _ = fmt.Fprintln(w, "User-agent: *")
-		_, _ = fmt.Fprintln(w, "Disallow: /")
-		return
-	}
-
-	_, _ = fmt.Fprintln(w, "User-agent: *")
-	_, _ = fmt.Fprintln(w, "Allow: /")
-}
-
-func handleIndex(w http.ResponseWriter, r *http.Request) {
-	newDefaultServer(nil).handleIndex(w, r)
-}
-
-func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
-	inlineContentNonce := make([]byte, scriptNonceSize)
-	if _, err := rand.Read(inlineContentNonce); err != nil {
-		logrus.WithError(err).Error("generating script nonce")
-		http.Error(w, "something went wrong", http.StatusInternalServerError)
-		return
-	}
-
-	inlineContentNonceStr := base64.StdEncoding.EncodeToString(inlineContentNonce)
-
-	policy := defaultCSP()
-	policy.Add("script-src", CSPSrcNonce(inlineContentNonceStr))
-	policy.Add("style-src", CSPSrcNonce(inlineContentNonceStr))
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("X-Xss-Protection", "1; mode=block")
-	w.Header().Set("Content-Security-Policy", policy.ToHeaderValue())
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if s.cust.IsSearchIndexDisabled() {
-		w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
-	}
-
-	if err := s.indexTpl.Execute(w, struct {
-		Customize          customization.Customize
-		InlineContentNonce string
-		MaxSecretExpiry    int64
-		Version            string
-	}{
-		Customize:          s.cust,
-		InlineContentNonce: inlineContentNonceStr,
-		MaxSecretExpiry:    s.cfg.SecretExpiry,
-		Version:            version,
-	}); err != nil {
-		logrus.WithError(err).Error("executing index template")
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-}
-
-func handleRemoveAcceptEncoding(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Header.Del("Accept-Encoding")
 		next.ServeHTTP(w, r)
 	})
 }

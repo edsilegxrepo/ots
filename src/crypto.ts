@@ -24,7 +24,7 @@ function decrypt(passphrase: string, encData: string): Promise<string> {
   let data: Uint8Array;
   try {
     data = base64.toByteArray(encData);
-  } catch (e) {
+  } catch {
     return Promise.reject(new Error("Invalid base64 payload"));
   }
 
@@ -115,12 +115,12 @@ function decryptCBC(passphrase: string, data: Uint8Array): Promise<string> {
 
   return deriveKeyCBC(passphrase, salt)
     .then(({ iv, key }) =>
-      window.crypto.subtle.decrypt({ iv, name: "AES-CBC" }, key, ciphertext),
+      window.crypto.subtle.decrypt({ iv: iv as BufferSource, name: "AES-CBC" }, key, ciphertext),
     )
     .then((decrypted) => new TextDecoder("utf8").decode(decrypted));
 }
 
-function deriveKeyCBC(passphrase: string, salt: Uint8Array): Promise<{ iv: Uint8Array; key: CryptoKey }> {
+function deriveKeyCBC(passphrase: string, salt: Uint8Array<ArrayBuffer>): Promise<{ iv: ArrayBuffer; key: CryptoKey }> {
   return window.crypto.subtle
     .importKey("raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveBits"])
     .then((passwordKey) =>

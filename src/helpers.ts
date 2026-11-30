@@ -59,13 +59,18 @@ function escapeHTML(raw: string): string {
  * from an attachment filename before placing it inside a ZIP archive.
  */
 function sanitizeArchiveFilename(rawName: string, index: number, usedNames: Set<string>): string {
-  const base = (rawName || "")
+  const stripped = (rawName || "")
     .replace(/\\/g, "/")
     .split("/")
-    .pop()
-    ?.replace(/[\x00-\x1f\x7f]/g, "")
+    .pop() || "";
+  const base = [...stripped]
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join("")
     .replace(/^[A-Za-z]:/, "")
-    .trim() || "";
+    .trim();
 
   let safe = base;
   if (!safe || safe === "." || safe === ".." || safe === "SHA256SUMS") {

@@ -52,7 +52,7 @@ func TestAES256GCMTagVerificationTampering(t *testing.T) {
 
 	// Decrypt should fail with ErrGCMAuthenticationFailed
 	_, err = DecryptGCM(passphrase, tamperedBase64)
-	assert.ErrorIs(t, err, ErrGCMAuthenticationFailed)
+	require.ErrorIs(t, err, ErrGCMAuthenticationFailed)
 
 	_, err = Decrypt(passphrase, tamperedBase64)
 	assert.ErrorIs(t, err, ErrGCMAuthenticationFailed)
@@ -67,7 +67,7 @@ func TestAES256GCMWrongPassword(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = DecryptGCM(wrongPassphrase, encryptedBase64)
-	assert.ErrorIs(t, err, ErrGCMAuthenticationFailed)
+	require.ErrorIs(t, err, ErrGCMAuthenticationFailed)
 
 	_, err = Decrypt(wrongPassphrase, encryptedBase64)
 	assert.ErrorIs(t, err, ErrGCMAuthenticationFailed)
@@ -110,7 +110,7 @@ func TestAES256GCMNonceAndSaltUniqueness(t *testing.T) {
 	plaintext := []byte("Constant Secret Message")
 
 	seen := make(map[string]bool)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		enc, err := EncryptGCM(passphrase, plaintext)
 		require.NoError(t, err)
 
@@ -137,7 +137,7 @@ func TestAES256GCMTruncatedPayloadHandling(t *testing.T) {
 
 	for _, trunc := range truncatedPayloads {
 		_, err := DecryptGCM(passphrase, trunc)
-		assert.ErrorIs(t, err, ErrInvalidCiphertext)
+		require.ErrorIs(t, err, ErrInvalidCiphertext)
 
 		_, err = Decrypt(passphrase, trunc)
 		assert.ErrorIs(t, err, ErrInvalidCiphertext)
@@ -194,7 +194,7 @@ func TestLegacyMD5OptInGuard(t *testing.T) {
 
 	AllowLegacyMD5 = false
 	_, err = DecryptOpenSSL(pass, legacyData)
-	assert.ErrorIs(t, err, ErrDecryptionFailed)
+	require.ErrorIs(t, err, ErrDecryptionFailed)
 
 	AllowLegacyMD5 = true
 	defer func() { AllowLegacyMD5 = false }()

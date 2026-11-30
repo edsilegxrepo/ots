@@ -40,7 +40,11 @@
             class="mx-2"
           >
             {{ $t('text-powered-by') }}
-            <a href="https://github.com/edsilegxrepo/ots" target="_blank" rel="noopener noreferrer"><i class="fab fa-github" /> OTS</a>
+            <a
+              href="https://github.com/edsilegxrepo/ots"
+              target="_blank"
+              rel="noopener noreferrer"
+            ><i class="fab fa-github" /> OTS</a>
             {{ version }}
           </span>
           <span
@@ -48,7 +52,10 @@
             :key="link.url"
             class="mx-2"
           >
-            <a :href="link.url" rel="noopener noreferrer">{{ link.name }}</a>
+            <a
+              :href="link.url"
+              rel="noopener noreferrer"
+            >{{ link.name }}</a>
           </span>
         </div>
       </div>
@@ -67,10 +74,12 @@
           <div class="modal-header bg-primary-subtle py-2">
             <!-- Safe: Trusted internal translation string from i18n.yaml -->
             <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
+            <!-- eslint-disable vue/no-v-html -->
             <h5
               class="modal-title fw-bold text-primary-emphasis mb-0 d-flex align-items-center"
               v-html="$t('title-explanation')"
             />
+            <!-- eslint-enable vue/no-v-html -->
             <button
               type="button"
               class="btn-close"
@@ -104,121 +113,121 @@
 </template>
 
 <script lang="ts">
-import { defineComponent } from "vue";
-import { isNavigationFailure, NavigationFailureType } from "vue-router";
-import AppNavbar from "./components/navbar.vue";
-import { isSafeURL } from "./helpers";
+import { isNavigationFailure, NavigationFailureType } from 'vue-router'
+import AppNavbar from './components/navbar.vue'
+import { defineComponent } from 'vue'
+import { isSafeURL } from './helpers'
 
 export default defineComponent({
-	components: { AppNavbar },
+  components: { AppNavbar },
 
-	computed: {
-		isSecureEnvironment(): boolean {
-			return Boolean(window.crypto.subtle);
-		},
+  computed: {
+    isSecureEnvironment(): boolean {
+      return Boolean(window.crypto.subtle)
+    },
 
-		safeError(): string {
-			return (this.error || "").replace(/&hellip;/g, "\u2026");
-		},
+    safeError(): string {
+      return (this.error || '').replace(/&hellip;/g, '\u2026')
+    },
 
-		safeFooterLinks(): Array<{ name: string; url: string }> {
-			const links = this.customize?.footerLinks;
-			if (!Array.isArray(links)) {
-				return [];
-			}
-			return links.filter((link: any) => link && isSafeURL(link.url));
-		},
+    safeFooterLinks(): Array<{ name: string; url: string }> {
+      const links = this.customize?.footerLinks
+      if (!Array.isArray(links)) {
+        return []
+      }
+      return links.filter((link: any) => link && isSafeURL(link.url))
+    },
 
-		version(): string {
-			return window.version;
-		},
-	},
+    version(): string {
+      return window.version
+    },
+  },
 
-	created() {
-		this.navigate("/");
-	},
+  created() {
+    this.navigate('/')
+  },
 
-	data() {
-		return {
-			customize: {} as any,
-			error: "" as string | null,
-			showExplanationModal: false,
-			theme: "auto",
-		};
-	},
+  data() {
+    return {
+      customize: {} as any,
+      error: '' as string | null,
+      showExplanationModal: false,
+      theme: 'auto',
+    }
+  },
 
-	methods: {
-		displayError(error: string | null) {
-			this.error = error;
-		},
+  methods: {
+    displayError(error: string | null) {
+      this.error = error
+    },
 
-		// hashLoad reacts on a changed window hash an starts the diplaying of the secret
-		hashLoad() {
-			let hash: string;
-			try {
-				hash = decodeURIComponent(window.location.hash);
-			} catch {
-				this.error = this.$t("alert-something-went-wrong");
-				return;
-			}
-			if (hash.length === 0) {
-				return;
-			}
+    // hashLoad reacts on a changed window hash an starts the diplaying of the secret
+    hashLoad() {
+      let hash: string
+      try {
+        hash = decodeURIComponent(window.location.hash)
+      } catch {
+        this.error = this.$t('alert-something-went-wrong')
+        return
+      }
+      if (hash.length === 0) {
+        return
+      }
 
-			const parts = hash.substring(1).split("|");
-			const secretId = parts[0];
-			let securePassword = null as string | null;
+      const parts = hash.substring(1).split('|')
+      const secretId = parts[0]
+      let securePassword = null as string | null
 
-			if (parts.length === 2) {
-				securePassword = parts[1];
-			}
+      if (parts.length === 2) {
+        securePassword = parts[1]
+      }
 
-			this.navigate({
-				path: "/secret",
-				query: {
-					secretId,
-					securePassword,
-				},
-			});
-		},
+      this.navigate({
+        path: '/secret',
+        query: {
+          secretId,
+          securePassword,
+        },
+      })
+    },
 
-		navigate(to: string | any): void {
-			this.error = "";
-			this.$router.replace(to).catch((err) => {
-				if (isNavigationFailure(err, NavigationFailureType.duplicated)) {
-					// Hide duplicate nav errors
-					return;
-				}
-				throw err;
-			});
-		},
-	},
+    navigate(to: string | any): void {
+      this.error = ''
+      this.$router.replace(to).catch(err => {
+        if (isNavigationFailure(err, NavigationFailureType.duplicated)) {
+          // Hide duplicate nav errors
+          return
+        }
+        throw err
+      })
+    },
+  },
 
-	// Trigger initialization functions
-	mounted() {
-		this.customize = window.OTSCustomize;
+  // Trigger initialization functions
+  mounted() {
+    this.customize = window.OTSCustomize
 
-		window.onhashchange = this.hashLoad;
-		this.hashLoad();
+    window.onhashchange = this.hashLoad
+    this.hashLoad()
 
-		if (!this.isSecureEnvironment) {
-			this.error = this.$t("alert-insecure-environment");
-		}
+    if (!this.isSecureEnvironment) {
+      this.error = this.$t('alert-insecure-environment')
+    }
 
-		this.theme = window.getThemeFromStorage();
-		window
-			.matchMedia("(prefers-color-scheme: light)")
-			.addEventListener("change", () => {
-				window.refreshTheme();
-			});
-	},
+    this.theme = window.getThemeFromStorage()
+    window
+      .matchMedia('(prefers-color-scheme: light)')
+      .addEventListener('change', () => {
+        window.refreshTheme()
+      })
+  },
 
-	name: "App",
+  name: 'App',
 
-	watch: {
-		theme(to): void {
-			window.setTheme(to);
-		},
-	},
-});
+  watch: {
+    theme(to): void {
+      window.setTheme(to)
+    },
+  },
+})
 </script>

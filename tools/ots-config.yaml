@@ -1,0 +1,75 @@
+###############################################################################
+# OTS Customization Configuration Reference (tools/ots-config.yaml)
+# Pass via CUSTOMIZE=/etc/ots/config.yaml or `--customize /etc/ots/config.yaml`.
+# Documents every field supported by `pkg/customization.Customize`.
+###############################################################################
+
+# --- Branding & UI Appearance ---
+# Path or URL to header brand icon (rendered with max-height: 28px in navbar)
+appIcon: ''
+# Optional dark-theme variant of appIcon
+appIconDark: ''
+# Application title shown in browser tab and header
+appTitle: '__ENTITY__ :: OTS - One Time Secret'
+# Optional sanitized HTML banner displayed above the create form
+# customBannerHTML: '<i class="fas fa-shield-halved me-1"></i> Internal confidential vault.'
+# Hide application title text in navbar (useful when logo includes title)
+disableAppTitle: false
+# Hide dark/auto/light theme switcher in navbar
+disableThemeSwitcher: false
+# Hide "Powered by OTS" footer attribution
+disablePoweredBy: true
+# Disable QR code generation button and modal
+disableQRSupport: false
+# Privacy default: disables search engine indexing via robots.txt Disallow & X-Robots-Tag (default true)
+disableSearchIndex: true
+# Switch translations to formal register where available (e.g. German Sie vs Du)
+useFormalLanguage: false
+# Optional footer links (URLs validated to http:, https:, or relative /)
+# footerLinks:
+#   - name: Privacy Policy
+#     url: https://example.com/privacy
+#   - name: Security Notice
+#     url: /security.html
+
+# --- Expiry & Multi-Read Policy ---
+# Omit the "Server Default" entry from UI expiry dropdown
+disableDefaultExpiry: false
+# Server-enforced: reject custom ?expire= overrides on /api/create & /api/create/raw
+disableExpiryOverride: false
+# Disable UI control for multi-read secrets (note: enforced by UI; server enforces reads against storage/max)
+disableReusabilityOverride: false
+# Maximum read views offered in the UI (0 hides multi-read controls; values > 5 unlock numeric input)
+maxSecretReads: 0
+# Ordered list of expiry options (in seconds) displayed in the UI dropdown (capped by --secret-expiry)
+# expiryChoices: [300, 1800, 3600, 14400, 43200, 86400, 259200, 604800, 2592000]
+
+# --- File Attachments & Size Limits ---
+# Disable attachment upload UI and client SDK SanityCheck attachments
+disableFileAttachment: false
+# File types/groups allowed by UI & SanityCheck. Supports extensions (.pdf), MIME types (application/pdf),
+# wildcards (image/*), and group aliases (@images, @office, @archives, etc.).
+# Because payloads are encrypted client-side (OTSMeta), extension checks are enforced pre-encryption
+# by the web UI / `pkg/client.SanityCheck`; pair with maxSecretSize for server payload caps.
+acceptedFileTypes: '@images,@office,@archives,.pdf,.txt,.csv,.json,.xml'
+# Optional YAML file defining custom @group aliases merged with built-in file groups
+# fileGroupsPath: /etc/ots/file-groups.yaml
+# Client pre-flight maximum cumulative raw attachment size in bytes (0 = default 64 MiB browser limit)
+maxAttachmentSizeTotal: 0
+# Server-enforced maximum request payload size in bytes via http.MaxBytesReader on /api/create & /api/create/raw
+# (also exposed via /api/settings for pre-flight validation; 0 = default ~115.55 MiB = 65 MiB * 16/9)
+maxSecretSize: 0
+
+# --- Server Security, Assets & Monitoring ---
+# Directory containing static/template overrides (e.g. custom logos or index.html);
+# confined safely against symlink traversal via Go os.OpenRoot at startup.
+overlayFSPath: /etc/ots/custom
+# Per-IP sliding-window secret creation requests allowed per minute (0 = 30 default; negative clamped by ApplyFixes)
+rateLimitCreate: 30
+# CIDR subnets allowed to GET /metrics (empty denies all remote /metrics access with 403 Forbidden)
+metricsAllowedSubnets:
+  - 127.0.0.1/32
+  - ::1/128
+# Explicit CIDR subnets or IP addresses trusted to supply X-Forwarded-For / X-Real-IP headers
+# (empty ignores proxy headers to prevent rate-limit spoofing)
+trustedProxies: []

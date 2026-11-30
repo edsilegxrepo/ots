@@ -1,8 +1,10 @@
 [Unit]
 Description=OTS One-Time Secrets Service
 Documentation=https://github.com/edsilegxrepo/ots
-After=syslog.target network-online.target redis.service
-Wants=network-online.target redis.service
+After=network-online.target
+Wants=network-online.target
+# Optional external backend ordering:
+# After=redis.service memcached.service
 StartLimitIntervalSec=500
 StartLimitBurst=5
 
@@ -11,21 +13,27 @@ Type=simple
 User=websvc
 Group=apps
 
-# Supports both RHEL/CentOS (/etc/sysconfig/ots) and Debian/Ubuntu (/etc/default/ots)
+# Environment files natively configure main.go & storage env vars (no fragile shell expansion needed)
+# Supports RHEL/CentOS (/etc/sysconfig/ots), Debian/Ubuntu (/etc/default/ots), and /etc/ots/ots.env
 EnvironmentFile=-/etc/sysconfig/ots
 EnvironmentFile=-/etc/default/ots
 EnvironmentFile=-/etc/ots/ots.env
 
-ExecStart=/usr/sbin/ots --listen ${OTS_LISTENER} --log-level ${OTS_LOG_LEVEL} --storage-type ${OTS_STORAGE} --customize ${OTS_CONFIG}
+ExecStart=/usr/bin/ots
 TimeoutSec=300
 Restart=always
 RestartSec=10
 
 # Security & Isolation Hardening
 NoNewPrivileges=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+# Grant write access if LOG_FILE_PATH or local SQLite/Badger storage paths are used:
+# ReadWritePaths=/var/log/ots /var/lib/ots
 
 [Install]
 WantedBy=multi-user.target

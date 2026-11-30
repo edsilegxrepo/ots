@@ -10,9 +10,11 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -29,7 +31,8 @@ type mockRedisServer struct {
 
 func startMockRedisServer(t *testing.T) (*mockRedisServer, string) {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	l, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	srv := &mockRedisServer{
@@ -50,6 +53,142 @@ func (s *mockRedisServer) Close() {
 	_ = s.listener.Close()
 }
 
+func (s *mockRedisServer) dispatchMockCmd(conn net.Conn, cmd string, args []string) {
+	switch cmd {
+	case "PING":
+		_, _ = conn.Write([]byte("+PONG\r\n"))
+	case "HELLO":
+		_, _ = conn.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
+	case "COMMAND":
+		_, _ = conn.Write([]byte("*0\r\n"))
+	case "SET":
+		if len(args) >= 3 {
+			s.kv[args[1]] = args[2]
+		}
+		_, _ = conn.Write([]byte("+OK\r\n"))
+	case "GET":
+		if val, ok := s.kv[args[1]]; ok {
+			_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(val), val)
+		} else {
+			_, _ = conn.Write([]byte("$-1\r\n"))
+		}
+	case "DEL":
+		s.handleMockDel(conn, args[1:])
+	case "SCAN":
+		s.handleMockScan(conn)
+	case "SCRIPT":
+		s.handleMockScript(conn, args)
+	case "EVAL", "EVALSHA":
+		s.handleMockEval(conn, cmd, args)
+	default:
+		_, _ = conn.Write([]byte("+OK\r\n"))
+	}
+}
+
+func (s *mockRedisServer) handleConn(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	reader := bufio.NewReader(conn)
+	for {
+		args, ok := readMockRESPArgs(reader)
+		if !ok {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		s.mu.Lock()
+		s.dispatchMockCmd(conn, strings.ToUpper(args[0]), args)
+		s.mu.Unlock()
+	}
+}
+
+func (s *mockRedisServer) handleMockDel(conn net.Conn, keys []string) {
+	deleted := 0
+	for _, k := range keys {
+		if _, ok := s.kv[k]; ok {
+			delete(s.kv, k)
+			deleted++
+		}
+	}
+	_, _ = fmt.Fprintf(conn, ":%d\r\n", deleted)
+}
+
+func (s *mockRedisServer) handleMockEval(conn net.Conn, cmd string, args []string) {
+	if len(args) < 4 {
+		_, _ = conn.Write([]byte("$-1\r\n"))
+		return
+	}
+	scriptID := args[1]
+	isPurge := scriptID == luaPurge.Hash() || (cmd == "EVAL" && !strings.Contains(scriptID, "reads_remaining"))
+	key := args[3]
+	val, ok := s.kv[key]
+	switch {
+	case !ok:
+		_, _ = conn.Write([]byte("$-1\r\n"))
+	case isPurge:
+		delete(s.kv, key)
+		_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(val), val)
+	default:
+		s.handleMockEvalRead(conn, key, val)
+	}
+}
+
+func (s *mockRedisServer) handleMockEvalRead(conn net.Conn, key, val string) {
+	var p struct {
+		Payload        []byte `json:"p"`
+		Secret         string `json:"secret,omitempty"`
+		ReadsRemaining int    `json:"reads_remaining"`
+	}
+	if err := json.Unmarshal([]byte(val), &p); err != nil || (p.Payload == nil && p.Secret == "") {
+		delete(s.kv, key)
+		resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:0\r\n$3\r\nraw\r\n", len(val), val)
+		_, _ = conn.Write([]byte(resp))
+		return
+	}
+	rem := p.ReadsRemaining - 1
+	if rem <= 0 {
+		delete(s.kv, key)
+	} else {
+		p.ReadsRemaining = rem
+		updated, err := json.Marshal(p) //#nosec:G117 // Test mock Redis state serialization
+		if err == nil {
+			s.kv[key] = string(updated)
+		}
+	}
+	enc := "raw"
+	sec := p.Secret
+	if p.Payload != nil {
+		sec = base64.StdEncoding.EncodeToString(p.Payload)
+		enc = "b64"
+	}
+	resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:%d\r\n$%d\r\n%s\r\n", len(sec), sec, rem, len(enc), enc)
+	_, _ = conn.Write([]byte(resp))
+}
+
+func (s *mockRedisServer) handleMockScan(conn net.Conn) {
+	var keys []string
+	for k := range s.kv {
+		keys = append(keys, k)
+	}
+	resp := fmt.Sprintf("*2\r\n$1\r\n0\r\n*%d\r\n", len(keys))
+	for _, k := range keys {
+		resp += fmt.Sprintf("$%d\r\n%s\r\n", len(k), k)
+	}
+	_, _ = conn.Write([]byte(resp))
+}
+
+func (*mockRedisServer) handleMockScript(conn net.Conn, args []string) {
+	if len(args) >= 3 && strings.EqualFold(args[1], "LOAD") {
+		if strings.Contains(args[2], "reads_remaining") {
+			_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaReadAndDestroy.Hash()), luaReadAndDestroy.Hash())
+		} else {
+			_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaPurge.Hash()), luaPurge.Hash())
+		}
+		return
+	}
+	_, _ = conn.Write([]byte("$40\r\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4\r\n"))
+}
+
 func (s *mockRedisServer) serve() {
 	for {
 		conn, err := s.listener.Accept()
@@ -65,135 +204,30 @@ func (s *mockRedisServer) serve() {
 	}
 }
 
-func (s *mockRedisServer) handleConn(conn net.Conn) {
-	defer conn.Close()
-	reader := bufio.NewReader(conn)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			return
-		}
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "*") {
-			continue
-		}
-
-		var count int
-		fmt.Sscanf(line, "*%d", &count)
-		args := make([]string, 0, count)
-		for i := 0; i < count; i++ {
-			lenLine, err := reader.ReadString('\n')
-			if err != nil {
-				return
-			}
-			var argLen int
-			fmt.Sscanf(strings.TrimSpace(lenLine), "$%d", &argLen)
-			buf := make([]byte, argLen+2)
-			_, _ = io.ReadFull(reader, buf)
-			args = append(args, string(buf[:argLen]))
-		}
-
-		if len(args) == 0 {
-			continue
-		}
-
-		cmd := strings.ToUpper(args[0])
-		s.mu.Lock()
-		switch cmd {
-		case "PING":
-			_, _ = conn.Write([]byte("+PONG\r\n"))
-		case "HELLO":
-			_, _ = conn.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-		case "COMMAND":
-			_, _ = conn.Write([]byte("*0\r\n"))
-		case "SET":
-			if len(args) >= 3 {
-				s.kv[args[1]] = args[2]
-			}
-			_, _ = conn.Write([]byte("+OK\r\n"))
-		case "GET":
-			if val, ok := s.kv[args[1]]; ok {
-				_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(val), val)
-			} else {
-				_, _ = conn.Write([]byte("$-1\r\n"))
-			}
-		case "DEL":
-			deleted := 0
-			for _, k := range args[1:] {
-				if _, ok := s.kv[k]; ok {
-					delete(s.kv, k)
-					deleted++
-				}
-			}
-			_, _ = fmt.Fprintf(conn, ":%d\r\n", deleted)
-		case "SCAN":
-			var keys []string
-			for k := range s.kv {
-				keys = append(keys, k)
-			}
-			resp := fmt.Sprintf("*2\r\n$1\r\n0\r\n*%d\r\n", len(keys))
-			for _, k := range keys {
-				resp += fmt.Sprintf("$%d\r\n%s\r\n", len(k), k)
-			}
-			_, _ = conn.Write([]byte(resp))
-		case "SCRIPT":
-			if len(args) >= 3 && strings.EqualFold(args[1], "LOAD") {
-				if strings.Contains(args[2], "reads_remaining") {
-					_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaReadAndDestroy.Hash()), luaReadAndDestroy.Hash())
-				} else {
-					_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaPurge.Hash()), luaPurge.Hash())
-				}
-			} else {
-				_, _ = conn.Write([]byte("$40\r\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4\r\n"))
-			}
-		case "EVAL", "EVALSHA":
-			if len(args) >= 4 {
-				scriptID := args[1]
-				isPurge := scriptID == luaPurge.Hash() || (cmd == "EVAL" && !strings.Contains(scriptID, "reads_remaining"))
-				key := args[3]
-				val, ok := s.kv[key]
-				if !ok {
-					_, _ = conn.Write([]byte("$-1\r\n"))
-				} else if isPurge {
-					delete(s.kv, key)
-					_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(val), val)
-				} else {
-					var p struct {
-						Payload        []byte `json:"p"`
-						Secret         string `json:"secret,omitempty"`
-						ReadsRemaining int    `json:"reads_remaining"`
-					}
-					if err := json.Unmarshal([]byte(val), &p); err == nil && (p.Payload != nil || p.Secret != "") {
-						rem := p.ReadsRemaining - 1
-						if rem <= 0 {
-							delete(s.kv, key)
-						} else {
-							p.ReadsRemaining = rem
-							updated, _ := json.Marshal(p)
-							s.kv[key] = string(updated)
-						}
-						enc := "raw"
-						sec := p.Secret
-						if p.Payload != nil {
-							sec = base64.StdEncoding.EncodeToString(p.Payload)
-							enc = "b64"
-						}
-						resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:%d\r\n$%d\r\n%s\r\n", len(sec), sec, rem, len(enc), enc)
-						_, _ = conn.Write([]byte(resp))
-					} else {
-						delete(s.kv, key)
-						resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:0\r\n$3\r\nraw\r\n", len(val), val)
-						_, _ = conn.Write([]byte(resp))
-					}
-				}
-			} else {
-				_, _ = conn.Write([]byte("$-1\r\n"))
-			}
-		default:
-			_, _ = conn.Write([]byte("+OK\r\n"))
-		}
-		s.mu.Unlock()
+func readMockRESPArgs(reader *bufio.Reader) ([]string, bool) {
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return nil, false
 	}
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "*") {
+		return nil, true
+	}
+	var count int
+	_, _ = fmt.Sscanf(line, "*%d", &count)
+	args := make([]string, 0, count)
+	for range count {
+		lenLine, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, false
+		}
+		var argLen int
+		_, _ = fmt.Sscanf(strings.TrimSpace(lenLine), "$%d", &argLen)
+		buf := make([]byte, argLen+2)
+		_, _ = io.ReadFull(reader, buf)
+		args = append(args, string(buf[:argLen]))
+	}
+	return args, true
 }
 
 func TestRedisStorageNewValidation(t *testing.T) {
@@ -277,7 +311,7 @@ func TestRedisStorageFullLifecycle(t *testing.T) {
 
 	// Reading destroyed secret returns ErrSecretNotFound
 	_, _, err = store.ReadAndDestroy(id)
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 
 	// Multi-read lifecycle
 	multiPayload := []byte("multi-read secret")
@@ -300,21 +334,88 @@ func TestRedisStorageFullLifecycle(t *testing.T) {
 	assert.Equal(t, 0, rem3)
 
 	_, _, err = explicitStore.ReadAndDestroy(multiID)
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 
 	// Create and atomically Purge secret
 	pPayload := []byte("purge payload\x01\x02")
-	pId, err := store.Create(pPayload, time.Hour, 2)
+	pID, err := store.Create(pPayload, time.Hour, 2)
 	require.NoError(t, err)
 
-	purgedBytes, err := store.Purge(pId)
+	purgedBytes, err := store.Purge(pID)
 	require.NoError(t, err)
 	assert.Equal(t, pPayload, purgedBytes)
 
 	// Purging already-purged or missing secret returns ErrSecretNotFound
-	_, err = store.Purge(pId)
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	_, err = store.Purge(pID)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 
 	_, err = store.Purge("missing-id")
-	assert.ErrorIs(t, err, storage.ErrSecretNotFound)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+}
+
+func TestRedisRealLuaWithMiniredis(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store, err := New("redis://" + mr.Addr() + "/0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if cl, ok := store.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
+
+	// 1. Multi-read binary secret via real Lua + cjson preserving TTL across reads
+	payload := []byte("miniredis-real-lua-\x00\xff")
+	id, err := store.Create(payload, 30*time.Second, 2)
+	require.NoError(t, err)
+
+	got, rem, err := store.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, payload, got)
+	assert.Equal(t, 1, rem)
+
+	// TTL must remain set after 1st decrement
+	assert.Positive(t, mr.TTL(storageRedis{}.redisKey(id)))
+
+	got2, rem2, err := store.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, payload, got2)
+	assert.Equal(t, 0, rem2)
+
+	_, _, err = store.ReadAndDestroy(id)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	// 2. Expiration via FastForward
+	expID, err := store.Create([]byte("expiring"), 5*time.Second, 1)
+	require.NoError(t, err)
+	mr.FastForward(10 * time.Second)
+	_, _, err = store.ReadAndDestroy(expID)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	// 3. Purge
+	pID, err := store.Create([]byte("purge-me"), time.Minute, 3)
+	require.NoError(t, err)
+	purged, err := store.Purge(pID)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("purge-me"), purged)
+	_, _, err = store.ReadAndDestroy(pID)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	// 4. Concurrent final-read race under real Lua atomicity
+	raceID, err := store.Create([]byte("only-one-winner"), time.Minute, 1)
+	require.NoError(t, err)
+	var winners, misses atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			_, _, readErr := store.ReadAndDestroy(raceID)
+			if readErr == nil {
+				winners.Add(1)
+			} else {
+				misses.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int32(1), winners.Load())
+	assert.Equal(t, int32(15), misses.Load())
 }

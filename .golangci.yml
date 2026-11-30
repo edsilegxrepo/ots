@@ -15,7 +15,7 @@ formatters:
       sections:
         - standard  # Standard section: captures all standard packages.
         - default   # Default section: contains all imports that could not be matched to another section type.
-        - localmodule
+        - prefix(github.com/edsilegxrepo/ots)
       custom-order: true
 
 issues:
