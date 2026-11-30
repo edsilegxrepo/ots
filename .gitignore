@@ -54,6 +54,7 @@ out/
 log/
 logs/
 go.work
+go.work.sum
 
 # Data
 *.db

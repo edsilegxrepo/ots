@@ -60,16 +60,9 @@ type LocalAuthConfig struct {
 	Enabled bool `yaml:"enabled" json:"enabled"`
 }
 
-// HTPasswdConfig holds settings for Apache htpasswd file authentication.
-type HTPasswdConfig struct {
-	Enabled bool   `yaml:"enabled" json:"enabled"`
-	File    string `yaml:"file" json:"file"`
-}
-
 // IAMConnectors holds all configured authentication connectors.
 type IAMConnectors struct {
 	Local       LocalAuthConfig   `yaml:"local" json:"local"`
-	HTPasswd    HTPasswdConfig    `yaml:"htpasswd" json:"htpasswd"`
 	ForwardAuth ForwardAuthConfig `yaml:"forwardauth" json:"forwardauth"`
 }
 
@@ -78,7 +71,7 @@ type IAMConfig struct {
 	Enabled            bool          `yaml:"enabled" json:"enabled"`
 	ProtectedEndpoints []string      `yaml:"protectedEndpoints" json:"protectedEndpoints"`
 	UsersFilePath      string        `yaml:"usersFilePath" json:"usersFilePath"`
-	Connector          string        `yaml:"connector" json:"connector"` // "forwardauth", "local", "htpasswd"
+	Connector          string        `yaml:"connector" json:"connector"` // "forwardauth", "local"
 	Policy             IAMPolicy     `yaml:"policy" json:"policy"`
 	Connectors         IAMConnectors `yaml:"connectors" json:"connectors"`
 }

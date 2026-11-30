@@ -37,6 +37,12 @@ func init() {
 func infoRunE(cmd *cobra.Command, args []string) error {
 	cmd.SilenceUsage = true
 
+	httpClient, err := constructHTTPClient(cmd)
+	if err != nil {
+		return fmt.Errorf("constructing HTTP client: %w", err)
+	}
+	client.HTTPClient = httpClient
+
 	instanceURL, _ := cmd.Flags().GetString("instance")
 	if len(args) > 0 && args[0] != "" {
 		instanceURL = args[0]

@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+
+	"github.com/edsilegxrepo/ots/pkg/client"
 )
 
 const defaultPassLength = 32
@@ -31,7 +33,7 @@ func genpassRunE(cmd *cobra.Command, _ []string) error {
 		length = defaultPassLength
 	}
 
-	pass, err := generateRandomPassword(length)
+	pass, err := client.GeneratePassword(length)
 	if err != nil {
 		return fmt.Errorf("generating password: %w", err)
 	}

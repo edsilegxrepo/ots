@@ -1,7 +1,29 @@
 <template>
+  <!-- Transient connectivity / server check error -->
+  <div
+    v-if="writeAccessError"
+    class="card border-warning-subtle mb-3"
+  >
+    <div class="card-header bg-warning-subtle text-warning-emphasis fw-semibold d-flex justify-content-between align-items-center">
+      <span><i class="fas fa-triangle-exclamation me-2" /> Connection Unavailable</span>
+      <button
+        type="button"
+        class="btn btn-sm btn-outline-secondary"
+        @click="checkWriteAccess"
+      >
+        <i class="fas fa-rotate-right me-1" /> Retry
+      </button>
+    </div>
+    <div class="card-body">
+      <p class="mb-0 text-secondary">
+        Unable to verify server write availability due to a temporary network or backend error.
+      </p>
+    </div>
+  </div>
+
   <!-- Creation disabled -->
   <div
-    v-if="!showCreateForm"
+    v-else-if="!showCreateForm"
     class="card border-info-subtle mb-3"
   >
     <!-- Safe: Trusted internal translation string from i18n.yaml -->
@@ -50,79 +72,114 @@
         @submit.prevent="createSecret"
       >
         <div class="col-12 mb-3">
-          <div class="d-flex justify-content-between align-items-center mb-1">
-            <label for="createSecretData" class="form-label mb-0">{{ $t('label-secret-data') }}</label>
-            <span class="small text-secondary"><kbd class="bg-body-secondary text-body border px-1">Ctrl</kbd> + <kbd class="bg-body-secondary text-body border px-1">Enter</kbd> to create</span>
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
+            <div class="d-flex align-items-center gap-2">
+              <label for="createSecretData" class="form-label mb-0 fw-semibold">{{ $t('label-secret-data') }}</label>
+              <span class="badge bg-success-subtle text-success-emphasis border border-success-subtle font-monospace" title="End-to-end client encryption using AES-256-GCM AEAD (PBKDF2-SHA256)">
+                <i class="fas fa-lock me-1" /> AES-256-GCM
+              </span>
+            </div>
+            <div class="d-flex align-items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-outline-secondary btn-sm py-0 px-2"
+                :title="maskSecretInput ? 'Show secret input' : 'Mask secret input'"
+                @click="maskSecretInput = !maskSecretInput"
+              >
+                <i :class="maskSecretInput ? 'fas fa-eye-slash me-1' : 'fas fa-eye me-1'" />
+                {{ maskSecretInput ? 'Unmask' : 'Mask' }}
+              </button>
+              <span class="small text-secondary"><kbd class="bg-body-secondary text-body border px-1">Ctrl</kbd> + <kbd class="bg-body-secondary text-body border px-1">Enter</kbd> to create</span>
+            </div>
           </div>
           <grow-area
             id="createSecretData"
             v-model="secret"
             class="form-control"
+            :class="{ 'ots-masked-input': maskSecretInput }"
             :rows="3"
             @keydown.ctrl.enter="createSecret"
             @keydown.meta.enter="createSecret"
             @paste-file="handlePasteFile"
           />
         </div>
-
-        <!-- Zero-Knowledge Security Assurance Badge -->
-        <div class="col-12 mb-3">
-          <div class="card bg-body-tertiary border-success-subtle shadow-sm">
-            <div class="card-body p-2 px-3 d-flex flex-wrap align-items-center justify-content-between gap-2">
-              <div class="d-flex align-items-center gap-2">
-                <i class="fas fa-shield-halved text-success fa-lg me-1" />
-                <span class="small fw-semibold text-secondary">
-                  Zero-Knowledge Encryption: <strong>AES-256-GCM AEAD</strong> (32-Char CSPRNG Key • 300,000 PBKDF2 Iterations)
-                </span>
-              </div>
-              <span class="badge bg-success-subtle text-success-emphasis border border-success-subtle font-monospace py-1 px-2" style="font-size: 0.75rem;">
-                <i class="fas fa-lock me-1" /> Enterprise Grade (190.5 bits Entropy)
-              </span>
-            </div>
-          </div>
-        </div>
         <div
           v-if="!customize.disableFileAttachment"
           class="col-12 mb-3"
         >
-          <label for="createSecretFiles">{{ $t('label-secret-files') }}</label>
-          <input
-            id="createSecretFiles"
-            ref="createSecretFiles"
-            class="form-control"
-            type="file"
-            multiple
-            :accept="acceptedTypesPattern"
-            @change="handleSelectFiles"
+          <div
+            class="ots-dropzone p-3"
+            :class="{ 'ots-dropzone-active': isDragging }"
+            @dragover.prevent="isDragging = true"
+            @dragleave="isDragging = false"
+            @drop.prevent="handleDropFiles"
           >
-          <div class="form-text mt-1">
-            <span class="me-2">{{ $t('text-max-filesize', { maxSize: bytesToHuman(maxFileSize) }) }}</span>
-            <template v-if="supportedExtensionsList.length > 0">
-              <span class="text-muted me-2">•</span>
-              <span class="fw-semibold text-secondary me-1">{{ $t('label-supported-extensions') }}</span>
-              <span class="d-inline-flex flex-wrap gap-1 align-items-center">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+              <label for="createSecretFiles" class="form-label mb-0 fw-semibold">
+                <i class="fas fa-cloud-arrow-up me-1 text-secondary" /> {{ $t('label-secret-files') }}
+              </label>
+              <span
+                class="small font-monospace"
+                :class="maxFileSizeExceeded ? 'text-danger fw-semibold' : 'text-secondary'"
+              >
+                {{ bytesToHuman(fileSize) }} / {{ bytesToHuman(maxFileSize) }}
+              </span>
+            </div>
+            <input
+              id="createSecretFiles"
+              ref="createSecretFiles"
+              class="form-control form-control-sm"
+              type="file"
+              multiple
+              :accept="acceptedTypesPattern"
+              @change="handleSelectFiles"
+            >
+            <div class="form-text mt-2 mb-0 d-flex flex-wrap align-items-center gap-2">
+              <span>{{ $t('text-max-filesize', { maxSize: bytesToHuman(maxFileSize) }) }}</span>
+              <template v-if="supportedExtensionsList.length > 0 && supportedExtensionsList.length <= 5">
+                <span class="text-muted">•</span>
+                <span class="fw-semibold text-secondary">{{ $t('label-supported-extensions') }}</span>
                 <span
                   v-for="ext in supportedExtensionsList"
                   :key="ext"
-                  class="badge bg-secondary-subtle text-secondary-emphasis border border-secondary-subtle font-monospace py-1 px-2 me-1"
-                  style="font-size: 0.75rem;"
+                  class="badge bg-secondary-subtle text-secondary-emphasis border border-secondary-subtle font-monospace"
                 >
                   {{ ext }}
                 </span>
-              </span>
-            </template>
+              </template>
+              <details v-else-if="supportedExtensionsList.length > 5" class="d-inline">
+                <summary class="text-secondary cursor-pointer">
+                  {{ $t('label-supported-extensions') }} ({{ supportedExtensionsList.length }} types)
+                </summary>
+                <div class="d-flex flex-wrap gap-1 mt-1">
+                  <span
+                    v-for="ext in supportedExtensionsList"
+                    :key="ext"
+                    class="badge bg-secondary-subtle text-secondary-emphasis border border-secondary-subtle font-monospace"
+                  >
+                    {{ ext }}
+                  </span>
+                </div>
+              </details>
+            </div>
           </div>
           <div
             v-if="invalidFilesSelected"
-            class="alert alert-danger"
+            class="alert alert-danger mt-2 mb-0"
           >
             {{ $t('text-invalid-files-selected') }}
           </div>
           <div
             v-else-if="maxFileSizeExceeded"
-            class="alert alert-danger"
+            class="alert alert-danger mt-2 mb-0"
           >
             {{ $t('text-max-filesize-exceeded', { curSize: bytesToHuman(fileSize), maxSize: bytesToHuman(maxFileSize) }) }}
+          </div>
+          <div
+            v-else-if="maxSecretSizeExceeded"
+            class="alert alert-danger mt-2 mb-0"
+          >
+            {{ $t('text-max-filesize-exceeded', { curSize: bytesToHuman(estimatedPayloadSize), maxSize: bytesToHuman(customize.maxSecretSize) }) }}
           </div>
           <FilesDisplay
             v-if="attachedFiles.length > 0"
@@ -180,6 +237,17 @@
                     {{ r + 1 }} Reads
                   </button>
                 </div>
+                <input
+                  v-if="customize.maxSecretReads > 5"
+                  id="createSecretReads"
+                  v-model.number="selectedReads"
+                  type="number"
+                  class="form-control form-control-sm ms-2"
+                  style="width: 72px;"
+                  min="1"
+                  :max="customize.maxSecretReads"
+                  aria-label="Custom view count"
+                >
               </div>
 
               <div
@@ -345,7 +413,7 @@
 import DOMPurify from "dompurify";
 import { defineComponent } from "vue";
 import appCrypto from "../crypto.ts";
-import { bytesToHuman } from "../helpers";
+import { bytesToHuman, generatePassphrase } from "../helpers";
 import OTSMeta from "../ots-meta";
 import FilesDisplay from "./fileDisplay.vue";
 import GrowArea from "./growarea.vue";
@@ -381,12 +449,6 @@ const defaultExpiryChoices = [
  */
 const internalMaxFileSize = 64 * 1024 * 1024; // 64 MiB
 
-const passwordCharset =
-	"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-const passwordLength = 32;
-const passwordRandomLimit =
-	Math.floor(256 / passwordCharset.length) * passwordCharset.length;
-
 export default defineComponent({
 	components: { FilesDisplay, GrowArea },
 
@@ -395,6 +457,7 @@ export default defineComponent({
 			return (
 				(this.secret.trim().length > 0 || this.selectedFileMeta.length > 0) &&
 				!this.maxFileSizeExceeded &&
+				!this.maxSecretSizeExceeded &&
 				!this.invalidFilesSelected
 			);
 		},
@@ -500,8 +563,20 @@ export default defineComponent({
 				: Math.min(internalMaxFileSize, size);
 		},
 
+		estimatedPayloadSize(): number {
+			const secretBytes = new TextEncoder().encode(this.secret || "").length;
+			const rawAttachmentBytes = this.fileSize;
+			// Match encrypted base64 expansion (~1.33x per base64 pass; attachments encode inside OTSMeta + outer ciphertext)
+			return Math.ceil((secretBytes + rawAttachmentBytes * (16 / 9) + 512) * 1.35);
+		},
+
 		maxFileSizeExceeded(): boolean {
 			return this.fileSize > this.maxFileSize;
+		},
+
+		maxSecretSizeExceeded(): boolean {
+			const maxSecret = Number(this.customize?.maxSecretSize);
+			return Boolean(maxSecret > 0 && this.estimatedPayloadSize > maxSecret);
 		},
 
 		showCreateForm(): boolean {
@@ -520,8 +595,7 @@ export default defineComponent({
 
 		/**
 		 * supportedExtensionsList resolves the array of allowed extension strings (.png, .pdf, .zip)
-		 * to display as badge pills in the file attachment section. It prioritizes server-pre-expanded
-		 * resolvedAcceptedExtensions and falls back to splitting raw acceptedFileTypes string.
+		 * to display in the file attachment section.
 		 */
 		supportedExtensionsList(): string[] {
 			if (
@@ -538,47 +612,6 @@ export default defineComponent({
 			}
 			return [];
 		},
-
-		passphraseEntropyBits(): number {
-			if (!this.customPassphrase) return 0;
-			let poolSize = 0;
-			if (/[a-z]/.test(this.customPassphrase)) poolSize += 26;
-			if (/[A-Z]/.test(this.customPassphrase)) poolSize += 26;
-			if (/[0-9]/.test(this.customPassphrase)) poolSize += 10;
-			if (/[^a-zA-Z0-9]/.test(this.customPassphrase)) poolSize += 32;
-			if (poolSize === 0) poolSize = passwordCharset.length;
-			return Math.round(this.customPassphrase.length * Math.log2(poolSize));
-		},
-
-		passphraseStrengthPercent(): number {
-			const bits = this.passphraseEntropyBits;
-			if (bits === 0) return 0;
-			return Math.min(100, Math.round((bits / 190.5) * 100));
-		},
-
-		passphraseStrengthLabel(): string {
-			const bits = this.passphraseEntropyBits;
-			if (bits < 50) return "Weak";
-			if (bits < 90) return "Moderate";
-			if (bits < 140) return "Good";
-			return "Strong (Enterprise)";
-		},
-
-		passphraseStrengthClass(): string {
-			const bits = this.passphraseEntropyBits;
-			if (bits < 50) return "bg-danger";
-			if (bits < 90) return "bg-warning";
-			if (bits < 140) return "bg-info";
-			return "bg-success";
-		},
-
-		passphraseBadgeClass(): string {
-			const bits = this.passphraseEntropyBits;
-			if (bits < 50) return "bg-danger-subtle text-danger border border-danger-subtle";
-			if (bits < 90) return "bg-warning-subtle text-warning-emphasis border border-warning-subtle";
-			if (bits < 140) return "bg-info-subtle text-info-emphasis border border-info-subtle";
-			return "bg-success-subtle text-success-emphasis border border-success-subtle";
-		},
 	},
 
 	created(): void {
@@ -590,10 +623,11 @@ export default defineComponent({
 			attachedFiles: [],
 			canWrite: null,
 			createRunning: false,
-			customPassphrase: "",
 			draftMessageFormat: "text",
 			draftSenderNote: "",
 			fileSize: 0,
+			isDragging: false,
+			maskSecretInput: false,
 			secret: "",
 			securePassword: null,
 			selectedExpiry: null,
@@ -602,6 +636,7 @@ export default defineComponent({
 			senderMessageFormat: "text",
 			senderNote: "",
 			showMessageModal: false,
+			writeAccessError: false,
 		};
 	},
 
@@ -609,19 +644,6 @@ export default defineComponent({
 
 	methods: {
 		bytesToHuman,
-
-		generateCustomPassphrase(): void {
-			let pass = "";
-			while (pass.length < passwordLength) {
-				const values = window.crypto.getRandomValues(new Uint8Array(passwordLength));
-				for (const n of values) {
-					if (n >= passwordRandomLimit) continue;
-					pass += passwordCharset[n % passwordCharset.length];
-					if (pass.length === passwordLength) break;
-				}
-			}
-			this.customPassphrase = pass;
-		},
 
 		openMessageModal(): void {
 			this.draftSenderNote = this.senderNote;
@@ -694,19 +716,26 @@ export default defineComponent({
 		},
 
 		checkWriteAccess(): Promise<void> {
+			this.writeAccessError = false;
 			return fetch("/api/isWritable", {
 				credentials: "same-origin",
 				method: "GET",
 				redirect: "error",
 			})
 				.then((resp) => {
-					if (resp.status !== 204) {
-						throw new Error(`unexpected status: ${resp.status}`);
+					if (resp.status === 204 || resp.ok) {
+						this.canWrite = true;
+						return;
 					}
-					this.canWrite = true;
+					if (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 405) {
+						this.canWrite = false;
+						return;
+					}
+					throw new Error(`unexpected status: ${resp.status}`);
 				})
 				.catch(() => {
 					this.canWrite = false;
+					this.writeAccessError = true;
 				});
 		},
 
@@ -718,30 +747,7 @@ export default defineComponent({
 
 			// Encoding large files takes a while, prevent duplicate click on "create"
 			this.createRunning = true;
-
-			let password = this.customPassphrase ? this.customPassphrase.trim() : "";
-
-			if (!password) {
-				while (password.length < passwordLength) {
-					const values = window.crypto.getRandomValues(
-						new Uint8Array(passwordLength),
-					);
-
-					for (const n of values) {
-						if (n >= passwordRandomLimit) {
-							continue;
-						}
-
-						password += passwordCharset[n % passwordCharset.length];
-
-						if (password.length === passwordLength) {
-							break;
-						}
-					}
-				}
-			}
-
-			this.securePassword = password;
+			this.securePassword = generatePassphrase(32);
 
 			const meta = new OTSMeta();
 			meta.secret = this.secret;
@@ -767,7 +773,11 @@ export default defineComponent({
 
 					const bodyPayload: any = { secret };
 					if (this.selectedReads > 1) {
-						bodyPayload.reads = this.selectedReads;
+						const cappedReads =
+							this.customize.maxSecretReads > 0
+								? Math.min(this.selectedReads, this.customize.maxSecretReads)
+								: this.selectedReads;
+						bodyPayload.reads = cappedReads;
 					}
 
 					return fetch(reqURL, {
@@ -811,18 +821,11 @@ export default defineComponent({
 		},
 
 		handlePasteFile(file: File): void {
-			this.attachedFiles.push({
-				fileObj: file,
-				id: window.crypto.randomUUID(),
-				name: file.name,
-				size: file.size,
-				type: file.type,
-			});
-			this.updateFileMeta();
+			this.appendFiles([file]);
 		},
 
-		handleSelectFiles(): void {
-			for (const file of this.$refs.createSecretFiles.files) {
+		appendFiles(fileList: FileList | File[]): void {
+			for (const file of fileList) {
 				this.attachedFiles.push({
 					fileObj: file,
 					id: window.crypto.randomUUID(),
@@ -832,27 +835,48 @@ export default defineComponent({
 				});
 			}
 			this.updateFileMeta();
+		},
 
+		handleDropFiles(ev: DragEvent): void {
+			this.isDragging = false;
+			if (ev.dataTransfer?.files?.length) {
+				this.appendFiles(ev.dataTransfer.files);
+			}
+		},
+
+		handleSelectFiles(): void {
+			if (this.$refs.createSecretFiles?.files) {
+				this.appendFiles(this.$refs.createSecretFiles.files);
+			}
 			this.$refs.createSecretFiles.value = "";
 		},
 
 		isAcceptedBy(fileMeta: any, accept: string): boolean {
+			const fileNameLower = (fileMeta.name || "").toLowerCase();
 			if (
 				Array.isArray((this.customize as any).resolvedAcceptedExtensions) &&
-				(this.customize as any).resolvedAcceptedExtensions.length > 0
-			) {
-				const fileNameLower = (fileMeta.name || "").toLowerCase();
-				return (this.customize as any).resolvedAcceptedExtensions.some(
+				(this.customize as any).resolvedAcceptedExtensions.length > 0 &&
+				(this.customize as any).resolvedAcceptedExtensions.some(
 					(ext: string) => fileNameLower.endsWith(ext.toLowerCase()),
-				);
+				)
+			) {
+				return true;
 			}
 
 			const raw = accept.trim().toLowerCase();
 			if (!raw) return true;
 
+			const fileTypeLower = (fileMeta.type || "").toLowerCase();
+			if (raw.endsWith("/*")) {
+				return fileTypeLower.startsWith(raw.slice(0, -1));
+			}
+			if (raw.includes("/")) {
+				return fileTypeLower === raw;
+			}
+
 			let ext = raw.replace(/^\*/, "").trim();
 			if (!ext.startsWith(".")) ext = "." + ext;
-			return (fileMeta.name || "").toLowerCase().endsWith(ext);
+			return fileNameLower.endsWith(ext);
 		},
 
 		updateFileMeta(): void {

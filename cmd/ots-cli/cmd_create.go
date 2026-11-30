@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -37,11 +38,6 @@ var createCmd = &cobra.Command{
 	RunE: createRunE,
 }
 
-func registerHTTPAuthFlags(cmd *cobra.Command) {
-	cmd.Flags().StringSliceP("header", "H", nil, "Headers to include in the request (i.e. 'Authorization: Token ...')")
-	cmd.Flags().StringP("user", "u", "", "Username / Password for basic auth, specified as 'user:pass'")
-}
-
 func init() {
 	defaultInstance := "http://127.0.0.1:3000/"
 	if inst := os.Getenv("OTS_INSTANCE"); inst != "" {
@@ -53,9 +49,10 @@ func init() {
 	createCmd.Flags().StringSliceP("file", "f", nil, "File(s) to attach to the secret")
 	createCmd.Flags().StringP("note", "n", "", "Secret / note text content to encrypt")
 	createCmd.Flags().Bool("no-text", false, "Disable secret read (create a secret with only files)")
+	createCmd.Flags().Bool("no-trim", false, "Preserve leading and trailing whitespace in secret content")
+	createCmd.Flags().Bool("raw", false, "Submit encrypted payload directly via /api/create/raw binary endpoint")
 	createCmd.Flags().IntP("reads", "r", 1, "Number of allowed views before secret is permanently destroyed")
 	createCmd.Flags().String("secret-from", "-", `File to read the secret content from ("-" for STDIN)`)
-	registerHTTPAuthFlags(createCmd)
 	rootCmd.AddCommand(createCmd)
 }
 
@@ -115,16 +112,27 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 		return fmt.Errorf("getting reads flag: %w", err)
 	}
 
+	rawMode, _ := cmd.Flags().GetBool("raw")
+
 	// Execute sanity checks
 	if err = client.SanityCheck(instanceURL, secret); err != nil {
 		return fmt.Errorf("sanity checking secret: %w", err)
 	}
 
 	// Create the secret
-	secretURL, expiresAt, err := client.CreateWithOpts(instanceURL, secret, client.CreateOpts{
+	opts := client.CreateOpts{
 		ExpireIn: expire,
 		Reads:    reads,
-	})
+	}
+	var (
+		secretURL string
+		expiresAt time.Time
+	)
+	if rawMode {
+		secretURL, expiresAt, err = client.CreateRawWithOpts(instanceURL, secret, opts)
+	} else {
+		secretURL, expiresAt, err = client.CreateWithOpts(instanceURL, secret, opts)
+	}
 	if err != nil {
 		return fmt.Errorf("creating secret: %w", err)
 	}
@@ -142,9 +150,15 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 
 func constructHTTPClient(cmd *cobra.Command) (*http.Client, error) {
 	basic, _ := cmd.Flags().GetString("user")
+	if basic == "" {
+		basic, _ = rootCmd.PersistentFlags().GetString("user")
+	}
 	headers, _ := cmd.Flags().GetStringSlice("header")
+	if len(headers) == 0 {
+		headers, _ = rootCmd.PersistentFlags().GetStringSlice("header")
+	}
 
-	if basic == "" && headers == nil {
+	if basic == "" && len(headers) == 0 {
 		// No authorization needed
 		return http.DefaultClient, nil
 	}
@@ -171,6 +185,13 @@ func constructHTTPClient(cmd *cobra.Command) (*http.Client, error) {
 	return &http.Client{Transport: t}, nil
 }
 
+func applyTrim(content string, noTrim bool) string {
+	if noTrim {
+		return content
+	}
+	return strings.TrimSpace(content)
+}
+
 func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
 	noteFlag, err := cmd.Flags().GetString("note")
 	if err != nil {
@@ -192,6 +213,8 @@ func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
 		return "", nil
 	}
 
+	noTrim, _ := cmd.Flags().GetBool("no-trim")
+
 	secretSourceName, err := cmd.Flags().GetString("secret-from")
 	if err != nil {
 		return "", fmt.Errorf("getting secret-from flag: %w", err)
@@ -207,7 +230,7 @@ func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("reading secret-from file: %w", err)
 		}
-		return strings.TrimSpace(string(secretContent)), nil
+		return applyTrim(string(secretContent), noTrim), nil
 	}
 
 	// Handled secret-from "-" (STDIN)
@@ -224,8 +247,10 @@ func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
 	if isTerminal {
 		fmt.Print("Enter secret note content: ")
 		scanner := bufio.NewScanner(os.Stdin)
+		const maxInteractiveScanBytes = 10 * 1024 * 1024
+		scanner.Buffer(make([]byte, 0, 64*1024), maxInteractiveScanBytes)
 		if scanner.Scan() {
-			return strings.TrimSpace(scanner.Text()), nil
+			return applyTrim(scanner.Text(), noTrim), nil
 		}
 		if err := scanner.Err(); err != nil {
 			return "", fmt.Errorf("reading interactive note input: %w", err)
@@ -239,7 +264,7 @@ func getSecretContent(cmd *cobra.Command, args []string) (string, error) {
 		return "", fmt.Errorf("reading secret content from stdin: %w", err)
 	}
 
-	return strings.TrimSpace(string(secretContent)), nil
+	return applyTrim(string(secretContent), noTrim), nil
 }
 
 func (a authRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {

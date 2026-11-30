@@ -2,13 +2,14 @@ package main
 
 import (
 	"compress/gzip"
-	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,9 +20,24 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
-func requestInSubnetList(r *http.Request, subnets []string) bool {
+func parseCIDRs(subnets []string) []*net.IPNet {
 	if len(subnets) == 0 {
-		// No subnets specififed: None allowed (without doing the parsing)
+		return nil
+	}
+	nets := make([]*net.IPNet, 0, len(subnets))
+	for _, sn := range subnets {
+		_, netw, err := net.ParseCIDR(strings.TrimSpace(sn))
+		if err != nil {
+			logrus.WithError(err).WithField("subnet", sn).Warn("invalid subnet specified")
+			continue
+		}
+		nets = append(nets, netw)
+	}
+	return nets
+}
+
+func requestInParsedSubnets(r *http.Request, nets []*net.IPNet) bool {
+	if len(nets) == 0 {
 		return false
 	}
 
@@ -33,23 +49,21 @@ func requestInSubnetList(r *http.Request, subnets []string) bool {
 
 	remoteIP := net.ParseIP(remote)
 	if remoteIP == nil {
-		logrus.WithError(err).Error("parsing remote address")
+		logrus.Error("parsing remote IP address")
 		return false
 	}
 
-	for _, sn := range subnets {
-		_, netw, err := net.ParseCIDR(sn)
-		if err != nil {
-			logrus.WithError(err).WithField("subnet", sn).Warn("invalid subnet specified")
-			continue
-		}
-
+	for _, netw := range nets {
 		if netw.Contains(remoteIP) {
 			return true
 		}
 	}
 
 	return false
+}
+
+func requestInSubnetList(r *http.Request, subnets []string) bool {
+	return requestInParsedSubnets(r, parseCIDRs(subnets))
 }
 
 func updateStoredSecretsCount(store storage.Storage, collector *metrics.Collector) {
@@ -90,10 +104,26 @@ func (f fsStack) ReadFile(name string) ([]byte, error) {
 	return nil, fs.ErrNotExist
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
+func isPrecompressedAsset(urlPath string) bool {
+	switch strings.ToLower(path.Ext(urlPath)) {
+	case ".woff2", ".woff", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".gz", ".zip", ".br":
+		return true
+	default:
+		return false
+	}
+}
+
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	gz          *gzip.Writer
 	wroteHeader bool
+	compressed  bool
 }
 
 func (w *gzipResponseWriter) WriteHeader(code int) {
@@ -109,6 +139,7 @@ func (w *gzipResponseWriter) WriteHeader(code int) {
 		return
 	}
 
+	w.compressed = true
 	w.Header().Set("Content-Encoding", "gzip")
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -117,7 +148,7 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	if w.Header().Get("Content-Encoding") == "gzip" {
+	if w.compressed {
 		return w.gz.Write(b)
 	}
 	return w.ResponseWriter.Write(b)
@@ -125,20 +156,24 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") || isPrecompressedAsset(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		gz := gzip.NewWriter(w)
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(w)
 		gzw := &gzipResponseWriter{
 			ResponseWriter: w,
 			gz:             gz,
 		}
 		defer func() {
-			if gzw.Header().Get("Content-Encoding") == "gzip" {
+			if gzw.compressed {
 				_ = gz.Close()
 			}
+			gz.Reset(io.Discard)
+			gzipWriterPool.Put(gz)
 		}()
 
 		next.ServeHTTP(gzw, r)
@@ -179,9 +214,9 @@ func (c CSP) Add(directive, src string) {
 }
 
 func (c CSP) String() string {
-	var parts []string
-	for k, v := range c {
-		parts = append(parts, fmt.Sprintf("%s %s", k, strings.Join(v, " ")))
+	parts := make([]string, 0, len(c))
+	for _, k := range slices.Sorted(maps.Keys(c)) {
+		parts = append(parts, fmt.Sprintf("%s %s", k, strings.Join(c[k], " ")))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -198,48 +233,4 @@ func CSPSrcNonce(nonce string) string {
 
 func (c CSP) ToHeaderValue() string {
 	return c.String()
-}
-
-var byteBufferPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 64*1024) // 64KB buffer pool
-		return &b
-	},
-}
-
-// DecodeBase64Pooled decodes input Base64 using a zero-allocation sync.Pool buffer
-func DecodeBase64Pooled(s string) ([]byte, error) {
-	bufPtr := byteBufferPool.Get().(*[]byte)
-	defer byteBufferPool.Put(bufPtr)
-
-	buf := *bufPtr
-	enc := base64.StdEncoding
-	if strings.Contains(s, "-") || strings.Contains(s, "_") {
-		enc = base64.RawURLEncoding
-	}
-
-	decodedLen := enc.DecodedLen(len(s))
-	if decodedLen > len(buf) {
-		return enc.DecodeString(s)
-	}
-
-	n, err := enc.Decode(buf[:decodedLen], []byte(s))
-	if err != nil {
-		return base64.URLEncoding.DecodeString(s)
-	}
-
-	res := make([]byte, n)
-	copy(res, buf[:n])
-	return res, nil
-}
-
-// GenerateUUID returns an RFC 4122 compliant version 4 UUID string using Go core crypto/rand
-func GenerateUUID() string {
-	var b [16]byte
-	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())
-	}
-	b[6] = (b[6] & 0x0f) | 0x40 // Version 4
-	b[8] = (b[8] & 0x3f) | 0x80 // Variant RFC 4122
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }

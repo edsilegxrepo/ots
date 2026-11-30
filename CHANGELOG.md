@@ -3,6 +3,24 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.4] - 2026-11-22
+
+### Changed
+- **Server Consolidation, CSRF Protection & Middleware Performance (`main.go`, `api.go`, `helpers.go`, `ratelimit.go`, `pkg/metrics/`, `pkg/auth/`, `pkg/storage/`):**
+  - Encapsulated server runtime state into `Server` in `main.go`, confined `cust.OverlayFSPath` through `os.OpenRoot`, pre-compiled `MetricsAllowedSubnets` (`parseCIDRs`), added Go stdlib `http.NewCrossOriginProtection()` CSRF middleware, sorted `CSP.String()` directives, and added `Cache-Control: public, max-age=86400` on static assets.
+  - Extracted shared `enforceRateLimit` and `parseValidatedExpiry` helpers in `api.go`, enforced `DisableExpiryOverride` and `reads == 1` validation on `/api/create/raw`, validated form-urlencoded `reads` in `/api/create`, and refactored `pkg/metrics` to isolated per-collector Prometheus registries (`NewWithRegistry`) with pointer receivers.
+  - Pooled `*gzip.Writer` in `gzipMiddleware` (`Vary: Accept-Encoding`, skipping `.woff2` and precompressed asset formats), switched `ipRateLimiter.Allow` / `cleanup` to in-place slice filtering and `getClientIP` to zero-allocation right-to-left `X-Forwarded-For` scanning, deduplicated `GenerateUUID()` into `pkg/storage` (panicking fail-closed on `crypto/rand` failure), and pruned dead code (`DecodeBase64Pooled`/`byteBufferPool`, `extractOTSAttachedFilenames`, `apiServer`/`newAPI`, `HTPasswdConfig`, `IsFeatureAllowed`).
+- **Client SDK, Crypto Modernization & CLI Flag Alignment (`pkg/client/`, `pkg/customization/`, `cmd/ots-cli/`):**
+  - Migrated `pkg/client/crypto.go` PBKDF2 key derivation to stdlib `crypto/pbkdf2`, gated legacy OpenSSL `openSSLMD5KDF` decryption behind opt-in `AllowLegacyMD5`, and zeroed derived key/IV/padded slices cleanly.
+  - Exposed `maxSecretSize` in `/api/settings` (`pkg/customization`), enforced `ErrSecretTooLarge` in `SanityCheck`, synced Go `Secret` (`OTSMeta`) with `src/ots-meta.js` (`Message`, `MessageFormat`, `Version`), enforced `Reads <= 1` (`ErrInvalidInput`) on raw creation, and fixed `BurnWithContext` to use `u.JoinPath(".", "api", "burn", url.PathEscape(secretID))` with `RawQuery` cleared.
+  - Promoted `--user` and `--header` to `rootCmd.PersistentFlags()`, added `--key` on `fetch` and `--raw` / `--no-trim` (plus 10 MiB interactive scanner buffer) on `create`, enabled authenticated requests in `info`, deduplicated password generation across `cmd/ots-cli` onto `client.GeneratePassword`, changed `--users-file` default to `/etc/ots/users.yaml`, and enforced strict `--provider` validation in `user add`.
+- **Frontend Cleanup, Enterprise UI/UX & Tooling (`src/`, `frontend/index.html`, `ci/translate/`, `package.json`, `tsconfig.json`):**
+  - Updated `navbar.vue` to receive `customize` via props, guard `window.getTheme?.()`, constrain `appIcon` height (`28px`), and expose a locale switcher when multiple locales are active; added `mustToJson` for `window.version` in `frontend/index.html`; deduplicated `generatePassphrase` in `src/helpers.ts`; removed dead `fixTooltip` in `qr-button.vue`; fixed MIME wildcard fallback (`image/*`), `/api/isWritable` connectivity error handling, and `maxSecretReads > 5` support in `create.vue`.
+  - Applied enterprise UI polish: centered `860px` container (`ots-vault-container`), concise `AES-256-GCM` badge, drag-and-drop file dropzone with quota display and collapsible extension list, secret input masking toggle, 2-tab Single Link / Split-Channel delivery view with separated Burn footer in `display-url.vue`, masked `#decryptionKeyInput` toggle + Enter submit and theme-adaptive contrast tokens (`bg-body-tertiary text-body`) in `secret-display.vue`, and data-driven tabs + `mailto:` action in `message-modal.vue`.
+  - Removed obsolete `ToJSON()` in `ci/translate/translation.go`, omitted incomplete (`<100%`) translations during `ci/translate` JS rendering, initialized root `go.work`, added `tsconfig.json` (`^6.0.0` TypeScript for `@typescript-eslint`), ran `tools/modules_update.sh --js --verify`, and rebuilt embedded `frontend/app.js`.
+
+---
+
 ## [v1.50.3] - 2026-11-21
 
 ### Fixed

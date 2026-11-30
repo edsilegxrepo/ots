@@ -92,7 +92,7 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 	cutoff := now.Add(-l.window)
 
 	existing := shard.requests[ip]
-	valid := make([]time.Time, 0, len(existing)+1)
+	valid := existing[:0]
 	for _, t := range existing {
 		if t.After(cutoff) {
 			valid = append(valid, t)
@@ -116,7 +116,7 @@ func (l *ipRateLimiter) cleanup() {
 	for _, shard := range l.shards {
 		shard.mu.Lock()
 		for ip, timestamps := range shard.requests {
-			var valid []time.Time
+			valid := timestamps[:0]
 			for _, t := range timestamps {
 				if t.After(cutoff) {
 					valid = append(valid, t)
@@ -177,11 +177,12 @@ func getClientIP(r *http.Request) string {
 	}
 
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Walk right-to-left skipping known trusted proxy hops to prevent leftmost-header spoofing.
-		parts := strings.Split(xff, ",")
+		// Walk right-to-left skipping known trusted proxy hops without slice allocation.
 		var lastValidIP net.IP
-		for i := len(parts) - 1; i >= 0; i-- {
-			parsed := net.ParseIP(strings.TrimSpace(parts[i]))
+		for end := len(xff); end > 0; {
+			comma := strings.LastIndexByte(xff[:end], ',')
+			part := strings.TrimSpace(xff[comma+1 : end])
+			parsed := net.ParseIP(part)
 			if parsed == nil {
 				break
 			}
@@ -189,6 +190,10 @@ func getClientIP(r *http.Request) string {
 			if !isTrustedProxyIP(parsed) {
 				return parsed.String()
 			}
+			if comma < 0 {
+				break
+			}
+			end = comma
 		}
 		if lastValidIP != nil {
 			return lastValidIP.String()

@@ -12,8 +12,9 @@
         />
         <img
           v-else
-          class="me-1"
+          class="me-2 ots-brand-icon"
           :src="appIcon"
+          :alt="customize.appTitle || 'OTS'"
         >
         <span v-if="!customize.disableAppTitle">{{ customize.appTitle }}</span>
       </a>
@@ -53,6 +54,21 @@
             </a>
           </li>
         </ul>
+        <select
+          v-if="availableLocales.length > 1"
+          v-model="selectedLocale"
+          class="form-select form-select-sm w-auto me-2"
+          aria-label="Language"
+          @change="changeLocale"
+        >
+          <option
+            v-for="loc in availableLocales"
+            :key="loc"
+            :value="loc"
+          >
+            {{ loc.toUpperCase() }}
+          </option>
+        </select>
         <form
           v-if="!customize.disableThemeSwitcher"
           class="d-flex align-items-center btn-group"
@@ -112,19 +128,22 @@ import { defineComponent } from "vue";
 
 export default defineComponent({
 	computed: {
-		appIcon(): string {
-			// Use specified icon or fall back to null
-			const appIcon = (this.$parent as any)?.customize?.appIcon || null;
-			// Use specified icon or fall back to light-mode appIcon (which might be null)
-			const darkIcon = (this.$parent as any)?.customize?.appIconDark || appIcon;
+		appIcon(): string | null {
+			const appIcon = this.customize?.appIcon || null;
+			const darkIcon = this.customize?.appIconDark || appIcon;
+			const resolvedTheme =
+				this.theme === "auto"
+					? typeof window.getTheme === "function"
+						? window.getTheme()
+						: "light"
+					: this.theme;
 
-			return (this.theme === "auto" ? window.getTheme() : this.theme) === "dark"
-				? darkIcon
-				: appIcon;
+			return resolvedTheme === "dark" ? darkIcon : appIcon;
 		},
 
-		customize(): any {
-			return (this.$parent as any)?.customize || {};
+		availableLocales(): string[] {
+			const locales = (this.$i18n as any)?.availableLocales;
+			return Array.isArray(locales) ? locales : [];
 		},
 	},
 
@@ -132,10 +151,20 @@ export default defineComponent({
 		return {
 			intTheme: "",
 			isNavCollapsed: true,
+			selectedLocale: ((this.$i18n as any)?.locale as string) || "en",
 		};
 	},
 
 	emits: ["navigate", "update:theme", "show-explanation"],
+
+	methods: {
+		changeLocale(): void {
+			if (this.$i18n) {
+				(this.$i18n as any).locale = this.selectedLocale;
+			}
+			document.cookie = `lang=${encodeURIComponent(this.selectedLocale)}; path=/; max-age=31536000; SameSite=Lax`;
+		},
+	},
 
 	mounted(): void {
 		this.intTheme = this.theme;
@@ -144,6 +173,12 @@ export default defineComponent({
 	name: "AppNavbar",
 
 	props: {
+		customize: {
+			default: () => window.OTSCustomize || {},
+			required: false,
+			type: Object,
+		},
+
 		theme: {
 			required: true,
 			type: String,

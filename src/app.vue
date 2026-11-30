@@ -2,11 +2,12 @@
   <div id="app">
     <app-navbar
       v-model:theme="theme"
+      :customize="customize"
       @navigate="navigate"
       @show-explanation="showExplanationModal = true"
     />
 
-    <div class="container mt-4">
+    <div class="container ots-vault-container mt-4">
       <div
         v-if="error"
         class="row justify-content-center"

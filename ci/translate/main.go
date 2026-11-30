@@ -141,10 +141,25 @@ func main() {
 
 	logrus.Info("updating JS embedded translations...")
 
-	// Copy reference for rendering
-	tf.Translations[tf.Reference.LanguageKey] = &tf.Reference
+	// Omit incomplete (<100%) translations from JS output while preserving all languages in i18n.yaml
+	renderTF := translationFile{
+		Reference:    tf.Reference,
+		Translations: make(map[string]*translationMapping, len(tf.Translations)+1),
+	}
+	for lang, tm := range tf.Translations {
+		missing, extra, wrongType := tm.Translations.GetErrorKeys(tf.Reference.Translations)
+		if len(missing) == 0 && len(extra) == 0 && len(wrongType) == 0 {
+			renderTF.Translations[lang] = tm
+		} else {
+			logrus.WithFields(logrus.Fields{
+				"lang":    lang,
+				"missing": len(missing),
+			}).Warn("omitting incomplete (<100%) translation from rendered JS")
+		}
+	}
+	renderTF.Translations[tf.Reference.LanguageKey] = &tf.Reference
 
-	if err = renderJSFile(tf); err != nil {
+	if err = renderJSFile(renderTF); err != nil {
 		logrus.WithError(err).Fatal("rendering JS output")
 	}
 }

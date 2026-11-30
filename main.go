@@ -63,26 +63,39 @@ const (
 	ExitFileIOError     = 6
 )
 
-var (
-	cfg struct {
-		Customize      string `flag:"customize" default:"" description:"Customize-File to load"`
-		Listen         string `flag:"listen" default:":3000" description:"IP/Port to listen on"`
-		LogRequests    bool   `flag:"log-requests" default:"true" description:"Enable request logging"`
-		LogLevel       string `flag:"log-level" default:"info" description:"Set log level (debug, info, warning, error)"`
-		LogFilePath    string `flag:"log-file-path" default:"" description:"Path to file for appending log output (e.g. /var/log/ots.log)"`
-		LogFormat      string `flag:"log-format" default:"text" description:"Set log output format (text, json, ndjson)"`
-		SecretExpiry   int64  `flag:"secret-expiry" default:"86400" description:"Maximum expiry of the stored secrets in seconds"`
-		StorageType    string `flag:"storage-type" default:"mem" description:"Storage to use for putting secrets to"`
-		VersionAndExit bool   `flag:"version" default:"false" description:"Print version information and exit"`
-		EnableTLS      bool   `flag:"enable-tls" default:"false" description:"Enable HTTPS/TLS"`
-		CertFile       string `flag:"cert-file" default:"" description:"Path to the TLS certificate file"`
-		KeyFile        string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
-		IAMConfigFile  string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
-	}
+type serverConfig struct {
+	Customize      string `flag:"customize" default:"" description:"Customize-File to load"`
+	Listen         string `flag:"listen" default:":3000" description:"IP/Port to listen on"`
+	LogRequests    bool   `flag:"log-requests" default:"true" description:"Enable request logging"`
+	LogLevel       string `flag:"log-level" default:"info" description:"Set log level (debug, info, warning, error)"`
+	LogFilePath    string `flag:"log-file-path" default:"" description:"Path to file for appending log output (e.g. /var/log/ots.log)"`
+	LogFormat      string `flag:"log-format" default:"text" description:"Set log output format (text, json, ndjson)"`
+	SecretExpiry   int64  `flag:"secret-expiry" default:"86400" description:"Maximum expiry of the stored secrets in seconds"`
+	StorageType    string `flag:"storage-type" default:"mem" description:"Storage to use for putting secrets to"`
+	VersionAndExit bool   `flag:"version" default:"false" description:"Print version information and exit"`
+	EnableTLS      bool   `flag:"enable-tls" default:"false" description:"Enable HTTPS/TLS"`
+	CertFile       string `flag:"cert-file" default:"" description:"Path to the TLS certificate file"`
+	KeyFile        string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
+	IAMConfigFile  string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
+}
 
-	assets   fsStack
-	cust     customization.Customize
-	indexTpl *template.Template
+// Server encapsulates runtime HTTP dependencies without relying on implicit package state inside handlers.
+type Server struct {
+	cfg         serverConfig
+	cust        customization.Customize
+	assets      fsStack
+	indexTpl    *template.Template
+	api         *APIServer
+	metricsNets []*net.IPNet
+}
+
+var (
+	cfg serverConfig
+
+	assets            fsStack
+	overlayRootHandle *os.Root
+	cust              customization.Customize
+	indexTpl          *template.Template
 
 	version = "dev"
 )
@@ -220,7 +233,16 @@ func initApp() (*os.File, error) {
 	assets = append(assets, frontendFS)
 
 	if cust.OverlayFSPath != "" {
-		assets = append(fsStack{os.DirFS(cust.OverlayFSPath)}, assets...)
+		overlayRoot, err := os.OpenRoot(cust.OverlayFSPath)
+		if err != nil {
+			if logFile != nil {
+				logrus.SetOutput(os.Stderr)
+				_ = logFile.Close()
+			}
+			return nil, fmt.Errorf("%w: opening overlay-fs path %q: %w", errFileIO, cust.OverlayFSPath, err)
+		}
+		overlayRootHandle = overlayRoot
+		assets = append(fsStack{overlayRoot.FS()}, assets...)
 	}
 
 	cfg.Listen = hardenListener(cfg.Listen, cfg.EnableTLS)
@@ -245,6 +267,13 @@ func run() int {
 			if closeErr := logFile.Close(); closeErr != nil {
 				logrus.WithError(closeErr).Error("closing log file")
 			}
+		}()
+	}
+
+	if overlayRootHandle != nil {
+		defer func() {
+			_ = overlayRootHandle.Close()
+			overlayRootHandle = nil
 		}()
 	}
 
@@ -374,37 +403,54 @@ func main() {
 	os.Exit(run())
 }
 
+func newDefaultServer(api *APIServer) *Server {
+	return &Server{
+		cfg:         cfg,
+		cust:        cust,
+		assets:      assets,
+		indexTpl:    indexTpl,
+		api:         api,
+		metricsNets: parseCIDRs(cust.MetricsAllowedSubnets),
+	}
+}
+
 func setupHTTPHandler(api *APIServer) (http.Handler, int, error) {
+	return newDefaultServer(api).handler()
+}
+
+func (s *Server) handler() (http.Handler, int, error) {
 	r := mux.NewRouter()
 
-	api.Register(r.PathPrefix("/api").Subrouter())
+	if s.api != nil {
+		s.api.Register(r.PathPrefix("/api").Subrouter())
 
-	metricsHandler := handleRemoveAcceptEncoding(metrics.Handler())
-	r.HandleFunc("/metrics", func(w http.ResponseWriter, req *http.Request) {
-		if !requestInSubnetList(req, cust.MetricsAllowedSubnets) {
-			http.Error(w, "403 forbidden", http.StatusForbidden)
-			return
-		}
-		metricsHandler.ServeHTTP(w, req)
-	}).Methods(http.MethodGet)
+		metricsHandler := handleRemoveAcceptEncoding(s.api.collector.Handler())
+		r.HandleFunc("/metrics", func(w http.ResponseWriter, req *http.Request) {
+			if !requestInParsedSubnets(req, s.metricsNets) {
+				http.Error(w, "403 forbidden", http.StatusForbidden)
+				return
+			}
+			metricsHandler.ServeHTTP(w, req)
+		}).Methods(http.MethodGet)
+	}
 
-	r.HandleFunc("/robots.txt", handleRobots).
+	r.HandleFunc("/robots.txt", s.handleRobots).
 		Methods(http.MethodGet)
-	r.HandleFunc("/", handleIndex).
+	r.HandleFunc("/", s.handleIndex).
 		Methods(http.MethodGet)
-	r.PathPrefix("/").HandlerFunc(assetDelivery).
+	r.PathPrefix("/").HandlerFunc(s.assetDelivery).
 		Methods(http.MethodGet)
 
-	var hdl http.Handler = r
+	hdl := http.NewCrossOriginProtection().Handler(r)
 
-	if cfg.IAMConfigFile != "" {
-		iamData, err := os.ReadFile(cfg.IAMConfigFile)
+	if s.cfg.IAMConfigFile != "" {
+		iamData, err := os.ReadFile(s.cfg.IAMConfigFile)
 		if err != nil {
-			return nil, ExitConfigError, fmt.Errorf("reading iam-config file '%s': %w", cfg.IAMConfigFile, err)
+			return nil, ExitConfigError, fmt.Errorf("reading iam-config file '%s': %w", s.cfg.IAMConfigFile, err)
 		}
 		iamCfg, err := auth.LoadIAMConfig(iamData)
 		if err != nil {
-			return nil, ExitConfigError, fmt.Errorf("parsing iam-config YAML '%s': %w", cfg.IAMConfigFile, err)
+			return nil, ExitConfigError, fmt.Errorf("parsing iam-config YAML '%s': %w", s.cfg.IAMConfigFile, err)
 		}
 		var localAuth *auth.LocalAuthenticator
 		if iamCfg.Connector == "local" || iamCfg.UsersFilePath != "" {
@@ -422,26 +468,26 @@ func setupHTTPHandler(api *APIServer) (http.Handler, int, error) {
 		}
 		hdl = authMW.Handler(hdl)
 		logrus.WithFields(logrus.Fields{
-			"iam_config": cfg.IAMConfigFile,
+			"iam_config": s.cfg.IAMConfigFile,
 			"connector":  iamCfg.Connector,
 		}).Info("IAM Authentication middleware enabled")
 	}
 
-	hdl = securityHeadersMiddleware(hdl)
+	hdl = s.securityHeadersMiddleware(hdl)
 	hdl = gzipMiddleware(hdl)
-	if cfg.LogRequests {
+	if s.cfg.LogRequests {
 		hdl = httpLoggerMiddleware(hdl)
 	}
 
 	return hdl, ExitSuccess, nil
 }
 
-func securityHeadersMiddleware(next http.Handler) http.Handler {
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer-when-downgrade")
-		if cfg.EnableTLS {
+		if s.cfg.EnableTLS {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		next.ServeHTTP(w, r)
@@ -449,6 +495,10 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 }
 
 func assetDelivery(w http.ResponseWriter, r *http.Request) {
+	newDefaultServer(nil).assetDelivery(w, r)
+}
+
+func (s *Server) assetDelivery(w http.ResponseWriter, r *http.Request) {
 	assetName := strings.TrimLeft(r.URL.Path, "/")
 
 	dot := strings.LastIndex(assetName, ".")
@@ -459,13 +509,14 @@ func assetDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ext := assetName[dot:]
-	assetData, err := assets.ReadFile(assetName)
+	assetData, err := s.assets.ReadFile(assetName)
 	if err != nil {
 		http.Error(w, "404 not found", http.StatusNotFound)
 		return
 	}
 
 	w.Header().Set("Content-Type", mime.TypeByExtension(ext))
+	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// Safe: Serving static binary/text frontend asset bytes read from embedded filesystem
 	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
@@ -474,9 +525,13 @@ func assetDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func handleRobots(w http.ResponseWriter, _ *http.Request) {
+func handleRobots(w http.ResponseWriter, r *http.Request) {
+	newDefaultServer(nil).handleRobots(w, r)
+}
+
+func (s *Server) handleRobots(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if cust.IsSearchIndexDisabled() {
+	if s.cust.IsSearchIndexDisabled() {
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
 		_, _ = fmt.Fprintln(w, "User-agent: *")
 		_, _ = fmt.Fprintln(w, "Disallow: /")
@@ -487,7 +542,11 @@ func handleRobots(w http.ResponseWriter, _ *http.Request) {
 	_, _ = fmt.Fprintln(w, "Allow: /")
 }
 
-func handleIndex(w http.ResponseWriter, _ *http.Request) {
+func handleIndex(w http.ResponseWriter, r *http.Request) {
+	newDefaultServer(nil).handleIndex(w, r)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	inlineContentNonce := make([]byte, scriptNonceSize)
 	if _, err := rand.Read(inlineContentNonce); err != nil {
 		logrus.WithError(err).Error("generating script nonce")
@@ -507,19 +566,19 @@ func handleIndex(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("X-Xss-Protection", "1; mode=block")
 	w.Header().Set("Content-Security-Policy", policy.ToHeaderValue())
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if cust.IsSearchIndexDisabled() {
+	if s.cust.IsSearchIndexDisabled() {
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
 	}
 
-	if err := indexTpl.Execute(w, struct {
+	if err := s.indexTpl.Execute(w, struct {
 		Customize          customization.Customize
 		InlineContentNonce string
 		MaxSecretExpiry    int64
 		Version            string
 	}{
-		Customize:          cust,
+		Customize:          s.cust,
 		InlineContentNonce: inlineContentNonceStr,
-		MaxSecretExpiry:    cfg.SecretExpiry,
+		MaxSecretExpiry:    s.cfg.SecretExpiry,
 		Version:            version,
 	}); err != nil {
 		logrus.WithError(err).Error("executing index template")

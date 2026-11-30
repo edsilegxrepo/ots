@@ -35,13 +35,24 @@
         <p v-html="$t('text-pre-reveal-hint')" />
         <div v-if="!securePassword" class="mb-3">
           <label for="decryptionKeyInput" class="form-label">Enter Decryption Key:</label>
-          <input
-            id="decryptionKeyInput"
-            v-model="inputPassword"
-            type="text"
-            class="form-control"
-            placeholder="Paste or enter decryption key..."
-          >
+          <div class="input-group">
+            <input
+              id="decryptionKeyInput"
+              v-model="inputPassword"
+              :type="showDecryptionKey ? 'text' : 'password'"
+              class="form-control font-monospace"
+              placeholder="Paste or enter decryption key..."
+              @keyup.enter="!secretLoading && inputPassword && requestSecret()"
+            >
+            <button
+              type="button"
+              class="btn btn-outline-secondary"
+              :title="showDecryptionKey ? 'Hide decryption key' : 'Show decryption key'"
+              @click="showDecryptionKey = !showDecryptionKey"
+            >
+              <i :class="showDecryptionKey ? 'fas fa-eye-slash' : 'fas fa-eye'" />
+            </button>
+          </div>
         </div>
         <button
           class="btn btn-success"
@@ -65,11 +76,11 @@
               <i class="fas fa-envelope-open-text me-1" /> {{ $t('text-message-title') }}
             </span>
             <div class="d-flex align-items-center gap-2">
-              <span class="badge bg-info text-dark rounded-pill px-3 py-2 font-monospace">{{ senderMessageFormat }}</span>
+              <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle rounded-pill px-3 py-2 font-monospace">{{ senderMessageFormat }}</span>
               <button
                 v-if="senderMessageFormat === 'html' || senderMessageFormat === 'md'"
                 type="button"
-                class="btn btn-sm btn-outline-info text-dark shadow-sm py-0 px-2"
+                class="btn btn-sm btn-outline-info shadow-sm py-0 px-2"
                 style="font-size: 0.75rem;"
                 @click="showRawNote = !showRawNote"
               >
@@ -84,13 +95,13 @@
           </div>
           <div class="card-body p-3">
             <!-- Raw Source Mode -->
-            <pre v-if="showRawNote" class="mb-0 font-monospace text-wrap bg-dark text-light p-3 rounded border">{{ senderNote }}</pre>
+            <pre v-if="showRawNote" class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border">{{ senderNote }}</pre>
 
             <!-- Plain Text Format -->
-            <pre v-else-if="senderMessageFormat === 'text'" class="mb-0 font-monospace text-wrap bg-body-tertiary p-3 rounded border">{{ senderNote }}</pre>
+            <pre v-else-if="senderMessageFormat === 'text'" class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border">{{ senderNote }}</pre>
             
             <!-- JSON Format -->
-            <pre v-else-if="senderMessageFormat === 'json'" class="mb-0 font-monospace text-wrap bg-dark text-light p-3 rounded border">{{ formattedJSONMessage }}</pre>
+            <pre v-else-if="senderMessageFormat === 'json'" class="mb-0 font-monospace text-wrap bg-body-tertiary text-body p-3 rounded border">{{ formattedJSONMessage }}</pre>
 
             <!-- Markdown / HTML Format -->
             <div v-else class="formatted-note-content p-2" v-html="renderedFormattedMessage" />
@@ -223,6 +234,7 @@ export default defineComponent({
 			senderMessageFormat: "text",
 			senderNote: "",
 			showBurnModal: false,
+			showDecryptionKey: false,
 			showRawNote: false,
 		};
 	},

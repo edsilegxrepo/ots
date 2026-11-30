@@ -156,7 +156,7 @@ func TestCLICreateNoteViaPositionalArgumentAndNoteFlag(t *testing.T) {
 
 func TestCLINewCommands(t *testing.T) {
 	// 1. Test genpass command
-	pass, err := generateRandomPassword(32)
+	pass, err := client.GeneratePassword(32)
 	require.NoError(t, err)
 	assert.Len(t, pass, 32)
 	assert.Regexp(t, `^[0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ]+$`, pass)
@@ -253,9 +253,14 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Verify burnCmd exposes HTTP auth flags and redacts #key fragment
-	require.NotNil(t, burnCmd.Flags().Lookup("user"))
-	require.NotNil(t, burnCmd.Flags().Lookup("header"))
+	// Verify persistent HTTP auth flags reach burn/fetch/info/create and redacts #key fragment
+	require.NotNil(t, burnCmd.Flag("user"))
+	require.NotNil(t, burnCmd.Flag("header"))
+	require.NotNil(t, fetchCmd.Flag("user"))
+	require.NotNil(t, fetchCmd.Flag("key"))
+	require.NotNil(t, infoCmd.Flag("user"))
+	require.NotNil(t, createCmd.Flag("raw"))
+	require.NotNil(t, createCmd.Flag("no-trim"))
 	secURL := server.URL + "/#" + secretID + "|" + secretKey
 	assert.NotContains(t, redactSecretURL(secURL), secretKey)
 	assert.NotContains(t, redactSecretURL(secURL), secretID)
@@ -278,7 +283,7 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 func TestCLI_AES256GCM_E2EAgainstLiveServer(t *testing.T) {
 	// Create valid encrypted GCM payload using client SDK
 	secretID := "gcm-test-uuid-5678"
-	secretKey, err := generateRandomPassword(32)
+	secretKey, err := client.GeneratePassword(32)
 	require.NoError(t, err)
 	assert.Len(t, secretKey, 32)
 
@@ -312,7 +317,7 @@ func TestCLIBurnRunEMultiReadSecret(t *testing.T) {
 	for _, reads := range allowedReadsList {
 		t.Run(fmt.Sprintf("Reads-%d", reads), func(t *testing.T) {
 			secretID := "cli-burn-secret-uuid-999"
-			secretKey, err := generateRandomPassword(32)
+			secretKey, err := client.GeneratePassword(32)
 			require.NoError(t, err)
 
 			readsLeft := reads

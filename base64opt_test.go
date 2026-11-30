@@ -21,14 +21,6 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/storage/sqlite"
 )
 
-func TestBase64OptimizationPooledDecoding(t *testing.T) {
-	encStd := "QmFzZTY0IE9wdGltaXphdGlvbiBaaWVyby1BbGxvY2F0aW9uIEJ1ZmZlciBQb29sIFVuaXQgVGVzdCBQYXlsb2Fk"
-
-	decoded, err := DecodeBase64Pooled(encStd)
-	require.NoError(t, err)
-	assert.Contains(t, string(decoded), "Base64 Optimization")
-}
-
 func TestRawBinaryStreamingEndpointE2E(t *testing.T) {
 	store := memory.New()
 	apiServer := NewAPI(store, testCollector)

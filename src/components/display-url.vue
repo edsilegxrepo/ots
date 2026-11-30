@@ -22,33 +22,84 @@
       v-if="!burned"
       class="card-body"
     >
-      <!-- Safe: Trusted internal translation string from i18n.yaml -->
-      <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
-      <p v-html="$t('text-pre-url')" />
-      <div class="input-group mb-3">
-        <input
-          ref="secretUrl"
-          class="form-control"
-          type="text"
-          readonly
-          :value="secretUrl"
-          @focus="selectURL"
+      <ul
+        class="nav nav-tabs mb-3"
+        role="tablist"
+      >
+        <li
+          class="nav-item"
+          role="presentation"
         >
-        <app-clipboard-button
-          :content="secretUrl"
-          :title="$t('tooltip-copy-full-link')"
-        />
-        <app-qr-button
-          :qr-content="secretUrl"
-          :title="$t('tooltip-qr-code')"
-        />
-        <button
-          class="btn btn-danger"
-          :title="$t('tooltip-burn-secret')"
-          @click="showBurnModal = true"
+          <button
+            :class="['nav-link', { active: deliveryTab === 'single' }]"
+            type="button"
+            role="tab"
+            @click="deliveryTab = 'single'"
+          >
+            <i class="fas fa-link me-1" /> Single Link
+          </button>
+        </li>
+        <li
+          class="nav-item"
+          role="presentation"
         >
-          <i class="fas fa-fire fa-fw" />
-        </button>
+          <button
+            :class="['nav-link', { active: deliveryTab === 'split' }]"
+            type="button"
+            role="tab"
+            @click="deliveryTab = 'split'"
+          >
+            <i class="fas fa-shield-halved me-1" /> Split-Channel Delivery
+          </button>
+        </li>
+      </ul>
+
+      <div v-if="deliveryTab === 'single'">
+        <!-- Safe: Trusted internal translation string from i18n.yaml -->
+        <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
+        <p v-html="$t('text-pre-url')" />
+        <div class="input-group mb-2">
+          <input
+            ref="secretUrl"
+            class="form-control font-monospace"
+            type="text"
+            readonly
+            :value="secretUrl"
+            @focus="selectURL"
+          >
+          <app-clipboard-button
+            :content="secretUrl"
+            :title="$t('tooltip-copy-full-link')"
+          />
+          <app-qr-button
+            :qr-content="secretUrl"
+            :title="$t('tooltip-qr-code')"
+          />
+        </div>
+      </div>
+
+      <div v-else class="card bg-body-tertiary mb-2">
+        <div class="card-body p-3">
+          <p class="small text-body-secondary mb-2">
+            Send the link and decryption key through two separate communication channels for enhanced zero-trust security.
+          </p>
+          <div class="row g-2">
+            <div class="col-md-7">
+              <label class="form-label small mb-1">Short Link (without key):</label>
+              <div class="input-group input-group-sm">
+                <input class="form-control font-monospace" type="text" readonly :value="shortUrl">
+                <app-clipboard-button :content="shortUrl" :title="$t('tooltip-copy-short-link')" />
+              </div>
+            </div>
+            <div class="col-md-5">
+              <label class="form-label small mb-1">Decryption Key:</label>
+              <div class="input-group input-group-sm">
+                <input class="form-control font-monospace" type="text" readonly :value="securePassword">
+                <app-clipboard-button :content="securePassword" :title="$t('tooltip-copy-decryption-key')" />
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Burn Confirmation Modal Popup (Sender) -->
@@ -58,38 +109,27 @@
         @close="showBurnModal = false"
         @confirm="confirmBurnSecret"
       />
-
-      <!-- Dual Channel Link Section -->
-      <div class="card bg-body-tertiary mb-3">
-        <div class="card-body p-3">
-          <h6 class="card-subtitle mb-2 text-body-secondary"><i class="fas fa-shield-halved me-1" /> Dual-Channel Delivery (Key Separated)</h6>
-          <div class="row g-2">
-            <div class="col-md-7">
-              <label class="form-label small mb-1">Short Link (without key):</label>
-              <div class="input-group input-group-sm">
-                <input class="form-control" type="text" readonly :value="shortUrl">
-                <app-clipboard-button :content="shortUrl" :title="$t('tooltip-copy-short-link')" />
-              </div>
-            </div>
-            <div class="col-md-5">
-              <label class="form-label small mb-1">Decryption Key:</label>
-              <div class="input-group input-group-sm">
-                <input class="form-control" type="text" readonly :value="securePassword">
-                <app-clipboard-button :content="securePassword" :title="$t('tooltip-copy-decryption-key')" />
-              </div>
-            </div>
-          </div>
-        </div>
+    </div>
+    <div
+      v-if="!burned"
+      class="card-footer bg-body-tertiary d-flex flex-wrap justify-content-between align-items-center gap-2 py-2"
+    >
+      <div class="d-flex flex-wrap align-items-center gap-2 small">
+        <template v-if="expiresAt">
+          <span>{{ $t('text-burn-time') }} <strong>{{ expiresAt.toLocaleString() }}</strong></span>
+          <span v-if="countdownText" class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle font-monospace px-2 py-1">
+            <i class="fas fa-clock me-1" /> Expires in {{ countdownText }}
+          </span>
+        </template>
       </div>
-
-      <!-- Safe: Trusted internal translation string from i18n.yaml -->
-      <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
-      <p v-if="expiresAt" class="d-flex flex-wrap align-items-center gap-2 mb-0">
-        <span>{{ $t('text-burn-time') }} <strong>{{ expiresAt.toLocaleString() }}</strong></span>
-        <span v-if="countdownText" class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle font-monospace px-2 py-1">
-          <i class="fas fa-clock me-1" /> Expires in {{ countdownText }}
-        </span>
-      </p>
+      <button
+        type="button"
+        class="btn btn-outline-danger btn-sm"
+        :title="$t('tooltip-burn-secret')"
+        @click="showBurnModal = true"
+      >
+        <i class="fas fa-fire me-1" /> {{ $t('tooltip-burn-secret') }}
+      </button>
     </div>
     <app-burned-display v-else />
   </div>
@@ -144,6 +184,7 @@ export default defineComponent({
 		return {
 			burned: false,
 			countdownText: "",
+			deliveryTab: "single",
 			showBurnModal: false,
 			timerId: null as number | null,
 		};
@@ -194,8 +235,10 @@ export default defineComponent({
 	},
 
 	mounted(): void {
-		// Give the interface a moment to transistion and focus
-		window.setTimeout(() => (this.$refs.secretUrl as HTMLInputElement | undefined)?.focus(), 100);
+		// Give the interface a moment to transition and focus safely
+		window.setTimeout(() => {
+			(this.$refs.secretUrl as HTMLInputElement | undefined)?.focus?.();
+		}, 100);
 		this.updateCountdown();
 		this.timerId = window.setInterval(() => this.updateCountdown(), 1000);
 	},

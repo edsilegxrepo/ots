@@ -9,6 +9,8 @@ import (
 var (
 	// ErrInvalidURL indicates a malformed instance or secret URL or missing URL fragment components.
 	ErrInvalidURL = errors.New("invalid URL")
+	// ErrInvalidInput indicates invalid caller parameters such as unsupported raw-creation read counts.
+	ErrInvalidInput = errors.New("invalid input")
 	// ErrNetwork indicates a transport, DNS, TLS, or timeout failure talking to the OTS server.
 	ErrNetwork = errors.New("network request failed")
 	// ErrSecretNotFound indicates the secret or endpoint returned HTTP 404 Not Found.

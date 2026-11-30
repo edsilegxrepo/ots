@@ -1,10 +1,8 @@
 package main
 
 import (
-	"crypto/rand"
 	"fmt"
 	"io"
-	"math/big"
 	"os"
 	"strings"
 	"time"
@@ -59,7 +57,7 @@ func init() {
 	userAddCmd.Flags().String("email", "", "Email address for the user")
 	userAddCmd.Flags().String("groups", "", "Comma-separated list of RBAC groups (e.g. 'DevOps,OTS-Creators')")
 	userAddCmd.Flags().String("provider", "local", "Authentication provider ('local' or 'forwardauth')")
-	userAddCmd.Flags().String("users-file", "testfiles/users.yaml", "Path to users.yaml file")
+	userAddCmd.Flags().String("users-file", "/etc/ots/users.yaml", "Path to users.yaml file")
 	userAddCmd.Flags().Bool("password-stdin", false, "Read explicit password from STDIN")
 	userAddCmd.Flags().Bool("create-ots-link", false, "Generate single-use OTS secret link containing onboarding credentials")
 	userAddCmd.Flags().String("ots-url", "http://127.0.0.1:3000", "OTS server instance URL for creating secret link")
@@ -67,30 +65,17 @@ func init() {
 	_ = userAddCmd.MarkFlagRequired("username")
 
 	// User List Flags
-	userListCmd.Flags().String("users-file", "testfiles/users.yaml", "Path to users.yaml file")
+	userListCmd.Flags().String("users-file", "/etc/ots/users.yaml", "Path to users.yaml file")
 
 	// User Disable Flags
 	userDisableCmd.Flags().String("username", "", "Username to disable (required)")
-	userDisableCmd.Flags().String("users-file", "testfiles/users.yaml", "Path to users.yaml file")
+	userDisableCmd.Flags().String("users-file", "/etc/ots/users.yaml", "Path to users.yaml file")
 	_ = userDisableCmd.MarkFlagRequired("username")
 
 	// User Delete Flags
 	userDeleteCmd.Flags().String("username", "", "Username to delete (required)")
-	userDeleteCmd.Flags().String("users-file", "testfiles/users.yaml", "Path to users.yaml file")
+	userDeleteCmd.Flags().String("users-file", "/etc/ots/users.yaml", "Path to users.yaml file")
 	_ = userDeleteCmd.MarkFlagRequired("username")
-}
-
-func generateRandomPassword(length int) (string, error) {
-	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	b := make([]byte, length)
-	for i := range b {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
-		if err != nil {
-			return "", err
-		}
-		b[i] = chars[n.Int64()]
-	}
-	return string(b), nil
 }
 
 func runUserAdd(cmd *cobra.Command, _ []string) error {
@@ -103,8 +88,12 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 	createOTSLink, _ := cmd.Flags().GetBool("create-ots-link")
 	otsURL, _ := cmd.Flags().GetString("ots-url")
 
+	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {
 		provider = "local"
+	}
+	if provider != "local" && provider != "forwardauth" {
+		return fmt.Errorf("invalid provider %q: must be 'local' or 'forwardauth'", provider)
 	}
 
 	groups := make([]string, 0)
@@ -132,7 +121,7 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 				return fmt.Errorf("password read from stdin was empty")
 			}
 		} else {
-			password, err = generateRandomPassword(32)
+			password, err = client.GeneratePassword(32)
 			if err != nil {
 				return fmt.Errorf("failed to generate random password: %w", err)
 			}

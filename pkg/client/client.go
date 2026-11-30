@@ -130,6 +130,10 @@ func CreateRawWithOptsContext(ctx context.Context, instanceURL string, secret Se
 }
 
 func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts, raw bool) (string, time.Time, error) {
+	if raw && opts.Reads > 1 {
+		return "", time.Time{}, fmt.Errorf("%w: raw creation only supports single-read secrets (reads <= 1)", ErrInvalidInput)
+	}
+
 	u, err := url.Parse(instanceURL)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("%w: parsing instance URL: %w", ErrInvalidURL, err)
@@ -365,10 +369,12 @@ func BurnWithContext(ctx context.Context, secretURL string) error {
 		return fmt.Errorf("%w: missing secret ID in secret URL", ErrInvalidURL)
 	}
 
-	u.Path = "/api/burn/" + secretID
-	u.Fragment = ""
+	burnURL := u.JoinPath(".", "api", "burn", url.PathEscape(secretID))
+	burnURL.Fragment = ""
+	burnURL.RawFragment = ""
+	burnURL.RawQuery = ""
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, burnURL.String(), nil)
 	if err != nil {
 		return fmt.Errorf("%w: building request: %w", ErrInvalidURL, err)
 	}

@@ -1,11 +1,8 @@
 package main
 
 import (
-	"encoding/json"
-	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 )
 
 type (
@@ -57,12 +54,4 @@ func (t translation) GetErrorKeys(ref translation) (missing, extra, wrongType []
 	}
 
 	return missing, extra, wrongType
-}
-
-func (t translation) ToJSON() (string, error) {
-	j, err := json.Marshal(t)
-	if err != nil {
-		return "", fmt.Errorf("marshalling JSON: %w", err)
-	}
-	return strings.ReplaceAll(string(j), "'", "\\'"), nil
 }

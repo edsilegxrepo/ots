@@ -43,61 +43,24 @@
           <div class="modal-body">
             <!-- Format Selector Controls -->
             <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
-              <!-- Nav Tabs -->
+              <!-- Nav Tabs (Data-Driven) -->
               <ul
                 class="nav nav-pills"
                 role="tablist"
               >
                 <li
+                  v-for="tab in deliveryTabs"
+                  :key="tab.id"
                   class="nav-item"
                   role="presentation"
                 >
                   <button
-                    :class="['nav-link', { active: activeTab === 'full-link' }]"
+                    :class="['nav-link', { active: activeTab === tab.id }]"
                     type="button"
                     role="tab"
-                    @click="activeTab = 'full-link'"
+                    @click="activeTab = tab.id"
                   >
-                    <i class="fas fa-link me-1" /> Full Link
-                  </button>
-                </li>
-                <li
-                  class="nav-item"
-                  role="presentation"
-                >
-                  <button
-                    :class="['nav-link', { active: activeTab === 'dual-link' }]"
-                    type="button"
-                    role="tab"
-                    @click="activeTab = 'dual-link'"
-                  >
-                    <i class="fas fa-shield-halved me-1" /> Dual (Link)
-                  </button>
-                </li>
-                <li
-                  class="nav-item"
-                  role="presentation"
-                >
-                  <button
-                    :class="['nav-link', { active: activeTab === 'dual-key' }]"
-                    type="button"
-                    role="tab"
-                    @click="activeTab = 'dual-key'"
-                  >
-                    <i class="fas fa-key me-1" /> Dual (Key)
-                  </button>
-                </li>
-                <li
-                  class="nav-item"
-                  role="presentation"
-                >
-                  <button
-                    :class="['nav-link', { active: activeTab === 'dual-combined' }]"
-                    type="button"
-                    role="tab"
-                    @click="activeTab = 'dual-combined'"
-                  >
-                    <i class="fas fa-comments me-1" /> Combined Chat
+                    <i :class="[tab.iconClass, 'me-1']" /> {{ tab.navLabel }}
                   </button>
                 </li>
               </ul>
@@ -166,16 +129,15 @@
               </div>
             </div>
 
-            <!-- Tab Content -->
+            <!-- Tab Content (Single Data-Driven Panel) -->
             <div class="tab-content">
-              <!-- Tab 1: Full Link Message -->
               <div
-                v-if="activeTab === 'full-link'"
+                v-if="currentTab"
                 class="tab-pane active show"
                 role="tabpanel"
               >
                 <p class="small text-secondary mb-2">
-                  Complete delivery template containing full secret decryption URL. (Format: {{ formatLabel }}).
+                  {{ currentTab.description }} (Format: {{ formatLabel }}).
                 </p>
                 <div
                   v-if="selectedFormat !== 'html' || showHTMLCode"
@@ -183,18 +145,18 @@
                 >
                   <textarea
                     class="form-control font-monospace small"
-                    rows="10"
+                    :rows="currentTab.rows"
                     readonly
-                    :value="fullLinkTemplate"
+                    :value="currentTab.content"
                   />
                 </div>
                 <div
                   v-if="selectedFormat === 'html'"
-                  id="preview-tab1"
-                  class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="sanitizePreviewHTML(fullLinkTemplate)"
+                  :id="currentTab.previewId"
+                  class="rendered-html-preview border rounded p-3 mb-2 bg-body-tertiary text-body shadow-sm"
+                  v-html="sanitizePreviewHTML(currentTab.content)"
                 />
-                <div class="d-flex justify-content-end gap-2">
+                <div class="d-flex flex-wrap justify-content-end gap-2">
                   <button
                     v-if="selectedFormat === 'html'"
                     type="button"
@@ -210,184 +172,23 @@
                     class="btn shadow-sm"
                     :class="copyRichSuccess ? 'btn-success text-white' : 'btn-outline-success'"
                     title="Copy formatted rich text to paste rendered cards into Outlook, Teams, Word, or Slack"
-                    @click="copyFormattedHTML(fullLinkTemplate)"
+                    @click="copyFormattedHTML(currentTab.content)"
                   >
                     <i :class="copyRichSuccess ? 'fas fa-check me-1' : 'fas fa-wand-magic-sparkles me-1'" />
                     {{ copyRichSuccess ? 'Copied Formatted HTML!' : 'Copy Formatted HTML' }}
                   </button>
+                  <a
+                    class="btn btn-outline-primary shadow-sm"
+                    :href="mailtoHref"
+                    title="Open delivery message in default email client"
+                  >
+                    <i class="fas fa-envelope me-1" /> Open Email Client
+                  </a>
                   <app-clipboard-button
-                    :content="fullLinkTemplate"
-                    title="Copy Full Link Message"
+                    :content="currentTab.content"
+                    :title="currentTab.copyTitle"
                     :show-label="true"
-                    label-text="Copy Message"
-                  />
-                </div>
-              </div>
-
-              <!-- Tab 2: Dual Channel Link Message -->
-              <div
-                v-if="activeTab === 'dual-link'"
-                class="tab-pane active show"
-                role="tabpanel"
-              >
-                <p class="small text-secondary mb-2">
-                  Channel 1 Template (Email/Ticket): Short link without key. (Format: {{ formatLabel }}).
-                </p>
-                <div
-                  v-if="selectedFormat !== 'html' || showHTMLCode"
-                  class="position-relative mb-2"
-                >
-                  <textarea
-                    class="form-control font-monospace small"
-                    rows="10"
-                    readonly
-                    :value="dualLinkTemplate"
-                  />
-                </div>
-                <div
-                  v-if="selectedFormat === 'html'"
-                  id="preview-tab2"
-                  class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="sanitizePreviewHTML(dualLinkTemplate)"
-                />
-                <div class="d-flex justify-content-end gap-2">
-                  <button
-                    v-if="selectedFormat === 'html'"
-                    type="button"
-                    class="btn btn-outline-danger shadow-sm"
-                    @click="showHTMLCode = !showHTMLCode"
-                  >
-                    <i :class="showHTMLCode ? 'fas fa-eye me-1' : 'fas fa-code me-1'" />
-                    {{ showHTMLCode ? 'Hide Code' : 'Show Code' }}
-                  </button>
-                  <button
-                    v-if="selectedFormat === 'html'"
-                    type="button"
-                    class="btn shadow-sm"
-                    :class="copyRichSuccess ? 'btn-success text-white' : 'btn-outline-success'"
-                    title="Copy formatted rich text to paste rendered cards into Outlook, Teams, Word, or Slack"
-                    @click="copyFormattedHTML(dualLinkTemplate)"
-                  >
-                    <i :class="copyRichSuccess ? 'fas fa-check me-1' : 'fas fa-wand-magic-sparkles me-1'" />
-                    {{ copyRichSuccess ? 'Copied Formatted HTML!' : 'Copy Formatted HTML' }}
-                  </button>
-                  <app-clipboard-button
-                    :content="dualLinkTemplate"
-                    title="Copy Dual Link Message"
-                    :show-label="true"
-                    label-text="Copy Link Message"
-                  />
-                </div>
-              </div>
-
-              <!-- Tab 3: Dual Channel Key Message -->
-              <div
-                v-if="activeTab === 'dual-key'"
-                class="tab-pane active show"
-                role="tabpanel"
-              >
-                <p class="small text-secondary mb-2">
-                  Channel 2 Template (SMS/Teams/Slack): Decryption key only. (Format: {{ formatLabel }}).
-                </p>
-                <div
-                  v-if="selectedFormat !== 'html' || showHTMLCode"
-                  class="position-relative mb-2"
-                >
-                  <textarea
-                    class="form-control font-monospace small"
-                    rows="8"
-                    readonly
-                    :value="dualKeyTemplate"
-                  />
-                </div>
-                <div
-                  v-if="selectedFormat === 'html'"
-                  id="preview-tab3"
-                  class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="sanitizePreviewHTML(dualKeyTemplate)"
-                />
-                <div class="d-flex justify-content-end gap-2">
-                  <button
-                    v-if="selectedFormat === 'html'"
-                    type="button"
-                    class="btn btn-outline-danger shadow-sm"
-                    @click="showHTMLCode = !showHTMLCode"
-                  >
-                    <i :class="showHTMLCode ? 'fas fa-eye me-1' : 'fas fa-code me-1'" />
-                    {{ showHTMLCode ? 'Hide Code' : 'Show Code' }}
-                  </button>
-                  <button
-                    v-if="selectedFormat === 'html'"
-                    type="button"
-                    class="btn shadow-sm"
-                    :class="copyRichSuccess ? 'btn-success text-white' : 'btn-outline-success'"
-                    title="Copy formatted rich text to paste rendered cards into Outlook, Teams, Word, or Slack"
-                    @click="copyFormattedHTML(dualKeyTemplate)"
-                  >
-                    <i :class="copyRichSuccess ? 'fas fa-check me-1' : 'fas fa-wand-magic-sparkles me-1'" />
-                    {{ copyRichSuccess ? 'Copied Formatted HTML!' : 'Copy Formatted HTML' }}
-                  </button>
-                  <app-clipboard-button
-                    :content="dualKeyTemplate"
-                    title="Copy Decryption Key Message"
-                    :show-label="true"
-                    label-text="Copy Key Message"
-                  />
-                </div>
-              </div>
-
-              <!-- Tab 4: Combined Chat Notice -->
-              <div
-                v-if="activeTab === 'dual-combined'"
-                class="tab-pane active show"
-                role="tabpanel"
-              >
-                <p class="small text-secondary mb-2">
-                  Combined notice formatted for instant pasting into internal chat tools or API pipelines. (Format: {{ formatLabel }}).
-                </p>
-                <div
-                  v-if="selectedFormat !== 'html' || showHTMLCode"
-                  class="position-relative mb-2"
-                >
-                  <textarea
-                    class="form-control font-monospace small"
-                    rows="8"
-                    readonly
-                    :value="combinedChatTemplate"
-                  />
-                </div>
-                <div
-                  v-if="selectedFormat === 'html'"
-                  id="preview-tab4"
-                  class="rendered-html-preview border rounded p-3 mb-2 bg-white shadow-sm"
-                  v-html="sanitizePreviewHTML(combinedChatTemplate)"
-                />
-                <div class="d-flex justify-content-end gap-2">
-                  <button
-                    v-if="selectedFormat === 'html'"
-                    type="button"
-                    class="btn btn-outline-danger shadow-sm"
-                    @click="showHTMLCode = !showHTMLCode"
-                  >
-                    <i :class="showHTMLCode ? 'fas fa-eye me-1' : 'fas fa-code me-1'" />
-                    {{ showHTMLCode ? 'Hide Code' : 'Show Code' }}
-                  </button>
-                  <button
-                    v-if="selectedFormat === 'html'"
-                    type="button"
-                    class="btn shadow-sm"
-                    :class="copyRichSuccess ? 'btn-success text-white' : 'btn-outline-success'"
-                    title="Copy formatted rich text to paste rendered cards into Outlook, Teams, Word, or Slack"
-                    @click="copyFormattedHTML(combinedChatTemplate)"
-                  >
-                    <i :class="copyRichSuccess ? 'fas fa-check me-1' : 'fas fa-wand-magic-sparkles me-1'" />
-                    {{ copyRichSuccess ? 'Copied Formatted HTML!' : 'Copy Formatted HTML' }}
-                  </button>
-                  <app-clipboard-button
-                    :content="combinedChatTemplate"
-                    title="Copy Combined Chat Notice"
-                    :show-label="true"
-                    label-text="Copy Combined Notice"
+                    :label-text="currentTab.copyLabel"
                   />
                 </div>
               </div>
@@ -418,6 +219,78 @@ export default defineComponent({
   components: { AppClipboardButton },
 
   computed: {
+    deliveryTabs(): Array<{
+      id: string
+      navLabel: string
+      iconClass: string
+      description: string
+      content: string
+      previewId: string
+      copyTitle: string
+      copyLabel: string
+      rows: number
+    }> {
+      return [
+        {
+          id: 'full-link',
+          navLabel: 'Full Link',
+          iconClass: 'fas fa-link',
+          description: 'Complete delivery template containing full secret decryption URL.',
+          content: this.fullLinkTemplate,
+          previewId: 'preview-tab1',
+          copyTitle: 'Copy Full Link Message',
+          copyLabel: 'Copy Message',
+          rows: 10,
+        },
+        {
+          id: 'dual-link',
+          navLabel: 'Dual (Link)',
+          iconClass: 'fas fa-shield-halved',
+          description: 'Channel 1 Template (Email/Ticket): Short link without key.',
+          content: this.dualLinkTemplate,
+          previewId: 'preview-tab2',
+          copyTitle: 'Copy Dual Link Message',
+          copyLabel: 'Copy Link Message',
+          rows: 10,
+        },
+        {
+          id: 'dual-key',
+          navLabel: 'Dual (Key)',
+          iconClass: 'fas fa-key',
+          description: 'Channel 2 Template (SMS/Teams/Slack): Decryption key only.',
+          content: this.dualKeyTemplate,
+          previewId: 'preview-tab3',
+          copyTitle: 'Copy Decryption Key Message',
+          copyLabel: 'Copy Key Message',
+          rows: 8,
+        },
+        {
+          id: 'dual-combined',
+          navLabel: 'Combined Chat',
+          iconClass: 'fas fa-comments',
+          description: 'Combined notice formatted for instant pasting into internal chat tools or API pipelines.',
+          content: this.combinedChatTemplate,
+          previewId: 'preview-tab4',
+          copyTitle: 'Copy Combined Chat Notice',
+          copyLabel: 'Copy Combined Notice',
+          rows: 8,
+        },
+      ]
+    },
+
+    currentTab() {
+      return this.deliveryTabs.find((t) => t.id === this.activeTab) || this.deliveryTabs[0]
+    },
+
+    mailtoHref(): string {
+      const subject = `Confidential One-Time Secret [${this.secretId}]`
+      const raw = this.currentTab?.content || this.fullLinkTemplate
+      const body = this.selectedFormat === 'html'
+        ? this.stripHTMLToPlainText(raw)
+        : raw
+      return `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
+    },
+
     isoExpiration(): string {
       if (this.expiresAt) {
         return this.expiresAt.toISOString()
@@ -655,10 +528,8 @@ export default defineComponent({
       return DOMPurify.sanitize(html || '')
     },
 
-    async copyFormattedHTML(templateText: string): Promise<void> {
-      let success = false
-
-      const plainText = templateText
+    stripHTMLToPlainText(html: string): string {
+      return html
         .replace(/<br\s*\/?>/gi, '\n')
         .replace(/<\/(p|div|h[1-6]|li|tr)>/gi, '\n')
         .replace(/<[^>]*>/g, '')
@@ -668,6 +539,12 @@ export default defineComponent({
         .replace(/&gt;/g, '>')
         .replace(/\n\s*\n+/g, '\n\n')
         .trim()
+    },
+
+    async copyFormattedHTML(templateText: string): Promise<void> {
+      let success = false
+
+      const plainText = this.stripHTMLToPlainText(templateText)
 
       try {
         const htmlBlob = new Blob([templateText], { type: 'text/html' })

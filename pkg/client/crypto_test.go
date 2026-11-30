@@ -2,6 +2,8 @@ package client
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/base64"
 	"testing"
 
@@ -175,4 +177,28 @@ func TestAES256GCMSecretWithAttachmentsSerialization(t *testing.T) {
 	assert.Equal(t, original.Attachments[0].Content, restored.Attachments[0].Content)
 	assert.Equal(t, original.Attachments[1].Name, restored.Attachments[1].Name)
 	assert.Equal(t, original.Attachments[1].Content, restored.Attachments[1].Content)
+}
+
+func TestLegacyMD5OptInGuard(t *testing.T) {
+	//#nosec:G101 // Test dummy passphrase
+	pass := "LegacyMD5Pass"
+	salt := []byte("12345678")
+	keyMD5, ivMD5 := openSSLMD5KDF([]byte(pass), salt)
+	block, err := aes.NewCipher(keyMD5)
+	require.NoError(t, err)
+	padded := pkcs7Padding([]byte("MD5 encrypted legacy payload"), aes.BlockSize)
+	enc := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, ivMD5).CryptBlocks(enc, padded)
+	raw := append(append([]byte(openSSLHeaderMagic), salt...), enc...)
+	legacyData := []byte(base64.StdEncoding.EncodeToString(raw))
+
+	AllowLegacyMD5 = false
+	_, err = DecryptOpenSSL(pass, legacyData)
+	assert.ErrorIs(t, err, ErrDecryptionFailed)
+
+	AllowLegacyMD5 = true
+	defer func() { AllowLegacyMD5 = false }()
+	plain, err := DecryptOpenSSL(pass, legacyData)
+	require.NoError(t, err)
+	assert.Equal(t, "MD5 encrypted legacy payload", string(plain))
 }

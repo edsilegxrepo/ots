@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"compress/gzip"
-	"encoding/base64"
 	"io"
 	"io/fs"
 	"net/http"
@@ -13,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
 func TestRequestInSubnetListHelper(t *testing.T) {
@@ -37,30 +37,9 @@ func TestRequestInSubnetListHelper(t *testing.T) {
 	assert.False(t, requestInSubnetList(req4, []string{"10.0.0.0/8"}))
 }
 
-func TestDecodeBase64Pooled(t *testing.T) {
-	// 1. Standard Base64
-	srcStd := base64.StdEncoding.EncodeToString([]byte("hello standard base64"))
-	decodedStd, err := DecodeBase64Pooled(srcStd)
-	require.NoError(t, err)
-	assert.Equal(t, "hello standard base64", string(decodedStd))
-
-	// 2. URL-Safe Base64
-	srcURL := base64.RawURLEncoding.EncodeToString([]byte("hello_url-safe_base64"))
-	decodedURL, err := DecodeBase64Pooled(srcURL)
-	require.NoError(t, err)
-	assert.Equal(t, "hello_url-safe_base64", string(decodedURL))
-
-	// 3. Large payload exceeding pooled 64KB buffer
-	largeData := bytes.Repeat([]byte("A"), 70*1024)
-	srcLarge := base64.StdEncoding.EncodeToString(largeData)
-	decodedLarge, err := DecodeBase64Pooled(srcLarge)
-	require.NoError(t, err)
-	assert.Equal(t, largeData, decodedLarge)
-}
-
 func TestGenerateUUID(t *testing.T) {
-	uuid1 := GenerateUUID()
-	uuid2 := GenerateUUID()
+	uuid1 := storage.GenerateUUID()
+	uuid2 := storage.GenerateUUID()
 
 	assert.Len(t, uuid1, 36)
 	assert.Len(t, uuid2, 36)

@@ -21,7 +21,6 @@ var burnCmd = &cobra.Command{
 }
 
 func init() {
-	registerHTTPAuthFlags(burnCmd)
 	rootCmd.AddCommand(burnCmd)
 }
 

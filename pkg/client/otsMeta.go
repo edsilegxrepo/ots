@@ -5,14 +5,20 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 )
+
+const maxSenderMessageRunes = 200
 
 type (
 	// Secret represents a secret parsed from / prepared for
 	// serialization to the OTS API
 	Secret struct {
-		Secret      string             `json:"secret"` //#nosec:G117 // This application works with secrets
-		Attachments []SecretAttachment `json:"attachments,omitempty"`
+		Message       string             `json:"message,omitempty"`
+		MessageFormat string             `json:"messageFormat,omitempty"`
+		Secret        string             `json:"secret"` //#nosec:G117 // This application works with secrets
+		Attachments   []SecretAttachment `json:"attachments,omitempty"`
+		Version       float64            `json:"v,omitempty"`
 	}
 
 	// SecretAttachment represents a file attached to a Secret. The Data
@@ -31,6 +37,24 @@ type (
 
 var metaMarker = []byte("OTSMeta")
 
+func normalizeMessageFormat(format string) string {
+	if format == "" {
+		return ""
+	}
+	if slices.Contains([]string{"text", "md", "html", "json"}, format) {
+		return format
+	}
+	return "text"
+}
+
+func truncateMessage(msg string) string {
+	runes := []rune(msg)
+	if len(runes) <= maxSenderMessageRunes {
+		return msg
+	}
+	return string(runes[:maxSenderMessageRunes])
+}
+
 func (o *Secret) read(data []byte, passphrase string) (err error) {
 	if passphrase != "" {
 		if data, err = Decrypt(passphrase, data); err != nil {
@@ -48,6 +72,9 @@ func (o *Secret) read(data []byte, passphrase string) (err error) {
 		return fmt.Errorf("decoding JSON payload: %w", err)
 	}
 
+	o.Message = truncateMessage(o.Message)
+	o.MessageFormat = normalizeMessageFormat(o.MessageFormat)
+
 	for i := range o.Attachments {
 		o.Attachments[i].Content, err = decodeBase64Flexible(o.Attachments[i].Data)
 		if err != nil {
@@ -61,10 +88,15 @@ func (o *Secret) read(data []byte, passphrase string) (err error) {
 func (o Secret) serialize(passphrase string) ([]byte, error) {
 	var data []byte
 
-	if len(o.Attachments) == 0 {
-		// No attachments? No problem, we create a classic simple secret
+	if len(o.Attachments) == 0 && o.Message == "" {
+		// No attachments or sender message? Keep classic plain-secret format.
 		data = []byte(o.Secret)
 	} else {
+		o.Message = truncateMessage(o.Message)
+		o.MessageFormat = normalizeMessageFormat(o.MessageFormat)
+		if o.Message != "" && o.MessageFormat == "" {
+			o.MessageFormat = "text"
+		}
 		for i := range o.Attachments {
 			o.Attachments[i].Data = base64.StdEncoding.EncodeToString(o.Attachments[i].Content)
 		}

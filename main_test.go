@@ -56,7 +56,7 @@ func TestHandleRobotsEnabled(t *testing.T) {
 
 func TestRateLimiterIntegration(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	api.rateLimiter = newIPRateLimiter(2, 1*time.Minute)
 
 	req1 := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/create", bytes.NewBufferString(`{"secret":"hello"}`))
@@ -83,7 +83,7 @@ func TestRateLimiterIntegration(t *testing.T) {
 
 func TestCumulativeStorageCapIntegration(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 
 	cust.MaxAttachmentSizeTotal = 30 // Limit cumulative storage to 30 bytes
 
@@ -159,7 +159,7 @@ func TestSRICache(t *testing.T) {
 
 func TestAPIRegister(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 
 	api.Register(r)
@@ -293,13 +293,12 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	mw := securityHeadersMiddleware(nextHandler)
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
 
 	// 1. Without TLS
-	cfg.EnableTLS = false
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	srvNoTLS := &Server{cfg: serverConfig{EnableTLS: false}}
 	rec := httptest.NewRecorder()
-	mw.ServeHTTP(rec, req)
+	srvNoTLS.securityHeadersMiddleware(nextHandler).ServeHTTP(rec, req)
 
 	assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
 	assert.Equal(t, "DENY", rec.Header().Get("X-Frame-Options"))
@@ -307,9 +306,9 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 	assert.Empty(t, rec.Header().Get("Strict-Transport-Security"))
 
 	// 2. With TLS Enabled
-	cfg.EnableTLS = true
+	srvTLS := &Server{cfg: serverConfig{EnableTLS: true}}
 	recTLS := httptest.NewRecorder()
-	mw.ServeHTTP(recTLS, req)
+	srvTLS.securityHeadersMiddleware(nextHandler).ServeHTTP(recTLS, req)
 	assert.Equal(t, "max-age=31536000; includeSubDomains", recTLS.Header().Get("Strict-Transport-Security"))
 }
 

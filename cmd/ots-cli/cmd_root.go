@@ -17,6 +17,8 @@ var rootCmd = &cobra.Command{
 func init() {
 	rootCmd.PersistentFlags().String("log-level", "info", "Level to use for logging (trace, debug, info, warn, error, fatal)")
 	rootCmd.PersistentFlags().Duration("timeout", 0, "HTTP request timeout for communicating with OTS instance (e.g. 15s, 1m)")
+	rootCmd.PersistentFlags().StringSliceP("header", "H", nil, "Headers to include in the request (i.e. 'Authorization: Token ...')")
+	rootCmd.PersistentFlags().StringP("user", "u", "", "Username / Password for basic auth, specified as 'user:pass'")
 }
 
 func rootPersistentPreRunE(cmd *cobra.Command, _ []string) error {

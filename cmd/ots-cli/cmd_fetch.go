@@ -27,7 +27,7 @@ var fetchCmd = &cobra.Command{
 
 func init() {
 	fetchCmd.Flags().String("file-dir", ".", "Where to put files attached to the secret")
-	registerHTTPAuthFlags(fetchCmd)
+	fetchCmd.Flags().String("key", "", "Separate decryption key for split-channel secret URLs")
 	rootCmd.AddCommand(fetchCmd)
 }
 
@@ -107,8 +107,15 @@ func fetchRunE(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("checking for directory write: %w", err)
 	}
 
+	decryptionKey, _ := cmd.Flags().GetString("key")
+
 	logrus.Info("fetching secret...")
-	secret, err := client.Fetch(args[0])
+	var secret client.Secret
+	if decryptionKey != "" {
+		secret, err = client.FetchWithKey(args[0], decryptionKey)
+	} else {
+		secret, err = client.Fetch(args[0])
+	}
 	if err != nil {
 		return fmt.Errorf("fetching secret: %w", err)
 	}

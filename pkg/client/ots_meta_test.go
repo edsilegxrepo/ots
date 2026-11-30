@@ -67,4 +67,18 @@ func TestOTSMetaSerializationAndDeserialization(t *testing.T) {
 	err = decMalformed.read(malformedJSON, "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "decoding JSON payload")
+
+	// 6. Sender Message & Format Sync (compatible with src/ots-meta.js)
+	msgSecret := Secret{
+		Secret:        "Top secret body",
+		Message:       "Please store in password manager",
+		MessageFormat: "md",
+	}
+	encMsg, err := msgSecret.serialize(passphrase)
+	require.NoError(t, err)
+	var decMsg Secret
+	require.NoError(t, decMsg.read(encMsg, passphrase))
+	assert.Equal(t, "Top secret body", decMsg.Secret)
+	assert.Equal(t, "Please store in password manager", decMsg.Message)
+	assert.Equal(t, "md", decMsg.MessageFormat)
 }

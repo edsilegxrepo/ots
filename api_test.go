@@ -10,7 +10,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -144,7 +143,7 @@ func TestHandleCreateExpiryOverrideValidation(t *testing.T) {
 	}
 }
 
-func createJSONSecret(api *apiServer, target string) *httptest.ResponseRecorder {
+func createJSONSecret(api *APIServer, target string) *httptest.ResponseRecorder {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, target, bytes.NewBufferString(`{"secret":"test-secret"}`))
 	req.Header.Set("Content-Type", "application/json")
 
@@ -154,7 +153,7 @@ func createJSONSecret(api *apiServer, target string) *httptest.ResponseRecorder 
 	return res
 }
 
-func newTestAPI(t *testing.T) (*apiServer, storage.Storage) {
+func newTestAPI(t *testing.T) (*APIServer, storage.Storage) {
 	t.Helper()
 
 	oldCfg := cfg
@@ -163,7 +162,7 @@ func newTestAPI(t *testing.T) (*apiServer, storage.Storage) {
 	cust = customization.Customize{}
 
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	t.Cleanup(func() {
 		_ = api.Close()
 		if cl, ok := store.(io.Closer); ok {
@@ -266,7 +265,7 @@ func TestLargeSecretAndAttachmentSupport(t *testing.T) {
 func TestLiveOTSServerFullLifecycleE2E(t *testing.T) {
 	// 1. Initialize live local OTS server engine with Gorilla Mux router
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 	api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -307,7 +306,7 @@ func TestLiveOTSServerFullLifecycleE2E(t *testing.T) {
 
 func TestLiveServerLargeAttachmentsE2E(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 	api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -342,7 +341,7 @@ func TestLiveServerLargeAttachmentsE2E(t *testing.T) {
 
 func TestLiveServerExtensionFilteringE2E(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 	api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -377,7 +376,7 @@ func TestLiveServerExtensionFilteringE2E(t *testing.T) {
 
 func TestLiveServerDualChannelSplitKeyE2E(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 	api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -420,7 +419,7 @@ func TestLiveServerDualChannelSplitKeyE2E(t *testing.T) {
 
 func TestLiveServerConcurrencyAndAntiSpoofingE2E(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 	api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -462,7 +461,7 @@ func TestLiveServerConcurrencyAndAntiSpoofingE2E(t *testing.T) {
 
 func TestLiveServerSanitizedErrorResponsesE2E(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 	api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -503,7 +502,7 @@ func TestLiveServerSanitizedErrorResponsesE2E(t *testing.T) {
 
 func TestProductionMaxAttachmentBoundaryE2E(t *testing.T) {
 	store := memory.New()
-	api := newAPI(store, testCollector)
+	api := NewAPI(store, testCollector)
 	r := mux.NewRouter()
 	api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -756,115 +755,6 @@ func TestSecretReusabilityMultiRead(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, res4.Code)
 }
 
-func TestAPICreateFileExtensionFiltering(t *testing.T) {
-	origAccepted := cust.AcceptedFileTypes
-	defer func() { cust.AcceptedFileTypes = origAccepted }()
-
-	cust.AcceptedFileTypes = "@images, .pdf"
-
-	store := memory.New()
-	api := NewAPI(store, testCollector)
-
-	// Construct OTS1 payload with disallowed extension (.exe)
-	disallowedMetaJSON := `{"files":[{"name":"malware.exe","size":100,"type":"application/x-msdownload"}],"secret":"encrypted_payload"}`
-	disallowedPayload := "OTS1" + base64.StdEncoding.EncodeToString([]byte(disallowedMetaJSON))
-
-	body, err := json.Marshal(apiRequest{Secret: disallowedPayload})
-	require.NoError(t, err)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	res := httptest.NewRecorder()
-
-	api.handleCreate(res, req)
-	assert.Equal(t, http.StatusBadRequest, res.Code)
-
-	// Construct OTS1 payload with allowed extension (.png)
-	allowedMetaJSON := `{"files":[{"name":"photo.png","size":100,"type":"image/png"}],"secret":"encrypted_payload"}`
-	allowedPayload := "OTS1" + base64.StdEncoding.EncodeToString([]byte(allowedMetaJSON))
-
-	bodyOk, err := json.Marshal(apiRequest{Secret: allowedPayload})
-	require.NoError(t, err)
-
-	reqOk := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", bytes.NewReader(bodyOk))
-	reqOk.Header.Set("Content-Type", "application/json")
-	resOk := httptest.NewRecorder()
-
-	api.handleCreate(resOk, reqOk)
-	assert.Equal(t, http.StatusCreated, resOk.Code)
-}
-
-func TestExtractOTSAttachedFilenames(t *testing.T) {
-	// Plain text secret (non-OTS)
-	assert.Nil(t, extractOTSAttachedFilenames("regular secret text"))
-
-	// Malformed base64 OTS payload
-	assert.Nil(t, extractOTSAttachedFilenames("OTS1invalidbase64!!!"))
-
-	// Malformed JSON OTS payload
-	assert.Nil(t, extractOTSAttachedFilenames("OTS1"+base64.StdEncoding.EncodeToString([]byte("invalid json"))))
-
-	// Valid OTS payload with 2 attachments
-	metaJSON := `{"files":[{"name":"contract.pdf","size":500},{"name":"archive.zip","size":1200}],"secret":"encrypted_content"}`
-	validOTS := "OTS1" + base64.StdEncoding.EncodeToString([]byte(metaJSON))
-
-	filenames := extractOTSAttachedFilenames(validOTS)
-	require.Len(t, filenames, 2)
-	assert.Equal(t, "contract.pdf", filenames[0])
-	assert.Equal(t, "archive.zip", filenames[1])
-}
-
-func TestLiveServerAPIExtensionFilteringE2E(t *testing.T) {
-	origAccepted := cust.AcceptedFileTypes
-	defer func() {
-		cust.AcceptedFileTypes = origAccepted
-		cust.ResolvedAcceptedExtensions = nil
-	}()
-
-	cust.AcceptedFileTypes = "@images, .pdf"
-	cust.ApplyFixes()
-
-	store := memory.New()
-	api := newAPI(store, testCollector)
-	r := mux.NewRouter()
-	api.Register(r.PathPrefix("/api").Subrouter())
-
-	liveServer := httptest.NewServer(r)
-	defer liveServer.Close()
-
-	// 1. Attempt POSTing disallowed extension (.exe) in OTS1 container against live server
-	disallowedMetaJSON := `{"files":[{"name":"malware.exe","size":100,"type":"application/x-msdownload"}],"secret":"encrypted_payload"}`
-	disallowedPayload := "OTS1" + base64.StdEncoding.EncodeToString([]byte(disallowedMetaJSON))
-
-	body, err := json.Marshal(apiRequest{Secret: disallowedPayload})
-	require.NoError(t, err)
-
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, liveServer.URL+"/api/create", bytes.NewReader(body))
-	require.NoError(t, err)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-
-	// 2. POSTing allowed extension (.pdf) in OTS1 container against live server succeeds
-	allowedMetaJSON := `{"files":[{"name":"document.pdf","size":100,"type":"application/pdf"}],"secret":"encrypted_payload"}`
-	allowedPayload := "OTS1" + base64.StdEncoding.EncodeToString([]byte(allowedMetaJSON))
-
-	bodyOk, err := json.Marshal(apiRequest{Secret: allowedPayload})
-	require.NoError(t, err)
-
-	reqOk, err := http.NewRequestWithContext(t.Context(), http.MethodPost, liveServer.URL+"/api/create", bytes.NewReader(bodyOk))
-	require.NoError(t, err)
-	reqOk.Header.Set("Content-Type", "application/json")
-
-	respOk, err := http.DefaultClient.Do(reqOk)
-	require.NoError(t, err)
-	defer func() { _ = respOk.Body.Close() }()
-	assert.Equal(t, http.StatusCreated, respOk.StatusCode)
-}
-
 func TestLiveServerPluggableStorageBackendsE2E(t *testing.T) {
 	backends := []struct {
 		name string
@@ -879,7 +769,7 @@ func TestLiveServerPluggableStorageBackendsE2E(t *testing.T) {
 			engine, err := factory.CreateStorageEngine(b.url)
 			require.NoError(t, err)
 
-			api := newAPI(engine, testCollector)
+			api := NewAPI(engine, testCollector)
 			r := mux.NewRouter()
 			api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -917,7 +807,7 @@ func TestHandleBurnSecretE2E(t *testing.T) {
 	for _, reads := range allowedReadsList {
 		t.Run(fmt.Sprintf("AllowedReads-%d", reads), func(t *testing.T) {
 			memStore := memory.New()
-			api := newAPI(memStore, testCollector)
+			api := NewAPI(memStore, testCollector)
 			r := mux.NewRouter()
 			api.Register(r.PathPrefix("/api").Subrouter())
 
@@ -977,7 +867,7 @@ func TestHandleBurnSecretE2E(t *testing.T) {
 func TestHandleBurnHandlerUnit(t *testing.T) {
 	t.Run("Unit-Direct-Handler-Execution", func(t *testing.T) {
 		memStore := memory.New()
-		api := newAPI(memStore, testCollector)
+		api := NewAPI(memStore, testCollector)
 
 		// Create secret with 3 allowed reads
 		secretID, err := memStore.Create([]byte("Unit test payload"), 5*time.Minute, 3)
@@ -1003,7 +893,7 @@ func TestHandleBurnHandlerUnit(t *testing.T) {
 
 	t.Run("Unit-Missing-ID-Returns-BadRequest", func(t *testing.T) {
 		memStore := memory.New()
-		api := newAPI(memStore, testCollector)
+		api := NewAPI(memStore, testCollector)
 
 		req := httptest.NewRequest(http.MethodPost, "/api/burn/", nil)
 		req = mux.SetURLVars(req, map[string]string{"id": ""})

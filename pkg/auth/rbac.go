@@ -57,28 +57,6 @@ func (r *RBACEvaluator) IsAuthorized(user *UserIdentity) bool {
 	return false
 }
 
-// IsFeatureAllowed checks if the identity is permitted for a specific feature policy (e.g., allowLargeAttachments).
-func (r *RBACEvaluator) IsFeatureAllowed(user *UserIdentity, featureName string) (bool, int64) {
-	if user == nil || r.policy.FeaturePolicies == nil {
-		return false, 0
-	}
-
-	feat, exists := r.policy.FeaturePolicies[featureName]
-	if !exists {
-		return false, 0
-	}
-
-	for _, userGroup := range user.Groups {
-		for _, allowedGroup := range feat.AllowedGroups {
-			if strings.EqualFold(userGroup, allowedGroup) {
-				return true, feat.MaxSizeBytes
-			}
-		}
-	}
-
-	return false, 0
-}
-
 // IsProtectedEndpoint returns true if the requested HTTP path requires authentication.
 func (r *RBACEvaluator) IsProtectedEndpoint(reqPath string) bool {
 	reqPath = cleanPath(reqPath)

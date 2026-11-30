@@ -59,7 +59,7 @@ type (
 		MaxAttachmentSizeTotal     int64    `json:"maxAttachmentSizeTotal" yaml:"maxAttachmentSizeTotal"`
 
 		FileGroupsPath        string       `json:"-" yaml:"fileGroupsPath"`
-		MaxSecretSize         int64        `json:"-" yaml:"maxSecretSize"`
+		MaxSecretSize         int64        `json:"maxSecretSize,omitempty" yaml:"maxSecretSize"`
 		MetricsAllowedSubnets []string     `json:"-" yaml:"metricsAllowedSubnets"`
 		OverlayFSPath         string       `json:"-" yaml:"overlayFSPath"`
 		RateLimitCreate       int          `json:"-" yaml:"rateLimitCreate"`

@@ -33,7 +33,6 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 
-	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
@@ -57,10 +56,6 @@ type APIServer struct {
 	store        storage.Storage
 	storageBytes atomic.Int64
 }
-
-type (
-	apiServer = APIServer
-)
 
 // apiResponse standardizes JSON responses returned by the API.
 type apiResponse struct {
@@ -170,11 +165,6 @@ func (a *APIServer) reserveAndCreate(payload []byte, expireIn time.Duration, rea
 	return id, nil
 }
 
-//nolint:revive // Legacy internal helper constructor
-func newAPI(s storage.Storage, c *metrics.Collector) *APIServer {
-	return NewAPI(s, c)
-}
-
 // Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /settings, /isWritable, /healthz) to Gorilla Mux.
 func (a *APIServer) Register(r *mux.Router) {
 	r.HandleFunc("/create", a.handleCreate)
@@ -186,14 +176,14 @@ func (a *APIServer) Register(r *mux.Router) {
 	r.HandleFunc("/healthz", a.handleHealthz)
 }
 
-func (a *apiServer) checkStorageReady() error {
+func (a *APIServer) checkStorageReady() error {
 	if pc, ok := a.store.(storage.PingChecker); ok {
 		return pc.Ping()
 	}
 	return nil
 }
 
-func (a *apiServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (a *APIServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	if err := a.checkStorageReady(); err != nil {
 		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage health check failed")
 		return
@@ -201,7 +191,7 @@ func (a *apiServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func (a *apiServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
+func (a *APIServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
 	if err := a.checkStorageReady(); err != nil {
 		a.errorResponse(w, http.StatusServiceUnavailable, err, "storage writability check failed")
 		return
@@ -210,8 +200,8 @@ func (a *apiServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
 }
 
 // errorResponse logs the internal error details with a tracking UUID and returns a sanitized JSON error.
-func (a *apiServer) errorResponse(res http.ResponseWriter, status int, err error, desc string) {
-	errID := GenerateUUID()
+func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error, desc string) {
+	errID := storage.GenerateUUID()
 
 	if desc != "" {
 		// No description: Nothing interesting for the server log
@@ -223,33 +213,44 @@ func (a *apiServer) errorResponse(res http.ResponseWriter, status int, err error
 	})
 }
 
-// handleCreate processes incoming secret creation requests (JSON or form-urlencoded), enforcing rate limits,
-// storage caps, maximum secret payload boundaries, and expiration lifetimes.
-func (a *apiServer) handleCreate(res http.ResponseWriter, r *http.Request) {
+func (a *APIServer) enforceRateLimit(res http.ResponseWriter, r *http.Request) bool {
 	clientIP := getClientIP(r)
 	if !a.rateLimiter.Allow(clientIP) {
 		a.collector.CountSecretCreateError("rate_limit_exceeded")
 		a.errorResponse(res, http.StatusTooManyRequests, errors.New("rate limit exceeded"), "rate limit exceeded for "+clientIP)
-		return
+		return false
 	}
+	return true
+}
 
-	var (
-		err    error
-		expiry int64
-		secret string
-	)
-
-	if expiry, err = a.parseExpiryOverride(r, cfg.SecretExpiry); err != nil {
+func (a *APIServer) parseValidatedExpiry(res http.ResponseWriter, r *http.Request) (int64, bool) {
+	expiry, err := a.parseExpiryOverride(r, cfg.SecretExpiry)
+	if err != nil {
 		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
 		a.errorResponse(res, http.StatusBadRequest, err, "parsing secret expiry")
-		return
+		return 0, false
 	}
-
 	if cust.DisableExpiryOverride && expiry != cfg.SecretExpiry {
 		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
 		a.errorResponse(res, http.StatusBadRequest, errors.New("custom expiry is disabled on this instance"), "")
+		return 0, false
+	}
+	return expiry, true
+}
+
+// handleCreate processes incoming secret creation requests (JSON or form-urlencoded), enforcing rate limits,
+// storage caps, maximum secret payload boundaries, and expiration lifetimes.
+func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
+	if !a.enforceRateLimit(res, r) {
 		return
 	}
+
+	expiry, ok := a.parseValidatedExpiry(res, r)
+	if !ok {
+		return
+	}
+
+	var secret string
 
 	maxSecretBytes := int64(64 * 1024 * 1024)
 	if cust.MaxSecretSize > 0 {
@@ -291,10 +292,14 @@ func (a *apiServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 			return
 		}
 		secret = r.FormValue("secret")
-		if r.FormValue("reads") != "" {
-			if parsed, parseErr := strconv.Atoi(r.FormValue("reads")); parseErr == nil && parsed > 1 {
-				requestedReads = parsed
+		if readsStr := r.FormValue("reads"); readsStr != "" {
+			parsed, parseErr := strconv.Atoi(readsStr)
+			if parseErr != nil || parsed < 1 {
+				a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+				a.errorResponse(res, http.StatusBadRequest, errors.New("invalid reads parameter"), "")
+				return
 			}
+			requestedReads = parsed
 		}
 	}
 
@@ -315,22 +320,6 @@ func (a *apiServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 		a.collector.CountSecretCreateError(errorReasonSecretMissing)
 		a.errorResponse(res, http.StatusBadRequest, errors.New("secret missing"), "")
 		return
-	}
-
-	// Backend API-Level File Extension Validation
-	if cust.AcceptedFileTypes != "" {
-		allowedExts := customization.ExpandAcceptedFileTypes(cust.AcceptedFileTypes, nil)
-		if len(allowedExts) > 0 {
-			if filenames := extractOTSAttachedFilenames(secret); len(filenames) > 0 {
-				for _, fname := range filenames {
-					if !customization.IsFilenameAllowed(fname, allowedExts) {
-						a.collector.CountSecretCreateError("file_extension_not_allowed")
-						a.errorResponse(res, http.StatusBadRequest, errors.New("file extension not allowed on this server"), "disallowed attachment extension: "+fname)
-						return
-					}
-				}
-			}
-		}
 	}
 
 	if cust.MaxSecretSize > 0 && len(secret) > int(cust.MaxSecretSize) {
@@ -368,18 +357,22 @@ func (a *apiServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 }
 
 // handleCreateRaw processes raw binary payload submissions (application/octet-stream) directly into storage.
-func (a *apiServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
-	clientIP := getClientIP(r)
-	if !a.rateLimiter.Allow(clientIP) {
-		a.collector.CountSecretCreateError("rate_limit_exceeded")
-		a.errorResponse(res, http.StatusTooManyRequests, errors.New("rate limit exceeded"), "rate limit exceeded for "+clientIP)
+func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
+	if !a.enforceRateLimit(res, r) {
 		return
 	}
 
-	expiry, err := a.parseExpiryOverride(r, cfg.SecretExpiry)
-	if err != nil {
-		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
-		a.errorResponse(res, http.StatusBadRequest, err, "parsing secret expiry")
+	if rawReads := r.URL.Query().Get("reads"); rawReads != "" {
+		readsVal, err := strconv.Atoi(rawReads)
+		if err != nil || readsVal != 1 {
+			a.collector.CountSecretCreateError("invalid_reads")
+			a.errorResponse(res, http.StatusBadRequest, errors.New("raw secrets only support a single read (reads=1)"), "")
+			return
+		}
+	}
+
+	expiry, ok := a.parseValidatedExpiry(res, r)
+	if !ok {
 		return
 	}
 
@@ -428,7 +421,7 @@ func (a *apiServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 }
 
 // handleRead retrieves and atomically destroys a stored secret by secret ID (one-time read).
-func (a *apiServer) handleRead(res http.ResponseWriter, r *http.Request) {
+func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	id := vars["id"]
 	if id == "" {
@@ -486,7 +479,7 @@ func (a *apiServer) handleRead(res http.ResponseWriter, r *http.Request) {
 }
 
 // handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
-func (a *apiServer) handleBurn(res http.ResponseWriter, r *http.Request) {
+func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	id := vars["id"]
 	if id == "" {
@@ -521,12 +514,12 @@ func (a *apiServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 }
 
 // handleSettings serves instance customization parameters to frontend and CLI clients.
-func (a *apiServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
+func (a *APIServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
 	a.jsonResponse(w, http.StatusOK, cust)
 }
 
 // jsonResponse helper writes JSON encoded responses with no-store cache headers.
-func (*apiServer) jsonResponse(res http.ResponseWriter, status int, response any) {
+func (*APIServer) jsonResponse(res http.ResponseWriter, status int, response any) {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response); err != nil {
 		logrus.WithError(err).Error("encoding JSON response")
@@ -543,7 +536,7 @@ func (*apiServer) jsonResponse(res http.ResponseWriter, status int, response any
 }
 
 // parseExpiryOverride evaluates optional custom secret expiry request query parameters against server limits.
-func (*apiServer) parseExpiryOverride(r *http.Request, expiry int64) (int64, error) {
+func (*APIServer) parseExpiryOverride(r *http.Request, expiry int64) (int64, error) {
 	expiryValues, ok := r.URL.Query()["expire"]
 	if !ok {
 		return expiry, nil
@@ -571,35 +564,4 @@ func (*apiServer) parseExpiryOverride(r *http.Request, expiry int64) (int64, err
 	}
 
 	return expiry, nil
-}
-
-type otsMetaPayload struct {
-	Files []struct {
-		Name string `json:"name"`
-	} `json:"files"`
-}
-
-func extractOTSAttachedFilenames(secret string) []string {
-	if !strings.HasPrefix(secret, "OTS1") {
-		return nil
-	}
-
-	b64Data := strings.TrimPrefix(secret, "OTS1")
-	rawJSON, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil {
-		return nil
-	}
-
-	var meta otsMetaPayload
-	if err := json.Unmarshal(rawJSON, &meta); err != nil {
-		return nil
-	}
-
-	var names []string
-	for _, f := range meta.Files {
-		if f.Name != "" {
-			names = append(names, f.Name)
-		}
-	}
-	return names
 }

@@ -175,6 +175,10 @@ func TestCLICreateRawWithOpts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, secretURL, "#raw_secret_999")
 	assert.NotEmpty(t, receivedRawBody)
+
+	// Reject Reads > 1 consistently for raw creation
+	_, _, err = CreateRawWithOpts(testServer.URL, s, CreateOpts{Reads: 2})
+	require.ErrorIs(t, err, ErrInvalidInput)
 }
 
 func TestBurn(t *testing.T) {
@@ -200,12 +204,27 @@ func TestBurn(t *testing.T) {
 	assert.Equal(t, "/api/burn/target_secret_123", requestedPath)
 	assert.Equal(t, http.MethodPost, requestedMethod)
 
-	// 2. Test Burn with base short URL (Channel 1)
-	shortURL := testServer.URL + "/#target_secret_123"
+	// 2. Test Burn with base short URL (Channel 1) on subpath with query stripped
+	var requestedRawQuery string
+	subpathServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath = r.URL.Path
+		requestedMethod = r.Method
+		requestedRawQuery = r.URL.RawQuery
+		if r.URL.Path == "/ots/api/burn/target_secret_123" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"success":true,"reads_remaining":0}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer subpathServer.Close()
+
+	shortURL := subpathServer.URL + "/ots/?foo=bar#target_secret_123"
 	err = Burn(shortURL)
 	require.NoError(t, err)
-	assert.Equal(t, "/api/burn/target_secret_123", requestedPath)
+	assert.Equal(t, "/ots/api/burn/target_secret_123", requestedPath)
 	assert.Equal(t, http.MethodPost, requestedMethod)
+	assert.Empty(t, requestedRawQuery)
 
 	// 3. Test Burn returning HTTP 404
 	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

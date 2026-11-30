@@ -24,8 +24,10 @@ const (
 
 type (
 	// Collector contains all required methods to collect metrics
-	// and to populate them into the Handler
+	// and to populate them into an isolated Prometheus registry and Handler.
 	Collector struct {
+		registry            *prometheus.Registry
+		handler             http.Handler
 		secretsCreated      prometheus.Counter
 		secretsRead         prometheus.Counter
 		secretsCreateErrors *prometheus.CounterVec
@@ -34,37 +36,59 @@ type (
 	}
 )
 
-// Handler returns the handler to be registered at /metrics
-func Handler() http.Handler { return promhttp.Handler() }
+var defaultRegistry = prometheus.NewRegistry()
 
-// New creates a new Collector and registers the metrics
+// Handler returns a fallback Prometheus HTTP handler for the default registry.
+func Handler() http.Handler { return promhttp.HandlerFor(defaultRegistry, promhttp.HandlerOpts{}) }
+
+// Handler returns the Prometheus HTTP handler bound to this Collector's isolated registry.
+func (c *Collector) Handler() http.Handler {
+	if c != nil && c.handler != nil {
+		return c.handler
+	}
+	return Handler()
+}
+
+// New creates a new Collector backed by its own isolated Prometheus registry so multiple
+// server/test instances never collide on prometheus.DefaultRegisterer.
 func New() *Collector {
+	return NewWithRegistry(prometheus.NewRegistry())
+}
+
+// NewWithRegistry creates a new Collector registered on the supplied Prometheus registry.
+func NewWithRegistry(reg *prometheus.Registry) *Collector {
+	if reg == nil {
+		reg = prometheus.NewRegistry()
+	}
+	factory := promauto.With(reg)
 	return &Collector{
-		secretsCreated: promauto.NewCounter(prometheus.CounterOpts{
+		registry: reg,
+		handler:  promhttp.HandlerFor(reg, promhttp.HandlerOpts{}),
+		secretsCreated: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      metricSecretsCreated,
 			Help:      "number of successfully created secrets",
 		}),
 
-		secretsRead: promauto.NewCounter(prometheus.CounterOpts{
+		secretsRead: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      metricSecretsRead,
 			Help:      "number of fetched (and destroyed) secrets",
 		}),
 
-		secretsCreateErrors: promauto.NewCounterVec(prometheus.CounterOpts{
+		secretsCreateErrors: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      metricSecretsCreateErrors,
 			Help:      "number of errors on secret creation for each reason",
 		}, []string{labelReason}),
 
-		secretsReadErrors: promauto.NewCounterVec(prometheus.CounterOpts{
+		secretsReadErrors: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      metricsSecretsReadErrors,
 			Help:      "number of read-errors for each reason",
 		}, []string{labelReason}),
 
-		secretsStored: promauto.NewGauge(prometheus.GaugeOpts{
+		secretsStored: factory.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      metricsSecretsStored,
 			Help:      "number of secrets currently held in the backend store",
@@ -75,25 +99,25 @@ func New() *Collector {
 // CountSecretCreateError signalizes an error occurred during secret
 // creation. The reason must not be the error.Error() but a simple
 // static string describing the error.
-func (c Collector) CountSecretCreateError(reason string) {
+func (c *Collector) CountSecretCreateError(reason string) {
 	c.secretsCreateErrors.WithLabelValues(reason).Inc()
 }
 
 // CountSecretCreated signalizes a secret has successfully been created
-func (c Collector) CountSecretCreated() { c.secretsCreated.Inc() }
+func (c *Collector) CountSecretCreated() { c.secretsCreated.Inc() }
 
 // CountSecretRead signalizes a secret has successfully been read and destroyed
-func (c Collector) CountSecretRead() { c.secretsRead.Inc() }
+func (c *Collector) CountSecretRead() { c.secretsRead.Inc() }
 
 // CountSecretReadError signalizes an error occurred during secret
 // read. The reason must not be the error.Error() but a simple
 // static string describing the error.
-func (c Collector) CountSecretReadError(reason string) {
+func (c *Collector) CountSecretReadError(reason string) {
 	c.secretsReadErrors.WithLabelValues(reason).Inc()
 }
 
 // UpdateSecretsCount sets the current amount of secrets stored in the
 // backend storage
-func (c Collector) UpdateSecretsCount(count int64) {
+func (c *Collector) UpdateSecretsCount(count int64) {
 	c.secretsStored.Set(float64(count))
 }

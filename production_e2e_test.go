@@ -36,7 +36,7 @@ import (
 func TestMasterProductionScenarioE2E(t *testing.T) {
 	// 1. Setup live server infrastructure
 	memStore := memory.New()
-	api := newAPI(memStore, testCollector)
+	api := NewAPI(memStore, testCollector)
 
 	router := mux.NewRouter()
 	api.Register(router.PathPrefix("/api").Subrouter())
@@ -270,7 +270,7 @@ func TestMasterProductionScenarioE2E(t *testing.T) {
 
 func TestForwardAuthIAMProtectionE2E(t *testing.T) {
 	memStore := memory.New()
-	api := newAPI(memStore, testCollector)
+	api := NewAPI(memStore, testCollector)
 
 	iamCfg := auth.IAMConfig{
 		Enabled:            true,
@@ -335,7 +335,7 @@ func TestForwardAuthIAMProtectionE2E(t *testing.T) {
 
 func TestLocalAuthIAMProtectionE2E(t *testing.T) {
 	memStore := memory.New()
-	api := newAPI(memStore, testCollector)
+	api := NewAPI(memStore, testCollector)
 
 	tmpDir := t.TempDir()
 	usersFile := filepath.Join(tmpDir, "users.yaml")
@@ -470,7 +470,7 @@ func TestAllFiveStorageBackendsLiveE2E(t *testing.T) {
 				}
 			}()
 
-			api := newAPI(store, testCollector)
+			api := NewAPI(store, testCollector)
 			router := mux.NewRouter()
 			api.Register(router.PathPrefix("/api").Subrouter())
 
@@ -542,7 +542,7 @@ func TestAutheliaContainerLiveE2E(t *testing.T) {
 
 	// 5. Setup native OTS HTTP server loaded with live Authelia ForwardAuth configuration
 	memStore := memory.New()
-	api := newAPI(memStore, testCollector)
+	api := NewAPI(memStore, testCollector)
 
 	iamCfg := auth.IAMConfig{
 		Enabled:            true,

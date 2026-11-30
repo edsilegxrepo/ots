@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -13,8 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
-	"golang.org/x/crypto/pbkdf2"
 )
 
 const (
@@ -32,6 +31,9 @@ const (
 )
 
 var (
+	// AllowLegacyMD5 opts into legacy OpenSSL EVP_BytesToKey (MD5) fallback decryption for historical ciphertexts.
+	AllowLegacyMD5 = false
+
 	ErrInvalidCiphertext       = errors.New("invalid ciphertext format or magic header")
 	ErrDecryptionFailed        = errors.New("decryption failed: invalid key or payload")
 	ErrGCMAuthenticationFailed = errors.New("authentication tag mismatch: payload has been tampered with")
@@ -91,7 +93,10 @@ func EncryptGCM(passphrase string, plaintext []byte) ([]byte, error) {
 		return nil, fmt.Errorf("generating salt: %w", err)
 	}
 
-	key := pbkdf2.Key([]byte(passphrase), salt, gcmKDFIterations, aesKeySize, sha256.New)
+	key, err := pbkdf2.Key(sha256.New, passphrase, salt, gcmKDFIterations, aesKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("deriving key: %w", err)
+	}
 	defer zeroBytes(key)
 
 	block, err := aes.NewCipher(key)
@@ -150,7 +155,10 @@ func DecryptGCM(passphrase string, data []byte) ([]byte, error) {
 
 	ciphertext := raw[offset:]
 
-	key := pbkdf2.Key([]byte(passphrase), salt, gcmKDFIterations, aesKeySize, sha256.New)
+	key, err := pbkdf2.Key(sha256.New, passphrase, salt, gcmKDFIterations, aesKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("deriving key: %w", err)
+	}
 	defer zeroBytes(key)
 
 	block, err := aes.NewCipher(key)
@@ -182,7 +190,11 @@ func EncryptOpenSSL(passphrase string, plaintext []byte) ([]byte, error) {
 		return nil, fmt.Errorf("generating salt: %w", err)
 	}
 
-	derived := pbkdf2.Key([]byte(passphrase), salt, pbkdf2Iterations, aesKeySize+aesIVSize, sha512.New)
+	derived, err := pbkdf2.Key(sha512.New, passphrase, salt, pbkdf2Iterations, aesKeySize+aesIVSize)
+	if err != nil {
+		return nil, fmt.Errorf("deriving key: %w", err)
+	}
+	defer zeroBytes(derived)
 	key := derived[:aesKeySize]
 	iv := derived[aesKeySize:]
 
@@ -192,6 +204,7 @@ func EncryptOpenSSL(passphrase string, plaintext []byte) ([]byte, error) {
 	}
 
 	padded := pkcs7Padding(plaintext, aes.BlockSize)
+	defer zeroBytes(padded)
 	ciphertext := make([]byte, len(padded))
 
 	mode := cipher.NewCBCEncrypter(block, iv)
@@ -228,7 +241,11 @@ func DecryptOpenSSL(passphrase string, data []byte) ([]byte, error) {
 	}
 
 	// Try PBKDF2 first
-	derived := pbkdf2.Key([]byte(passphrase), salt, pbkdf2Iterations, aesKeySize+aesIVSize, sha512.New)
+	derived, err := pbkdf2.Key(sha512.New, passphrase, salt, pbkdf2Iterations, aesKeySize+aesIVSize)
+	if err != nil {
+		return nil, fmt.Errorf("deriving key: %w", err)
+	}
+	defer zeroBytes(derived)
 	key := derived[:aesKeySize]
 	iv := derived[aesKeySize:]
 
@@ -236,10 +253,14 @@ func DecryptOpenSSL(passphrase string, data []byte) ([]byte, error) {
 		return unpadded, nil
 	}
 
-	// Fallback to legacy OpenSSL EVP_BytesToKey (MD5 digest) for historical payloads
-	keyMD5, ivMD5 := openSSLMD5KDF([]byte(passphrase), salt)
-	if unpadded, err := decryptAESCBC(keyMD5, ivMD5, ciphertext); err == nil {
-		return unpadded, nil
+	// Optional fallback to legacy OpenSSL EVP_BytesToKey (MD5 digest) for historical payloads
+	if AllowLegacyMD5 {
+		keyMD5, ivMD5 := openSSLMD5KDF([]byte(passphrase), salt)
+		defer zeroBytes(keyMD5)
+		defer zeroBytes(ivMD5)
+		if unpadded, err := decryptAESCBC(keyMD5, ivMD5, ciphertext); err == nil {
+			return unpadded, nil
+		}
 	}
 
 	return nil, ErrDecryptionFailed

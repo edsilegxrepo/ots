@@ -98,6 +98,11 @@ func TestSanityCheck(t *testing.T) {
 	m.Response = nil
 	err = SanityCheck(u, s)
 	require.NoError(t, err)
+
+	// maxSecretSize boundary check
+	m.Response = &customization.Customize{MaxSecretSize: 100}
+	err = SanityCheck(u, Secret{Secret: string(bytes.Repeat([]byte("A"), 200))})
+	require.ErrorIs(t, err, ErrSecretTooLarge)
 }
 
 func TestLargeAttachmentSanityCheck(t *testing.T) {

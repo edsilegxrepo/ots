@@ -86,17 +86,8 @@ export default defineComponent({
 	},
 
 	methods: {
-		fixTooltip(): void {
-			if (this.$refs.qrButton) {
-				(this.$refs.qrButton as HTMLElement).setAttribute(
-					"title",
-					this.computedTitle,
-				);
-			}
-		},
-
 		generateQR(): void {
-			if (window.OTSCustomize.disableQRSupport) {
+			if (window.OTSCustomize?.disableQRSupport) {
 				return;
 			}
 

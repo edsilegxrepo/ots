@@ -82,4 +82,23 @@ function sanitizeArchiveFilename(rawName: string, index: number, usedNames: Set<
   return candidate;
 }
 
-export { bytesToHuman, escapeHTML, isSafeURL, sanitizeArchiveFilename, sanitizeURL };
+/**
+ * Generates a cryptographically strong unbiased random alphanumeric passphrase
+ * via rejection sampling over window.crypto.getRandomValues.
+ */
+function generatePassphrase(length = 32): string {
+  const charset = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const limit = Math.floor(256 / charset.length) * charset.length;
+  let pass = "";
+  while (pass.length < length) {
+    const values = window.crypto.getRandomValues(new Uint8Array(length));
+    for (const n of values) {
+      if (n >= limit) continue;
+      pass += charset[n % charset.length];
+      if (pass.length === length) break;
+    }
+  }
+  return pass;
+}
+
+export { bytesToHuman, escapeHTML, generatePassphrase, isSafeURL, sanitizeArchiveFilename, sanitizeURL };

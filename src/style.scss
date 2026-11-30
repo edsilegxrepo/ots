@@ -11,4 +11,29 @@ $web-font-path: '';
   .cursor-pointer {
     cursor: pointer;
   }
+
+  .ots-vault-container {
+    max-width: 860px;
+  }
+
+  .ots-brand-icon {
+    max-height: 28px;
+    width: auto;
+    object-fit: contain;
+  }
+
+  .ots-masked-input textarea {
+    -webkit-text-security: disc;
+  }
+
+  .ots-dropzone {
+    border: 1.5px dashed var(--bs-border-color);
+    border-radius: var(--bs-border-radius);
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+
+  .ots-dropzone-active {
+    border-color: var(--bs-primary);
+    background-color: var(--bs-primary-bg-subtle);
+  }
 }

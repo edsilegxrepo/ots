@@ -8,6 +8,9 @@ import (
 )
 
 func TestReadOTSMeta(t *testing.T) {
+	AllowLegacyMD5 = true
+	defer func() { AllowLegacyMD5 = false }()
+
 	var (
 		//#nosec:G101 // Hardcoded credentials, just test-data
 		secretData = "U2FsdGVkX1+7kNgAK57O/qdbsukK3OchMyMyE1tWzVJVlc9f9bkp8iaFHbwR7Q3b8tWhWmPAcfeOoBJH2zl1iNbIHWsmMKu3+pzE5wTE4wl31dOboV8LgsMChBFL5RQpda0iGku32BcB4tYEyb2VHcM/kkXNJh9lW1vRyiNx0iF8pe05JUkkmJJrnzIKC+/efZEfF2YX7fOaBC1+8AAhlg=="
@@ -20,7 +23,8 @@ func TestReadOTSMeta(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, Secret{
-		Secret: "I'm a secret!",
+		Secret:  "I'm a secret!",
+		Version: 1,
 		Attachments: []SecretAttachment{{
 			Name:    "secret.txt",
 			Type:    "text/plain",
@@ -31,6 +35,9 @@ func TestReadOTSMeta(t *testing.T) {
 }
 
 func TestReadSimpleSecret(t *testing.T) {
+	AllowLegacyMD5 = true
+	defer func() { AllowLegacyMD5 = false }()
+
 	var (
 		//#nosec:G101 // Hardcoded credentials, just test-data
 		secretData = "U2FsdGVkX18cvbYVRsD5cxMKKAHtMRmteu88tPwRtOk="

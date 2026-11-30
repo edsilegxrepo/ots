@@ -39,11 +39,12 @@ type (
 // does not exist in the backend. It will then be handled by API.
 var ErrSecretNotFound = errors.New("secret not found")
 
-// GenerateUUID generates a cryptographically random RFC 4122 version 4 UUID string using Go standard library crypto/rand
+// GenerateUUID generates a cryptographically random RFC 4122 version 4 UUID string using Go standard library crypto/rand.
+// Fails closed by panicking if the OS cryptographic RNG cannot be read.
 func GenerateUUID() string {
 	var b [16]byte
 	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())
+		panic(fmt.Sprintf("crypto/rand failure generating UUID: %v", err))
 	}
 	b[6] = (b[6] & 0x0f) | 0x40 // Version 4
 	b[8] = (b[8] & 0x3f) | 0x80 // Variant RFC 4122

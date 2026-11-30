@@ -20,6 +20,9 @@ var (
 	// ErrAttachmentsTooLarge signalizes the size of the attached files
 	// exceeds the configured maximum size of the given instance
 	ErrAttachmentsTooLarge = errors.New("attachment size exceeds allowed size")
+	// ErrSecretTooLarge signalizes the serialized secret payload exceeds
+	// the instance's configured maxSecretSize limit.
+	ErrSecretTooLarge = errors.New("secret size exceeds maximum allowed size")
 	// ErrAttachmentTypeNotAllowed signalizes any file does not match
 	// the allowed extensions / mime types
 	ErrAttachmentTypeNotAllowed = errors.New("attachment type is not allowed")
@@ -72,6 +75,19 @@ func SanityCheckWithContext(ctx context.Context, instanceURL string, secret Secr
 			if !customization.IsFilenameAllowed(a.Name, allowedExts) {
 				return ErrAttachmentTypeNotAllowed
 			}
+		}
+	}
+
+	// Check whether serialized secret payload fits within server maxSecretSize
+	if cust.MaxSecretSize > 0 {
+		rawPayload, serErr := secret.serialize("")
+		if serErr != nil {
+			return fmt.Errorf("serializing secret for size check: %w", serErr)
+		}
+		// Estimate OTSGCM1 (51B overhead: 7B header + 16B salt + 12B nonce + 16B tag) + Base64 expansion.
+		estimatedLen := ((int64(len(rawPayload)) + 51 + 2) / 3) * 4
+		if estimatedLen > cust.MaxSecretSize {
+			return ErrSecretTooLarge
 		}
 	}
 
