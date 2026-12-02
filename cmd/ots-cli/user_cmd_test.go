@@ -96,7 +96,7 @@ func TestUserAddWithOTSLinkSuppressesPlaintext(t *testing.T) {
 			_, _ = w.Write([]byte(`{"appTitle":"OTS","disableFileAttachment":false}`))
 			return
 		}
-		if r.URL.Path == "/api/create" && r.Method == http.MethodPost {
+		if r.URL.Path == "/api/create/raw" && r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusCreated)
 			resp, _ := json.Marshal(map[string]any{
 				"success":   true,

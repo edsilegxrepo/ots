@@ -1,7 +1,9 @@
 # Base64 Optimization Architecture & Implementation Notes (BASE64OPT.md)
 
-Target Release: v1.50.0  
-Implementation Status (v1.50.x): **Partially Implemented** *(Pillar 1 raw `[]byte` storage, SQLite WAL/BLOB, Badger ZSTD, `io.Closer` cleanup, and Pillar 5 `/api/create/raw` + `Accept: application/octet-stream` are implemented; Pillar 2 single-encoding `OTSMeta` and Pillar 3 `RawURLEncoding` are deferred; the draft Pillar 4 `DecodeBase64Pooled` helper was pruned in `v1.50.4` in favor of `*gzip.Writer` pooling).*
+Target Release: v1.50.x  
+Implementation Status (`v1.50.x` Phase 6): **Implemented (Zero-Base64 End-to-End Binary Pipeline)**  
+- *Backend Storage:* `Storage` `[]byte` normalization (`sqlite` WAL+BLOB, `badger` ZSTD, `memory`), `io.Closer` cleanup, and compact 5-byte binary storage framing (`storage.EncodeBinaryEntry` / `DecodeBinaryEntry`) in Redis (Lua byte unpacking, zero `cjson`) & Memcached (zero JSON/Base64 wrapping).
+- *Wire & Payload Envelope:* Both the Vue 3 SPA and Go SDK/CLI serialize file/note payloads via compact length-prefixed **`OTSM2`** binary envelopes (zero Base64 attachment encoding), encrypt via raw binary **`OTSGCM2`**, and stream directly over **`POST /api/create/raw`** (with `?reads=` & `expires_at`) and **`GET /api/get/{id}` (`Accept: application/octet-stream`)**.*
 
 This document provides the exhaustive, production-grade technical specification for Base64 handling, network payload efficiency, zero-allocation memory pooling, database storage normalization, and high-capacity streaming across OTS (One-Time Secrets).
 

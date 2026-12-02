@@ -1,10 +1,8 @@
-// Package redis implements a Redis backed storage for secrets
+// Package redis implements a Redis backed storage for secrets using binary entry framing.
 package redis
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,23 +15,14 @@ import (
 )
 
 const (
-	redisDefaultPrefix   = "io.ots.secret"
-	redisScanCount       = 10
-	redisPingTimeout     = 5 * time.Second
-	redisLuaTupleWithEnc = 3
+	redisDefaultPrefix = "io.ots.secret"
+	redisScanCount     = 10
+	redisPingTimeout   = 5 * time.Second
 )
 
-type (
-	storageRedis struct {
-		conn *redis.Client
-	}
-
-	redisPayload struct {
-		Payload        []byte `json:"p"`
-		Secret         string `json:"secret,omitempty"`
-		ReadsRemaining int    `json:"reads_remaining"`
-	}
-)
+type storageRedis struct {
+	conn *redis.Client
+}
 
 //nolint:dupword // Lua nested if blocks end with matching "end" terminators
 var luaReadAndDestroy = redis.NewScript(`
@@ -43,39 +32,32 @@ if not data then
     return nil
 end
 
-local secret = data
-local reads_remaining = 0
-local encoding = "raw"
-
-if string.sub(data, 1, 1) == "{" then
-    local ok, secretObj = pcall(cjson.decode, data)
-    if ok and type(secretObj) == "table" then
-        reads_remaining = (tonumber(secretObj.reads_remaining) or 1) - 1
-        if reads_remaining <= 0 then
-            redis.call("DEL", key)
+if #data >= 5 and string.byte(data, 1) == 2 then
+    local b1, b2, b3, b4 = string.byte(data, 2, 5)
+    local reads = ((b1 * 256 + b2) * 256 + b3) * 256 + b4
+    local reads_remaining = reads - 1
+    local payload = string.sub(data, 6)
+    if reads_remaining <= 0 then
+        redis.call("DEL", key)
+        reads_remaining = 0
+    else
+        local updated = string.char(2,
+            math.floor(reads_remaining / 16777216) % 256,
+            math.floor(reads_remaining / 65536) % 256,
+            math.floor(reads_remaining / 256) % 256,
+            reads_remaining % 256) .. payload
+        local pttl = redis.call("PTTL", key)
+        if pttl > 0 then
+            redis.call("SET", key, updated, "PX", pttl)
         else
-            secretObj.reads_remaining = reads_remaining
-            local pttl = redis.call("PTTL", key)
-            if pttl > 0 then
-                redis.call("SET", key, cjson.encode(secretObj), "PX", pttl)
-            else
-                redis.call("SET", key, cjson.encode(secretObj))
-            end
+            redis.call("SET", key, updated)
         end
-
-        if type(secretObj.p) == "string" then
-            secret = secretObj.p
-            encoding = "b64"
-        elseif type(secretObj.secret) == "string" then
-            secret = secretObj.secret
-            encoding = "raw"
-        end
-        return { secret, reads_remaining, encoding }
-    end -- close pcall check
-end -- close JSON check
+    end
+    return { payload, reads_remaining }
+end
 
 redis.call("DEL", key)
-return { secret, reads_remaining, encoding }
+return { data, 0 }
 `)
 
 var luaPurge = redis.NewScript(`
@@ -101,11 +83,6 @@ func New(storageURL ...string) (storage.Storage, error) {
 		return nil, fmt.Errorf("REDIS_URL environment variable not set")
 	}
 
-	// We replace the old URI format
-	//		tcp://auth:password@127.0.0.1:6379/0
-	// with the new one
-	//		redis://<user>:<password>@<host>:<port>/<db_number>
-	// in order to maintain backwards compatibility
 	opt, err := redis.ParseURL(strings.Replace(rawURL, "tcp://", "redis://", 1))
 	if err != nil {
 		return nil, fmt.Errorf("parsing REDIS_URL: %w", err)
@@ -153,24 +130,10 @@ func (s storageRedis) Count() (n int64, err error) {
 }
 
 func (s storageRedis) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
-	payloadBytes := payload
-	if payloadBytes == nil {
-		//nolint:revive // Non-nil empty slice required so JSON encodes "" instead of null
-		payloadBytes = make([]byte, 0)
-	}
-	reads = storage.NormalizeReads(reads)
 	id := storage.GenerateUUID()
-	// #nosec G117 -- Storage engine payload serialization for encrypted zero-knowledge blob persistence
-	data, err := json.Marshal(redisPayload{
-		Payload:        payloadBytes,
-		ReadsRemaining: reads,
-	})
-	if err != nil {
-		return "", fmt.Errorf("marshalling redis payload: %w", err)
-	}
+	data := storage.EncodeBinaryEntry(reads, payload)
 
-	err = s.conn.Set(context.Background(), s.redisKey(id), string(data), expireIn).Err()
-	if err != nil {
+	if err := s.conn.Set(context.Background(), s.redisKey(id), data, expireIn).Err(); err != nil {
 		return "", fmt.Errorf("writing redis key: %w", err)
 	}
 
@@ -187,7 +150,7 @@ func (s storageRedis) Ping() error {
 	return nil
 }
 
-// Purge immediately and atomically destroys a stored secret entry in Redis
+// Purge immediately and atomically destroys a stored secret entry in Redis.
 func (s storageRedis) Purge(id string) ([]byte, error) {
 	val, err := luaPurge.Run(context.Background(), s.conn, []string{s.redisKey(id)}).Result()
 	if err != nil {
@@ -197,26 +160,15 @@ func (s storageRedis) Purge(id string) ([]byte, error) {
 		return nil, fmt.Errorf("purging redis key: %w", err)
 	}
 
-	rawStr := decodeLuaString(val)
-	if rawStr == "" {
-		if _, ok := val.(string); !ok {
-			if _, okB := val.([]byte); !okB {
-				return nil, storage.ErrSecretNotFound
-			}
-		}
+	rawBytes := decodeLuaBytes(val)
+	if rawBytes == nil {
+		return nil, storage.ErrSecretNotFound
 	}
 
-	var payload redisPayload
-	if err := json.Unmarshal([]byte(rawStr), &payload); err == nil {
-		if payload.Payload != nil {
-			return payload.Payload, nil
-		}
-		if payload.Secret != "" {
-			return []byte(payload.Secret), nil
-		}
+	if _, payload, decErr := storage.DecodeBinaryEntry(rawBytes); decErr == nil {
+		return payload, nil
 	}
-
-	return []byte(rawStr), nil
+	return rawBytes, nil
 }
 
 func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
@@ -233,25 +185,13 @@ func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
 		return nil, 0, storage.ErrSecretNotFound
 	}
 
-	rawSecret := decodeLuaString(arr[0])
-	encoding := "raw"
-	if len(arr) >= redisLuaTupleWithEnc {
-		encoding = decodeLuaString(arr[2])
+	rawSecret := decodeLuaBytes(arr[0])
+	if rawSecret == nil {
+		return nil, 0, storage.ErrSecretNotFound
 	}
-
-	var secBytes []byte
-	if encoding == "b64" {
-		secBytes, err = base64.StdEncoding.DecodeString(rawSecret)
-		if err != nil {
-			return nil, 0, fmt.Errorf("decoding redis payload: %w", err)
-		}
-	} else {
-		secBytes = []byte(rawSecret)
-	}
-
 	readsRem, _ := arr[1].(int64)
 
-	return secBytes, int(readsRem), nil
+	return rawSecret, int(readsRem), nil
 }
 
 func (storageRedis) redisKey(id string) string {
@@ -263,13 +203,13 @@ func (storageRedis) redisKey(id string) string {
 	return strings.Join([]string{prefix, id}, ":")
 }
 
-func decodeLuaString(v any) string {
+func decodeLuaBytes(v any) []byte {
 	switch s := v.(type) {
 	case string:
-		return s
+		return []byte(s)
 	case []byte:
-		return string(s)
+		return s
 	default:
-		return ""
+		return nil
 	}
 }

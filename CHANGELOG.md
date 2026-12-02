@@ -3,6 +3,20 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.7] - 2026-11-25
+
+### Changed
+- **Zero-Legacy `OTSGCM2` Cryptography (`pkg/client/crypto.go`, `src/crypto.ts`):**
+  - Replaced PBKDF2-300k and `OTSGCM1` with 1-pass **HKDF-SHA256** (`info: "ots-gcm-v2"`) using stdlib `crypto/hkdf` and WebCrypto `HKDF`, binding the 35-byte `"OTSGCM2" || salt || nonce` header via AES-GCM **AAD** and returning raw binary ciphertext bytes cleanly (`pkg/client` race suite runtime dropped from `45.196s` to `1.136s`).
+  - Removed legacy OpenSSL `Salted__` AES-256-CBC, MD5 (`AllowLegacyMD5`), PKCS#7, and Base64 decode shims across Go and TypeScript.
+- **Zero-Base64 `OTSM2` Container & Pure Binary HTTP/Storage (`pkg/client/`, `src/`, `api.go`, `pkg/storage/`, `cmd/ots-cli/`):**
+  - Replaced JSON+Base64 `OTSMeta` attachments with a contiguous pre-sized length-prefixed binary container (`OTSM2\x02`) in [otsMeta.go](pkg/client/otsMeta.go) and [ots-meta.js](src/ots-meta.js).
+  - Updated `POST /api/create/raw` (`?reads=`, `expires_at`, `Content-Length` pre-sized reading) and routed both the Vue 3 SPA and Go SDK/CLI exclusively over binary `application/octet-stream` transport (`CreateWithOpts`, `FetchWithKeyContext`, `requestSecret`), while keeping REST JSON/form `/api/create` and `/api/get/{id}` endpoints on `api.go` for `curl`/Ansible/OpenAPI callers.
+  - Replaced Redis (`cjson`) and Memcached JSON+Base64 payload wrappers with a shared 5-byte binary storage header (`storage.EncodeBinaryEntry` / `DecodeBinaryEntry`) and raw Lua byte slicing.
+  - Removed `base64-js` (`package.json`), redundant `CreateRawWithOpts*` / `--raw` CLI flag (`cmd_create.go`), added conditional segmented expiry pills (`<= 5` choices) in `src/components/create.vue`, synced specs (`docs/AES-256-GCM.md`, `docs/BASE64OPT.md`, `docs/OTSMeta-format.md`, `docs/UI.md`), and updated `docs/REVIEW.md` with the Phases 6–9 roadmap.
+
+---
+
 ## [v1.50.6] - 2026-11-24
 
 ### Changed

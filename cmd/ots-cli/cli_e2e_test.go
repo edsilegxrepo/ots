@@ -9,7 +9,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,19 +32,18 @@ import (
 )
 
 func TestCLICreateAndFetchE2EAgainstLiveServer(t *testing.T) {
-	// Setup in-memory server mock endpoint for CLI testing
-	secrets := make(map[string]string)
+	// Setup in-memory server mock endpoint for binary CLI testing
+	secrets := make(map[string][]byte)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/create" {
-			var req struct {
-				Secret string `json:"secret"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if r.URL.Path == "/api/create/raw" {
+			rawBody, err := io.ReadAll(r.Body)
+			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			id := "e2e_secret_id_123"
-			secrets[id] = req.Secret
+			secrets[id] = rawBody
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"success":true,"secret_id":"` + id + `"}`))
 			return
@@ -58,8 +56,9 @@ func TestCLICreateAndFetchE2EAgainstLiveServer(t *testing.T) {
 				return
 			}
 			delete(secrets, id) // Destroy on read
+			w.Header().Set("Content-Type", "application/octet-stream")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"success":true,"secret":"` + secret + `"}`))
+			_, _ = w.Write(secret)
 			return
 		}
 
@@ -224,19 +223,20 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 	// Create valid encrypted payload using client SDK
 	secretID := "burn-test-uuid-1234"   //#nosec:G101 // Test dummy secret ID
 	secretKey := "12345678901234567890" //#nosec:G101 // Test dummy key
-	validCiphertext, err := client.EncryptOpenSSL(secretKey, []byte("Burn Me Content"))
+	validCiphertext, err := client.EncryptGCM(secretKey, []byte("Burn Me Content"))
 	require.NoError(t, err)
 
 	burned := false
 	burnEndpointHit := false
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/settings" {
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"appTitle":"Live OTS Server","disableFileAttachment":false,"maxAttachmentSizeTotal":10485760,"resolvedAcceptedExtensions":[".pdf",".txt"]}`))
 			return
 		}
 		if r.URL.Path == "/api/burn/"+secretID && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
 			burnEndpointHit = true
 			burned = true
 			_, _ = w.Write([]byte(`{"success":true}`))
@@ -244,15 +244,14 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 		}
 		if r.URL.Path == "/api/get/"+secretID {
 			if burned {
+				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte(`{"success":false,"error":"secret not found"}`))
 				return
 			}
-			respData, _ := json.Marshal(map[string]any{
-				"secret":          string(validCiphertext),
-				"reads_remaining": 0,
-			})
-			_, _ = w.Write(respData)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Reads-Remaining", "0")
+			_, _ = w.Write(validCiphertext)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -265,7 +264,7 @@ func TestCLIBurnAndInfoE2EAgainstLiveServer(t *testing.T) {
 	require.NotNil(t, fetchCmd.Flag("user"))
 	require.NotNil(t, fetchCmd.Flag("key"))
 	require.NotNil(t, infoCmd.Flag("user"))
-	require.NotNil(t, createCmd.Flag("raw"))
+	require.Nil(t, createCmd.Flag("raw"))
 	require.NotNil(t, createCmd.Flag("no-trim"))
 	secURL := server.URL + "/#" + secretID + "|" + secretKey
 	assert.NotContains(t, redactSecretURL(secURL), secretKey)
@@ -297,13 +296,10 @@ func TestCLI_AES256GCM_E2EAgainstLiveServer(t *testing.T) {
 	require.NoError(t, err)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/get/"+secretID {
-			respData, _ := json.Marshal(map[string]any{
-				"secret":          string(gcmCiphertext),
-				"reads_remaining": 0,
-			})
-			_, _ = w.Write(respData)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Reads-Remaining", "0")
+			_, _ = w.Write(gcmCiphertext)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -557,7 +553,7 @@ func testSubprocessCoreCLICommands(t *testing.T, cliBin, baseURL string) {
 	require.Equal(t, ExitSuccess, code)
 	assert.Equal(t, "  keep-spaces  ", strings.TrimSuffix(strings.TrimSuffix(fetched, "\n"), "\r"))
 
-	out, _, code = runCLI(t, cliBin, "", "create", "--raw", "--instance", baseURL, "raw-endpoint-payload")
+	out, _, code = runCLI(t, cliBin, "", "create", "--instance", baseURL, "raw-endpoint-payload")
 	require.Equal(t, ExitSuccess, code)
 	binURL := extractSecretURL(out)
 	fetched, _, code = runCLI(t, cliBin, "", "fetch", binURL)

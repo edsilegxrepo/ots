@@ -1,8 +1,6 @@
 package client
 
 import (
-	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,19 +31,21 @@ func TestIntegration(t *testing.T) {
 
 	var storedSecret []byte
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/create" {
-			var payload struct {
-				Secret string `json:"secret"`
+		if r.URL.Path == "/api/create/raw" {
+			var err error
+			storedSecret, err = io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
-			_ = json.NewDecoder(r.Body).Decode(&payload)
-			storedSecret = []byte(payload.Secret)
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"success":true,"secret_id":"local_sec_100"}`))
 			return
 		}
 		if r.URL.Path == "/api/get/local_sec_100" {
+			w.Header().Set("Content-Type", "application/octet-stream")
 			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, `{"secret":%q}`, string(storedSecret))
+			_, _ = w.Write(storedSecret)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -117,16 +117,16 @@ func TestFetchErrorHandling(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unexpected HTTP status 404")
 
-	// Test Fetch returning invalid JSON
-	invalidJSONServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Test Fetch returning non-OTSGCM2 / corrupt payload
+	invalidPayloadServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`invalid_json`))
+		_, _ = w.Write([]byte(`invalid_binary_payload`))
 	}))
-	defer invalidJSONServer.Close()
+	defer invalidPayloadServer.Close()
 
-	_, err = Fetch(invalidJSONServer.URL + "/#dummyid|dummypass")
+	_, err = Fetch(invalidPayloadServer.URL + "/#dummyid|dummypass")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "decoding response body")
+	assert.ErrorIs(t, err, ErrDecryptionFailed)
 }
 
 func TestLoadSettingsErrorHandling(t *testing.T) {
@@ -156,10 +156,12 @@ func TestLoadSettingsErrorHandling(t *testing.T) {
 	assert.Contains(t, err.Error(), "decoding response")
 }
 
-func TestCLICreateRawWithOpts(t *testing.T) {
+func TestClientCreateWithOptsMultiRead(t *testing.T) {
 	var receivedRawBody []byte
+	var receivedReads string
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/create/raw" {
+			receivedReads = r.URL.Query().Get("reads")
 			var err error
 			receivedRawBody, err = io.ReadAll(r.Body)
 			if err != nil {
@@ -175,14 +177,17 @@ func TestCLICreateRawWithOpts(t *testing.T) {
 	defer testServer.Close()
 
 	s := Secret{Secret: "CLI Raw Binary Secret Message"} //#nosec:G101 // Test dummy payload
-	secretURL, _, err := CreateRawWithOpts(testServer.URL, s, CreateOpts{Reads: 1})
+	secretURL, _, err := CreateWithOpts(testServer.URL, s, CreateOpts{Reads: 1})
 	require.NoError(t, err)
 	assert.Contains(t, secretURL, "#raw_secret_999")
 	assert.NotEmpty(t, receivedRawBody)
+	assert.Empty(t, receivedReads)
 
-	// Reject Reads > 1 consistently for raw creation
-	_, _, err = CreateRawWithOpts(testServer.URL, s, CreateOpts{Reads: 2})
-	require.ErrorIs(t, err, ErrInvalidInput)
+	// Multi-read secrets also use raw binary transport via ?reads=N
+	secretURL2, _, err := CreateWithOpts(testServer.URL, s, CreateOpts{Reads: 2})
+	require.NoError(t, err)
+	assert.Contains(t, secretURL2, "#raw_secret_999")
+	assert.Equal(t, "2", receivedReads)
 }
 
 func TestBurn(t *testing.T) {
@@ -273,9 +278,6 @@ func TestSplitSecretURLAndFetchWithKey(t *testing.T) {
 
 	// Edge-case URL parsing errors
 	_, _, err = CreateWithOpts(":%invalid_url", Secret{}, CreateOpts{})
-	require.Error(t, err)
-
-	_, _, err = CreateRawWithOpts(":%invalid_url", Secret{}, CreateOpts{})
 	require.Error(t, err)
 
 	_, err = FetchWithKey(":%invalid_url", "key")

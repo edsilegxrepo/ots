@@ -3,15 +3,20 @@ package storage
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
 const (
+	binaryEntryMagic     = byte(0x02)
+	binaryEntryHeaderLen = 5
+
 	uuidTimeHiVersionByte = 6
 	uuidClockSeqHiByte    = 8
 	uuidTimeMidEndByte    = 4
@@ -52,6 +57,24 @@ type (
 // ErrSecretNotFound is a generic error to be returned when a secret
 // does not exist in the backend. It will then be handled by API.
 var ErrSecretNotFound = errors.New("secret not found")
+
+// EncodeBinaryEntry packs reads_remaining (uint32 BE) and raw payload bytes into a compact 5-byte-prefixed frame.
+func EncodeBinaryEntry(reads int, payload []byte) []byte {
+	normalized := min(NormalizeReads(reads), math.MaxUint32)
+	buf := make([]byte, binaryEntryHeaderLen+len(payload))
+	buf[0] = binaryEntryMagic
+	binary.BigEndian.PutUint32(buf[1:binaryEntryHeaderLen], uint32(normalized)) //nolint:gosec // Clamped within uint32 bounds above
+	copy(buf[binaryEntryHeaderLen:], payload)
+	return buf
+}
+
+// DecodeBinaryEntry unpacks reads_remaining and raw payload bytes from a 5-byte-prefixed binary storage frame.
+func DecodeBinaryEntry(raw []byte) (reads int, payload []byte, err error) {
+	if len(raw) < binaryEntryHeaderLen || raw[0] != binaryEntryMagic {
+		return 0, nil, fmt.Errorf("invalid binary storage entry frame")
+	}
+	return int(binary.BigEndian.Uint32(raw[1:binaryEntryHeaderLen])), raw[binaryEntryHeaderLen:], nil
+}
 
 // GenerateUUID generates a cryptographically random RFC 4122 version 4 UUID string using Go standard library crypto/rand.
 // Fails closed by panicking if the OS cryptographic RNG cannot be read.

@@ -277,7 +277,25 @@
                   class="col-form-label me-2 text-nowrap small fw-semibold"
                   for="createSecretExpiry"
                 >{{ $t('label-expiry') }}</label>
+                <div
+                  v-if="expiryChoices.length <= 5"
+                  class="btn-group btn-group-sm shadow-sm flex-wrap"
+                  role="group"
+                  aria-label="Secret expiration selector"
+                >
+                  <button
+                    v-for="opt in expiryChoices"
+                    :key="opt.value || 'null'"
+                    type="button"
+                    class="btn"
+                    :class="selectedExpiry === opt.value ? 'btn-primary' : 'btn-outline-secondary'"
+                    @click="selectedExpiry = opt.value"
+                  >
+                    {{ opt.text }}
+                  </button>
+                </div>
                 <select
+                  v-else
                   id="createSecretExpiry"
                   v-model="selectedExpiry"
                   class="form-select form-select-sm shadow-sm"
@@ -739,27 +757,27 @@ export default defineComponent({
       }
 
       meta
-        .serialize()
-        .then(secret => appCrypto.enc(secret, this.securePassword))
-        .then(secret => {
-          let reqURL = '/api/create'
+        .serializeBytes()
+        .then(rawMeta => appCrypto.encBytes(rawMeta, this.securePassword))
+        .then(cipherBytes => {
+          const params = new URLSearchParams()
           if (this.selectedExpiry !== null) {
-            reqURL = `/api/create?expire=${this.selectedExpiry}`
+            params.set('expire', String(this.selectedExpiry))
           }
-
-          const bodyPayload: any = { secret }
           if (this.selectedReads > 1) {
             const cappedReads =
 							this.customize.maxSecretReads > 0
 							  ? Math.min(this.selectedReads, this.customize.maxSecretReads)
 							  : this.selectedReads
-            bodyPayload.reads = cappedReads
+            params.set('reads', String(cappedReads))
           }
+          const query = params.toString()
+          const reqURL = query ? `/api/create/raw?${query}` : '/api/create/raw'
 
           return fetch(reqURL, {
-            body: JSON.stringify(bodyPayload),
+            body: cipherBytes as unknown as Uint8Array<ArrayBuffer>,
             headers: {
-              'content-type': 'application/json',
+              'content-type': 'application/octet-stream',
             },
             method: 'POST',
           }).then(resp => {

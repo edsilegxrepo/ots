@@ -1,22 +1,21 @@
-# AES-256-GCM Cryptographic Migration Architecture & Security Specification (AES-256-GCM.md)
+# AES-256-GCM Cryptographic Specification (`OTSGCM2`) (AES-256-GCM.md)
 
-Target Release: v1.50.0
+Target Release: v1.50.x (`OTSGCM2` implemented across [crypto.go](../pkg/client/crypto.go) & [crypto.ts](../src/crypto.ts))  
+Status: **Implemented (Zero-Legacy High-Performance Profile)**
 
-This document details the security specification, cryptographic parameters, versioning protocol, and technical implementation blueprints for migrating OTS from legacy AES-256-CBC to **AES-256-GCM (AEAD)** with **PBKDF2-HMAC-SHA256**.
+This document details the security specification, cryptographic parameters, and binary wire format for OTS **AES-256-GCM (AEAD)** (`OTSGCM2`) with **1-pass HKDF-SHA256** and authenticated header AAD.
 
 ---
 
 ## Executive Summary
 
-While legacy AES-256-CBC provides confidentiality, CBC mode lacks authenticated encryption with associated data (AEAD). Unauthenticated CBC payloads are susceptible to padding oracle timing attacks, bit-flipping manipulation, and manual HMAC coupling vulnerabilities.
+OTS encrypts every secret payload client-side using **AES-256-GCM** (`OTSGCM2`) across the Go SDK ([pkg/client/crypto.go](../pkg/client/crypto.go)), Vue 3 SPA ([src/crypto.ts](../src/crypto.ts)), and CLI (`cmd/ots-cli`). Legacy OpenSSL `Salted__` AES-256-CBC and MD5 fallback parsers were removed in Phase 6 (`v1.50.x`) to eliminate downgrade exposure and double-pass decryption overhead.
 
-Migrating to AES-256-GCM establishes zero-knowledge AEAD security across the Go client SDK (pkg/client), Vue SPA web client (src/ots-meta.js), and Go CLI tool (cmd/ots-cli).
-
-### Security Gains
-1. Built-in 128-bit Authentication Tag: Any single-bit alteration to salt, nonce, ciphertext, or tag causes instant decryption failure before any plaintext processing.
-2. Padding Oracle Immunity: GCM operates as a stream-style cipher mode without PKCS#7 padding, eliminating padding oracle timing attacks entirely.
-3. AES-NI Acceleration: Utilizes native CPU hardware acceleration on x86-64 and ARM64 processors.
-4. Seamless Backward Compatibility: Supports dual-cipher auto-detection to decrypt legacy secrets created under version 1.43.0 and earlier.
+### Security & Performance Gains
+1. **Built-in 128-bit Authentication Tag + Header AAD:** Both the ciphertext and the full 35-byte header (`"OTSGCM2" || 16B Salt || 12B Nonce`) are authenticated via GCM `AdditionalData`. Any single-bit mutation causes instant `ErrGCMAuthenticationFailed` rejection before plaintext processing.
+2. **1-Pass HKDF-SHA256 on High-Entropy CSPRNG Keys:** Uses standard HKDF-SHA256 (`info = "ots-gcm-v2"`) over OTS's CSPRNG key material, delivering sub-millisecond hardware-accelerated WebCrypto and Go `crypto/hkdf` performance instead of 300k PBKDF2 iterations per ephemeral secret.
+3. **Padding Oracle & Legacy Immunity:** Stream-style AEAD with zero CBC/MD5/PKCS#7 fallback surface.
+4. **Zero-Base64 Raw Ciphertext Output:** `Encrypt` / `encBytes` emit raw binary `"OTSGCM2"` frames for direct `application/octet-stream` transport.
 
 ---
 
@@ -27,11 +26,11 @@ Migrating to AES-256-GCM establishes zero-knowledge AEAD security across the Go 
 | Cipher Engine | AES-256-GCM | Authenticated Encryption with Associated Data (AEAD) |
 | Key Size | 256 bits (32 bytes) | Cryptographically secure key size |
 | Authentication Tag | 128 bits (16 bytes) | Full 16-byte GCM authentication tag |
+| Authenticated Data (AAD) | 35-byte header | `raw[0:35]` (`"OTSGCM2" || Salt || Nonce`) |
 | Nonce (IV) Size | 96 bits (12 bytes) | NIST SP 800-38D recommended GCM nonce length |
-| Key Derivation (KDF) | PBKDF2-HMAC-SHA256 | High-iteration password hashing function |
-| PBKDF2 Iterations | 300,000 iterations | NIST recommended iteration threshold |
+| Key Derivation (KDF) | HKDF-SHA256 | 1-pass HKDF (`info = "ots-gcm-v2"`, stdlib `crypto/hkdf` & WebCrypto `HKDF`) |
 | Salt Length | 128 bits (16 bytes) | CSPRNG random salt per payload |
-| Version Header | `OTSGCM1` (7 bytes) | Magic string prefix for versioned payload routing |
+| Version Header | `OTSGCM2` (7 bytes) | Magic byte prefix for authenticated AEAD binary frames |
 
 ---
 
@@ -42,12 +41,12 @@ The versioned AES-256-GCM payload structure is self-contained:
 ```
 +------------------+------------------+------------------+-----------------------------------------+
 | Header (7 bytes) | Salt (16 bytes)  | Nonce (12 bytes) | Ciphertext + 16-byte Auth Tag (var len) |
-|     OTSGCM1      |  PBKDF2 Salt     |    GCM Nonce     |      AES-256-GCM AEAD Encrypted Data    |
+|     OTSGCM2      |    HKDF Salt     |    GCM Nonce     |      AES-256-GCM AEAD (AAD = header)    |
 +------------------+------------------+------------------+-----------------------------------------+
 ```
 
 ### Total Overhead Breakdown
-- Header: 7 bytes (`OTSGCM1`)
+- Header: 7 bytes (`OTSGCM2`)
 - Salt: 16 bytes
 - Nonce: 12 bytes
 - Auth Tag: 16 bytes

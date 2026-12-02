@@ -277,7 +277,8 @@ func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 
 	var expiresAt *time.Time
 	if expiry > 0 {
-		expiresAt = func(v time.Time) *time.Time { return &v }(time.Now().UTC().Add(time.Duration(expiry) * time.Second))
+		t := time.Now().UTC().Add(time.Duration(expiry) * time.Second)
+		expiresAt = &t
 	}
 
 	a.collector.CountSecretCreated()
@@ -295,13 +296,18 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requestedReads := 1
 	if rawReads := r.URL.Query().Get("reads"); rawReads != "" {
 		readsVal, err := strconv.Atoi(rawReads)
-		if err != nil || readsVal != 1 {
+		if err != nil || readsVal < 1 {
 			a.collector.CountSecretCreateError("invalid_reads")
-			a.errorResponse(res, http.StatusBadRequest, errors.New("raw secrets only support a single read (reads=1)"), "")
+			a.errorResponse(res, http.StatusBadRequest, errors.New("invalid requested reads count"), "")
 			return
 		}
+		requestedReads = readsVal
+	}
+	if !a.validateRequestedReads(res, requestedReads) {
+		return
 	}
 
 	expiry, ok := a.parseValidatedExpiry(res, r)
@@ -315,7 +321,7 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(res, r.Body, maxReadSize)
-	payloadBytes, err := io.ReadAll(r.Body)
+	payloadBytes, err := readRawBodyBounded(r.Body, r.ContentLength, maxReadSize)
 	if err != nil {
 		if _, isMaxBytes := errors.AsType[*http.MaxBytesError](err); isMaxBytes {
 			a.collector.CountSecretCreateError(errorReasonSecretSize)
@@ -332,7 +338,7 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, 1)
+	id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, requestedReads)
 	if err != nil {
 		if errors.Is(err, errStorageLimitReached) {
 			a.collector.CountSecretCreateError(errorReasonSecretSize)
@@ -344,11 +350,19 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var expiresAt *time.Time
+	if expiry > 0 {
+		t := time.Now().UTC().Add(time.Duration(expiry) * time.Second)
+		expiresAt = &t
+	}
+
 	a.collector.CountSecretCreated()
 
 	a.jsonResponse(res, http.StatusCreated, apiResponse{
-		Success:  true,
-		SecretID: id,
+		ExpiresAt:      expiresAt,
+		ReadsRemaining: requestedReads,
+		Success:        true,
+		SecretID:       id,
 	})
 }
 
@@ -563,17 +577,8 @@ func (a *APIServer) reserveStorage(n int64) bool {
 }
 
 func (a *APIServer) validateCreateConstraints(res http.ResponseWriter, secret string, requestedReads int) bool {
-	if requestedReads > 1 {
-		if cust.MaxSecretReads == 0 || cust.DisableReusabilityOverride {
-			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
-			a.errorResponse(res, http.StatusBadRequest, errors.New("secret reusability is disabled on this instance"), "")
-			return false
-		}
-		if requestedReads > cust.MaxSecretReads {
-			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
-			a.errorResponse(res, http.StatusBadRequest, errors.New("requested reads exceed maximum allowed by server"), "")
-			return false
-		}
+	if !a.validateRequestedReads(res, requestedReads) {
+		return false
 	}
 
 	if secret == "" {
@@ -589,4 +594,36 @@ func (a *APIServer) validateCreateConstraints(res http.ResponseWriter, secret st
 	}
 
 	return true
+}
+
+func (a *APIServer) validateRequestedReads(res http.ResponseWriter, requestedReads int) bool {
+	if requestedReads <= 1 {
+		return true
+	}
+	if cust.MaxSecretReads == 0 || cust.DisableReusabilityOverride {
+		a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+		a.errorResponse(res, http.StatusBadRequest, errors.New("secret reusability is disabled on this instance"), "")
+		return false
+	}
+	if requestedReads > cust.MaxSecretReads {
+		a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+		a.errorResponse(res, http.StatusBadRequest, errors.New("requested reads exceed maximum allowed by server"), "")
+		return false
+	}
+	return true
+}
+
+func readRawBodyBounded(body io.Reader, contentLength, maxBytes int64) ([]byte, error) {
+	if contentLength > 0 && contentLength <= maxBytes {
+		buf := bytes.NewBuffer(make([]byte, 0, contentLength))
+		if _, err := io.Copy(buf, body); err != nil {
+			return nil, fmt.Errorf("reading bounded raw body: %w", err)
+		}
+		return buf.Bytes(), nil
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, fmt.Errorf("reading raw body: %w", err)
+	}
+	return data, nil
 }

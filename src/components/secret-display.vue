@@ -328,7 +328,7 @@ export default defineComponent({
   data() {
     return {
       burned: false,
-      fetchedCiphertext: null as null | string,
+      fetchedCiphertext: null as null | Uint8Array,
       files: [] as FileEntry[],
       inputPassword: '',
       isBurning: false,
@@ -398,9 +398,9 @@ export default defineComponent({
         })
     },
 
-    async decryptAndDisplay(ciphertext: string, keyToUse: string): Promise<void> {
-      const decrypted = await appCrypto.dec(ciphertext, keyToUse)
-      const meta = new OTSMeta(decrypted)
+    async decryptAndDisplay(ciphertext: Uint8Array, keyToUse: string): Promise<void> {
+      const decrypted = await appCrypto.decBytes(ciphertext, keyToUse)
+      const meta = OTSMeta.fromBytes(decrypted)
       const fileEntries = await Promise.all(meta.files.map(async file => {
         const ab = await file.arrayBuffer()
         const blobURL = window.URL.createObjectURL(new Blob([ab], { type: file.type }))
@@ -525,7 +525,9 @@ export default defineComponent({
           return
         }
 
-        const resp = await fetch(`/api/get/${this.secretId}`)
+        const resp = await fetch(`/api/get/${this.secretId}`, {
+          headers: { Accept: 'application/octet-stream' },
+        })
         if (resp.status === 404) {
           this.$emit('error', this.$t('alert-secret-not-found'))
           return
@@ -536,12 +538,11 @@ export default defineComponent({
           return
         }
 
-        const data = await resp.json()
-        this.readsRemaining = data.reads_remaining || 0
-        const ciphertext = data.secret
+        this.readsRemaining = Number.parseInt(resp.headers.get('X-Reads-Remaining') || '0', 10) || 0
+        const ciphertext = new Uint8Array(await resp.arrayBuffer())
 
         if (!keyToUse) {
-          this.secret = ciphertext
+          this.secret = new TextDecoder('utf8').decode(ciphertext)
           window.history.replaceState({}, '', window.location.href.split('#')[0])
           return
         }

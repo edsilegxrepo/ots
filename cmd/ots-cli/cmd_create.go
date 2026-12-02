@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -49,7 +48,6 @@ func init() {
 	createCmd.Flags().StringP("note", "n", "", "Secret / note text content to encrypt")
 	createCmd.Flags().Bool("no-text", false, "Disable secret read (create a secret with only files)")
 	createCmd.Flags().Bool("no-trim", false, "Preserve leading and trailing whitespace in secret content")
-	createCmd.Flags().Bool("raw", false, "Submit encrypted payload directly via /api/create/raw binary endpoint")
 	createCmd.Flags().IntP("reads", "r", 1, "Number of allowed views before secret is permanently destroyed")
 	createCmd.Flags().String("secret-from", "-", `File to read the secret content from ("-" for STDIN)`)
 	rootCmd.AddCommand(createCmd)
@@ -111,8 +109,6 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 		return fmt.Errorf("getting reads flag: %w", err)
 	}
 
-	rawMode, _ := cmd.Flags().GetBool("raw")
-
 	// Execute sanity checks
 	if err = client.SanityCheck(instanceURL, secret); err != nil {
 		return fmt.Errorf("sanity checking secret: %w", err)
@@ -123,15 +119,7 @@ func createRunE(cmd *cobra.Command, args []string) (err error) {
 		ExpireIn: expire,
 		Reads:    reads,
 	}
-	var (
-		secretURL string
-		expiresAt time.Time
-	)
-	if rawMode {
-		secretURL, expiresAt, err = client.CreateRawWithOpts(instanceURL, secret, opts)
-	} else {
-		secretURL, expiresAt, err = client.CreateWithOpts(instanceURL, secret, opts)
-	}
+	secretURL, expiresAt, err := client.CreateWithOpts(instanceURL, secret, opts)
 	if err != nil {
 		return fmt.Errorf("creating secret: %w", err)
 	}

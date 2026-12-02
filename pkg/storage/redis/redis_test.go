@@ -3,8 +3,6 @@ package redis
 
 import (
 	"bufio"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -119,7 +117,7 @@ func (s *mockRedisServer) handleMockEval(conn net.Conn, cmd string, args []strin
 		return
 	}
 	scriptID := args[1]
-	isPurge := scriptID == luaPurge.Hash() || (cmd == "EVAL" && !strings.Contains(scriptID, "reads_remaining"))
+	isPurge := scriptID == luaPurge.Hash() || (cmd == "EVAL" && !strings.Contains(scriptID, "PTTL"))
 	key := args[3]
 	val, ok := s.kv[key]
 	switch {
@@ -134,34 +132,21 @@ func (s *mockRedisServer) handleMockEval(conn net.Conn, cmd string, args []strin
 }
 
 func (s *mockRedisServer) handleMockEvalRead(conn net.Conn, key, val string) {
-	var p struct {
-		Payload        []byte `json:"p"`
-		Secret         string `json:"secret,omitempty"`
-		ReadsRemaining int    `json:"reads_remaining"`
-	}
-	if err := json.Unmarshal([]byte(val), &p); err != nil || (p.Payload == nil && p.Secret == "") {
+	rem, sec, err := storage.DecodeBinaryEntry([]byte(val))
+	if err != nil {
 		delete(s.kv, key)
-		resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:0\r\n$3\r\nraw\r\n", len(val), val)
+		resp := fmt.Sprintf("*2\r\n$%d\r\n%s\r\n:0\r\n", len(val), val)
 		_, _ = conn.Write([]byte(resp))
 		return
 	}
-	rem := p.ReadsRemaining - 1
+	rem--
 	if rem <= 0 {
+		rem = 0
 		delete(s.kv, key)
 	} else {
-		p.ReadsRemaining = rem
-		updated, err := json.Marshal(p) //#nosec:G117 // Test mock Redis state serialization
-		if err == nil {
-			s.kv[key] = string(updated)
-		}
+		s.kv[key] = string(storage.EncodeBinaryEntry(rem, sec))
 	}
-	enc := "raw"
-	sec := p.Secret
-	if p.Payload != nil {
-		sec = base64.StdEncoding.EncodeToString(p.Payload)
-		enc = "b64"
-	}
-	resp := fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:%d\r\n$%d\r\n%s\r\n", len(sec), sec, rem, len(enc), enc)
+	resp := fmt.Sprintf("*2\r\n$%d\r\n%s\r\n:%d\r\n", len(sec), string(sec), rem)
 	_, _ = conn.Write([]byte(resp))
 }
 
@@ -179,7 +164,7 @@ func (s *mockRedisServer) handleMockScan(conn net.Conn) {
 
 func (*mockRedisServer) handleMockScript(conn net.Conn, args []string) {
 	if len(args) >= 3 && strings.EqualFold(args[1], "LOAD") {
-		if strings.Contains(args[2], "reads_remaining") {
+		if strings.Contains(args[2], "PTTL") {
 			_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaReadAndDestroy.Hash()), luaReadAndDestroy.Hash())
 		} else {
 			_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(luaPurge.Hash()), luaPurge.Hash())

@@ -50,23 +50,19 @@ func TestOTSMetaSerializationAndDeserialization(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decrypting data")
 
-	// 4. Corrupted Attachment Base64 Error
-	corruptedJSON := []byte(`OTSMeta{"secret":"test","attachments":[{"name":"bad.txt","type":"text/plain","data":"!!!not_base64!!!"}]}`)
-	encCorrupted, err := plain.serialize(passphrase)
+	// 4. Truncated OTSM2 Binary Frame Error
+	truncatedFrame := append(append([]byte(nil), metaMarkerV2...), 0x00, 0x00, 0x05)
+	var decTruncated Secret
+	err = decTruncated.read(truncatedFrame, "")
+	require.ErrorIs(t, err, errInvalidOTSM2Frame)
+
+	// 5. Trailing Bytes Binary Frame Error
+	validFrame, err := withFiles.serialize("")
 	require.NoError(t, err)
-	_ = encCorrupted // generate valid structure to test read wrapper
-
-	var decCorrupted Secret
-	err = decCorrupted.read(corruptedJSON, "") // unencrypted call with bad base64
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "decoding attachment 0")
-
-	// 5. Malformed OTSMeta JSON Error
-	malformedJSON := []byte(`OTSMeta{invalid_json_here}`)
-	var decMalformed Secret
-	err = decMalformed.read(malformedJSON, "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "decoding JSON payload")
+	trailingFrame := append(append([]byte(nil), validFrame...), 0xAA)
+	var decTrailing Secret
+	err = decTrailing.read(trailingFrame, "")
+	require.ErrorIs(t, err, errInvalidOTSM2Frame)
 
 	// 6. Sender Message & Format Sync (compatible with src/ots-meta.js)
 	msgSecret := Secret{

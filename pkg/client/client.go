@@ -48,14 +48,6 @@ type (
 		ExpireIn time.Duration
 		Reads    int
 	}
-
-	bodyBuilderFn func(u *url.URL, data []byte, opts CreateOpts) (*url.URL, io.Reader, string, error)
-
-	createSpec struct {
-		buildBody  bodyBuilderFn
-		fallback   *createSpec
-		singleRead bool
-	}
 )
 
 // HTTPClient defines the client to use for create and fetch requests
@@ -114,78 +106,32 @@ func CreateWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string,
 	return CreateWithOptsContext(ctx, instanceURL, secret, opts)
 }
 
-// CreateWithOptsContext serializes the secret and creates a new secret with options under the given context.
+// CreateWithOptsContext serializes the secret and posts the binary payload directly to /api/create/raw.
 func CreateWithOptsContext(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
-	return executeCreate(ctx, instanceURL, secret, opts, jsonCreateSpec())
+	return executeCreate(ctx, instanceURL, secret, opts)
 }
 
-// CreateRawWithOpts posts the encrypted binary payload directly to /api/create/raw using application/octet-stream,
-// eliminating client and server Base64 and JSON encoding overhead.
-func CreateRawWithOpts(instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
-	defer cancel()
-	return CreateRawWithOptsContext(ctx, instanceURL, secret, opts)
-}
-
-// CreateRawWithOptsContext posts the encrypted binary payload to /api/create/raw under the given context.
-func CreateRawWithOptsContext(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
-	return executeCreate(ctx, instanceURL, secret, opts, rawCreateSpec())
-}
-
-func jsonCreateSpec() createSpec {
-	return createSpec{buildBody: buildJSONCreateBody}
-}
-
-func rawCreateSpec() createSpec {
-	fb := jsonCreateSpec()
-	return createSpec{buildBody: buildRawCreateBody, fallback: &fb, singleRead: true}
-}
-
-func buildRawCreateBody(u *url.URL, data []byte, _ CreateOpts) (*url.URL, io.Reader, string, error) {
-	return u.JoinPath("api", "create", "raw"), bytes.NewReader(data), "application/octet-stream", nil
-}
-
-func buildJSONCreateBody(u *url.URL, data []byte, opts CreateOpts) (*url.URL, io.Reader, string, error) {
-	bodyPayload := struct {
-		Reads  int    `json:"reads,omitempty"`
-		Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
-	}{
-		Reads:  opts.Reads,
-		Secret: string(data),
-	}
-	buf := new(bytes.Buffer)
-	if err := json.NewEncoder(buf).Encode(bodyPayload); err != nil { //#nosec:G117 // Encrypted ciphertext payload envelope
-		return nil, nil, "", fmt.Errorf("encoding request payload: %w", err)
-	}
-	return u.JoinPath("api", "create"), buf, "application/json", nil
-}
-
-func buildCreateRequest(ctx context.Context, u *url.URL, data []byte, opts CreateOpts, buildBody bodyBuilderFn) (*http.Request, error) {
-	createURL, bodyReader, contentType, err := buildBody(u, data, opts)
-	if err != nil {
-		return nil, err
-	}
-
+func buildCreateRequest(ctx context.Context, u *url.URL, data []byte, opts CreateOpts) (*http.Request, error) {
+	createURL := u.JoinPath("api", "create", "raw")
+	query := createURL.Query()
 	if opts.ExpireIn > time.Second {
-		createURL.RawQuery = url.Values{
-			"expire": []string{strconv.Itoa(int(opts.ExpireIn / time.Second))},
-		}.Encode()
+		query.Set("expire", strconv.Itoa(int(opts.ExpireIn/time.Second)))
 	}
+	if opts.Reads > 1 {
+		query.Set("reads", strconv.Itoa(opts.Reads))
+	}
+	createURL.RawQuery = query.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL.String(), bodyReader)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL.String(), bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
-	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("User-Agent", UserAgent)
 	return req, nil
 }
 
-func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts, spec createSpec) (string, time.Time, error) {
-	if spec.singleRead && opts.Reads > 1 {
-		return "", time.Time{}, fmt.Errorf("%w: raw creation only supports single-read secrets (reads <= 1)", ErrInvalidInput)
-	}
-
+func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts CreateOpts) (string, time.Time, error) {
 	u, err := url.Parse(instanceURL)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("%w: parsing instance URL: %w", ErrInvalidURL, err)
@@ -201,7 +147,7 @@ func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts 
 		return "", time.Time{}, fmt.Errorf("serializing data: %w", err)
 	}
 
-	req, err := buildCreateRequest(ctx, u, data, opts, spec.buildBody)
+	req, err := buildCreateRequest(ctx, u, data, opts)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -213,10 +159,6 @@ func executeCreate(ctx context.Context, instanceURL string, secret Secret, opts 
 	defer resp.Body.Close() //nolint:errcheck // possible leaked-fd, lib should not log, potential short-lived leak
 
 	if resp.StatusCode != http.StatusCreated {
-		// Fallback to standard JSON create if server does not support /api/create/raw (e.g. 404 Not Found)
-		if spec.fallback != nil && resp.StatusCode == http.StatusNotFound {
-			return executeCreate(ctx, instanceURL, secret, opts, *spec.fallback)
-		}
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return "", time.Time{}, newHTTPStatusError("http error: status", resp.StatusCode, "")
@@ -294,6 +236,7 @@ func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (
 	if err != nil {
 		return s, fmt.Errorf("%w: creating request: %w", ErrInvalidURL, err)
 	}
+	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", UserAgent)
 
 	resp, err := HTTPClient.Do(req)
@@ -306,15 +249,12 @@ func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (
 		return s, newHTTPStatusError("unexpected HTTP status", resp.StatusCode, "")
 	}
 
-	var payload struct {
-		Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
+	cipherBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return s, fmt.Errorf("reading response body: %w", err)
 	}
 
-	if err = json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return s, fmt.Errorf("decoding response body: %w", err)
-	}
-
-	if err = s.read([]byte(payload.Secret), key); err != nil {
+	if err = s.read(cipherBytes, key); err != nil {
 		return s, fmt.Errorf("%w: decoding secret: %w", ErrDecryptionFailed, err)
 	}
 

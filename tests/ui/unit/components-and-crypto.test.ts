@@ -19,23 +19,27 @@ beforeAll(async () => {
 });
 
 describe("crypto.ts and OTSMeta serialization", () => {
-  it("encrypts and decrypts payloads using AES-256-GCM (OTSGCM1)", async () => {
-    const cipher = await appCrypto.enc("super-secret-note", "CorrectPassphrase123!");
-    expect(cipher.length).toBeGreaterThan(40);
-    const decodedBanner = atob(cipher).slice(0, 7);
-    expect(decodedBanner).toBe("OTSGCM1");
+  it("encrypts and decrypts payloads using AES-256-GCM (OTSGCM2 HKDF-SHA256 + AAD)", async () => {
+    const cipherBytes = await appCrypto.encBytes("super-secret-note", "CorrectPassphrase123!");
+    expect(cipherBytes.byteLength).toBeGreaterThan(35);
+    expect(new TextDecoder("utf8").decode(cipherBytes.slice(0, 7))).toBe("OTSGCM2");
 
-    const plain = await appCrypto.dec(cipher, "CorrectPassphrase123!");
-    expect(plain).toBe("super-secret-note");
+    const plainBytes = await appCrypto.decBytes(cipherBytes, "CorrectPassphrase123!");
+    expect(new TextDecoder("utf8").decode(plainBytes)).toBe("super-secret-note");
 
-    await expect(appCrypto.dec(cipher, "WrongPassphrase")).rejects.toThrow();
-    await expect(appCrypto.dec("!!!not-base64!!!", "any")).rejects.toThrow();
+    // Header AAD tampering must fail authentication
+    const tamperedHeader = new Uint8Array(cipherBytes);
+    tamperedHeader[10] ^= 0x01;
+    await expect(appCrypto.decBytes(tamperedHeader, "CorrectPassphrase123!")).rejects.toThrow();
+
+    await expect(appCrypto.decBytes(cipherBytes, "WrongPassphrase")).rejects.toThrow();
+    await expect(appCrypto.decBytes(new Uint8Array([1, 2, 3]), "any")).rejects.toThrow();
   });
 
-  it("serializes and deserializes plain secrets vs OTSMeta with sender note & files", async () => {
+  it("serializes and deserializes plain secrets vs OTSM2 binary envelope with sender note & files", async () => {
     const plainMeta = new OTSMeta();
     plainMeta.secret = "just-text";
-    expect(await plainMeta.serialize()).toBe("just-text");
+    expect(new TextDecoder("utf8").decode(await plainMeta.serializeBytes())).toBe("just-text");
     expect(new OTSMeta("just-text").secret).toBe("just-text");
 
     const richMeta = new OTSMeta();
@@ -49,15 +53,16 @@ describe("crypto.ts and OTSMeta serialization", () => {
     richMeta.message = "Read carefully";
     richMeta.files.push(new File(["hello-file"], "hello.txt", { type: "text/plain" }));
 
-    const encoded = await richMeta.serialize();
-    expect(encoded.startsWith("OTSMeta")).toBe(true);
+    const rawBytes = await richMeta.serializeBytes();
+    expect(new TextDecoder("utf8").decode(rawBytes.slice(0, 5))).toBe("OTSM2");
 
-    const parsed = new OTSMeta(encoded);
+    const parsed = OTSMeta.fromBytes(rawBytes);
     expect(parsed.secret).toBe("payload-with-meta");
     expect(parsed.message).toBe("Read carefully");
     expect(parsed.messageFormat).toBe("md");
     expect(parsed.files).toHaveLength(1);
     expect(parsed.files[0].name).toBe("hello.txt");
+    expect(await parsed.files[0].text()).toBe("hello-file");
   });
 });
 
@@ -140,21 +145,20 @@ describe("AppSecretDisplay two-phase retry & ZIP bundle", () => {
   });
 
   it("caches fetched ciphertext across wrong-key retries without re-fetching", async () => {
-    const cipher = await appCrypto.enc(
-      `OTSMeta${JSON.stringify({
-        attachments: [
-          { data: btoa("abc"), name: "../../evil.txt", type: "text/plain" },
-        ],
-        message: "Note **bold**",
-        messageFormat: "md",
-        secret: "two-phase-decrypted",
-        v: 1,
-      })}`,
-      "RightPass99!",
-    );
+    const rawMeta = new OTSMeta();
+    rawMeta.secret = "two-phase-decrypted";
+    rawMeta.message = "Note **bold**";
+    rawMeta.messageFormat = "md";
+    rawMeta.files.push(new File(["abc"], "../../evil.txt", { type: "text/plain" }));
+    const metaBytes = await rawMeta.serializeBytes();
+    const cipherBytes = await appCrypto.encBytes(metaBytes, "RightPass99!");
 
     const fetchMock = vi.fn().mockResolvedValue({
-      json: async () => ({ reads_remaining: 0, secret: cipher }),
+      arrayBuffer: async () => cipherBytes.buffer.slice(cipherBytes.byteOffset, cipherBytes.byteOffset + cipherBytes.byteLength),
+      headers: new Headers({
+        "Content-Type": "application/octet-stream",
+        "X-Reads-Remaining": "0",
+      }),
       status: 200,
     });
     vi.stubGlobal("fetch", fetchMock);

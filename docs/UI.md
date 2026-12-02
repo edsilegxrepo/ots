@@ -1,6 +1,7 @@
 # Detailed UI / UX Analysis & Enhancement Recommendations (UI.md)
 
-Target Release: v1.50.0
+Target Release: v1.50.x  
+Implementation Status (`v1.50.x`): **Implemented** *(All workspace, copy, key-gen, Zip/SHA-256, Burn, QR, Rich Note, conditional expiry pills `<= 5`, and mobile UX refinements shipped across `v1.50.2`–`v1.50.x`; pre-reveal countdown intentionally omitted to avoid an unauthenticated ID/TTL probe oracle).*
 
 This document details the user interface, accessibility, visual presentation, and user experience enhancement recommendations for the Vue 3 Single Page Application (src/app.vue, src/components/create.vue, src/components/display-url.vue, src/components/secret-display.vue, src/components/navbar.vue).
 
