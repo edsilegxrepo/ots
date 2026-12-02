@@ -37,7 +37,7 @@ useFormalLanguage: false
 disableDefaultExpiry: false
 # Server-enforced: reject custom ?expire= overrides on /api/create & /api/create/raw
 disableExpiryOverride: false
-# Disable UI control for multi-read secrets (note: enforced by UI; server enforces reads against storage/max)
+# Server-enforced: reject multi-read creation requests (`reads > 1`) with 400 Bad Request and hide UI selector
 disableReusabilityOverride: false
 # Maximum read views offered in the UI (0 hides multi-read controls; values > 5 unlock numeric input)
 maxSecretReads: 0
@@ -49,12 +49,12 @@ maxSecretReads: 0
 disableFileAttachment: false
 # File types/groups allowed by UI & SanityCheck. Supports extensions (.pdf), MIME types (application/pdf),
 # wildcards (image/*), and group aliases (@images, @office, @archives, etc.).
-# Because payloads are encrypted client-side (OTSMeta), extension checks are enforced pre-encryption
+# Because payloads are encrypted client-side (OTSM2), extension checks are enforced pre-encryption
 # by the web UI / `pkg/client.SanityCheck`; pair with maxSecretSize for server payload caps.
 acceptedFileTypes: '@images,@office,@archives,.pdf,.txt,.csv,.json,.xml'
 # Optional YAML file defining custom @group aliases merged with built-in file groups
 # fileGroupsPath: /etc/ots/file-groups.yaml
-# Client pre-flight maximum cumulative raw attachment size in bytes (0 = default 64 MiB browser limit)
+# Instance-wide cumulative storage quota in bytes (507 Insufficient Storage when exceeded; 0 = unlimited on server, 64 MiB browser pre-flight cap)
 maxAttachmentSizeTotal: 0
 # Server-enforced maximum request payload size in bytes via http.MaxBytesReader on /api/create & /api/create/raw
 # (also exposed via /api/settings for pre-flight validation; 0 = default ~115.55 MiB = 65 MiB * 16/9)

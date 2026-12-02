@@ -7,7 +7,7 @@
 //
 // Core Components:
 // - main: CLI entrypoint evaluating Cobra command execution errors and mapping them to granular exit codes.
-// - Exit Codes: ExitSuccess (0), ExitGeneralError (1), ExitInvalidArgs (2), ExitNetworkError (3), ExitSecretNotFound (4), ExitDecryptionFailed (5).
+// - Exit Codes: ExitSuccess (0), ExitGeneralError (1), ExitInvalidArgs (2), ExitNetworkError (3), ExitSecretNotFound (4), ExitDecryptionFailed/ExitAuthError (5), ExitFileIOError (6), ExitQuotaError (7).
 //
 // Data Flow:
 // 1. User executes `ots-cli <command>` -> Cobra parses flags and positional arguments.
@@ -17,6 +17,7 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 
 	"github.com/edsilegxrepo/ots/pkg/client"
@@ -30,13 +31,14 @@ const (
 	ExitNetworkError     = 3
 	ExitSecretNotFound   = 4
 	ExitDecryptionFailed = 5
-	ExitAuthError        = 6
+	ExitAuthError        = 5
+	ExitFileIOError      = 6
 	ExitQuotaError       = 7
 )
 
 var version = "dev"
 
-// mapExitCode maps typed client/storage errors to standardized diagnostic CLI exit codes (0..7).
+// mapExitCode maps typed client/storage/filesystem errors to standardized diagnostic CLI exit codes (0..7).
 func mapExitCode(err error) int {
 	if err == nil {
 		return ExitSuccess
@@ -45,24 +47,39 @@ func mapExitCode(err error) int {
 	switch {
 	case errors.Is(err, storage.ErrSecretNotFound), errors.Is(err, client.ErrSecretNotFound):
 		return ExitSecretNotFound
-	case errors.Is(err, client.ErrDecryptionFailed):
-		return ExitDecryptionFailed
+	case errors.Is(err, client.ErrDecryptionFailed),
+		errors.Is(err, client.ErrUnauthorized),
+		errors.Is(err, client.ErrForbidden):
+		return ExitAuthError
 	case errors.Is(err, client.ErrInvalidURL),
+		errors.Is(err, client.ErrInvalidInput),
 		errors.Is(err, client.ErrAttachmentsDisabled),
 		errors.Is(err, client.ErrAttachmentsTooLarge),
 		errors.Is(err, client.ErrAttachmentTypeNotAllowed):
 		return ExitInvalidArgs
 	case errors.Is(err, client.ErrNetwork):
 		return ExitNetworkError
-	case errors.Is(err, client.ErrUnauthorized), errors.Is(err, client.ErrForbidden):
-		return ExitAuthError
+	case isFileIOError(err):
+		return ExitFileIOError
 	case errors.Is(err, client.ErrRateLimited),
 		errors.Is(err, client.ErrPayloadTooLarge),
+		errors.Is(err, client.ErrSecretTooLarge),
 		errors.Is(err, client.ErrStorageFull):
 		return ExitQuotaError
 	default:
 		return ExitGeneralError
 	}
+}
+
+func isFileIOError(err error) bool {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	if _, ok := errors.AsType[*fs.PathError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*os.LinkError](err)
+	return ok
 }
 
 func main() {

@@ -11,38 +11,29 @@ This document provides the exhaustive, production-grade technical specification 
 
 ## Executive Summary
 
-While Base64 remains the standard encoding for web API compatibility and cross-platform interoperability, unoptimized implementations introduce payload inflation, memory allocation churn, and database bloat.
+Phase 6 (`v1.50.x`) eliminates Base64 inflation on native OTS paths (Vue 3 SPA, `pkg/client` Go SDK, `ots-cli`, and backend storage engines) while keeping thin REST compatibility edges (`POST /api/create` and default `GET /api/get/{id}` JSON) for `curl`, Ansible, and OpenAPI callers.
 
-By implementing the 5 optimization pillars detailed below, OTS achieves:
-1. 33.3% Storage Footprint Reduction across all 5 storage backends (Redis, Memcached, SQLite BLOB, BadgerDB, In-Memory RAM).
-2. ~25% Network Payload Reduction on file attachments by eliminating double-Base64 encoding.
-3. Zero URL Escaping Failures by standardizing on Unpadded URL-Safe Base64 (base64.RawURLEncoding / RFC 4648 Section 5).
-4. Zero-Allocation Buffer Pooling in Go to eliminate garbage collection (GC) pause overhead under load.
-5. 0% Encoding Overhead for large file attachments (>10 MB) via direct application/octet-stream streaming.
+Across the native pipeline, OTS achieves:
+1. 33.3% storage footprint reduction across all 5 storage backends (Redis, Memcached, SQLite BLOB, BadgerDB, In-Memory RAM) via raw `[]byte` payloads and 5-byte binary framing.
+2. Zero Base64 attachment inflation (eliminating both double-Base64 +77.7% JSON overhead and single outer Base64 +33.3% wire inflation) via `OTSM2` binary envelopes.
+3. Unpadded URL-safe Base64 or compact key fragments without legacy `base64-js` polyfill weight.
+4. Pre-sized raw body allocation (`readRawBodyBounded`) and pooled gzip compression (`gzipWriterPool`) on HTTP handlers.
+5. Zero encoding overhead on all native secret creations and fetches via `POST /api/create/raw` (`?reads=` + `expires_at`) and `GET /api/get/{id}` (`Accept: application/octet-stream`).
 
 ---
 
-## 1. Pillar 1: Database Storage Layer Normalization ([]byte / BLOB)
+## 1. Pillar 1: Database Storage Layer Normalization (`[]byte` / BLOB + 5-Byte Framing)
 
 ### Technical Overview
-Currently, client payloads are sent as Base64 ASCII strings and persisted into database engines directly as ASCII text strings. This wastes 33.3% of database memory, disk space, and Write-Ahead Log (WAL) bandwidth.
+Native binary requests via `POST /api/create/raw` pass raw encrypted bytes directly into `storage.Storage` as `[]byte`. Compatibility JSON/form requests on `POST /api/create` store UTF-8 text bytes cleanly without wrapping every stored entry in Base64 or JSON metadata.
 
-Resolution: Decode Base64 string to raw binary []byte at the API handler boundary in api.go before invoking the storage layer.
-
-### Go Storage Interface Method Signatures (pkg/storage/storage.go)
+### Go Storage Interface Method Signatures (`pkg/storage/storage.go`)
 ```go
 type Storage interface {
-    // Create persists a raw binary secret blob and returns its generated secret ID
-    Create(payload []byte, expireIn time.Duration, reads int) (id string, err error)
-
-    // ReadAndDestroy retrieves and atomically consumes/decrements the raw binary secret blob
-    ReadAndDestroy(id string) (payload []byte, readsRemaining int, err error)
-
-    // Count returns total active stored secret entries
-    Count() (n int64, err error)
-
-    // Close releases database handles and background pruner channels
-    Close() error
+	Count() (int64, error)
+	Create(payload []byte, expireIn time.Duration, reads int) (string, error)
+	ReadAndDestroy(id string) (payload []byte, readsRemaining int, err error)
+	Purge(id string) (payload []byte, err error)
 }
 ```
 
@@ -84,221 +75,130 @@ err := db.Update(func(txn *badger.Txn) error {
 })
 ```
 
-#### 3. Redis Key-Value Store (pkg/storage/redis/redis.go)
-- Uses a Redis Hash per secret (`HSET <key> payload <bytes> reads <n>`) so atomic read/decrement executes cleanly without key-type collisions (`WRONGTYPE`):
+#### 3. Redis Key-Value Store (`pkg/storage/redis/redis.go`)
+- Uses a single string key holding `storage.EncodeBinaryEntry(reads, payload)` (`[0x02][uint32 BE reads] + raw payload`) so `luaReadAndDestroy` unpacks `reads_remaining` and slices raw bytes without Hashes or `cjson`:
 ```lua
-local data = redis.call("HGET", KEYS[1], "payload")
+local key = KEYS[1]
+local data = redis.call("GET", key)
 if not data then return nil end
 
-local reads_rem = redis.call("HINCRBY", KEYS[1], "reads", -1)
-if reads_rem <= 0 then
-    redis.call("DEL", KEYS[1])
+if #data >= 5 and string.byte(data, 1) == 2 then
+    local b1, b2, b3, b4 = string.byte(data, 2, 5)
+    local reads_remaining = ((b1 * 256 + b2) * 256 + b3) * 256 + b4 - 1
+    local payload = string.sub(data, 6)
+    if reads_remaining <= 0 then
+        redis.call("DEL", key)
+        reads_remaining = 0
+    else
+        local updated = string.char(2,
+            math.floor(reads_remaining / 16777216) % 256,
+            math.floor(reads_remaining / 65536) % 256,
+            math.floor(reads_remaining / 256) % 256,
+            reads_remaining % 256) .. payload
+        local pttl = redis.call("PTTL", key)
+        if pttl > 0 then
+            redis.call("SET", key, updated, "PX", pttl)
+        else
+            redis.call("SET", key, updated)
+        end
+    end
+    return { payload, reads_remaining }
 end
-return { data, reads_rem }
 ```
 
-#### 4. Memcached CAS Engine (pkg/storage/memcached/memcached.go)
-- Write Command:
+#### 4. Memcached CAS Engine (`pkg/storage/memcached/memcached.go`)
+- Packs the same 5-byte binary prefix with `storage.EncodeBinaryEntry` and updates multi-read entries via Compare-And-Swap (`CAS`):
 ```go
-item := &memcache.Item{
-    Key:        id,
-    Value:      payload, // Raw []byte
-    Expiration: int32(expireIn.Seconds()),
-}
-err := mc.Set(item)
+data := storage.EncodeBinaryEntry(reads, payload)
+err := s.client.Set(&memcache.Item{
+	Expiration: expiration,
+	Key:        id,
+	Value:      data,
+})
 ```
 
 ---
 
-## 2. Pillar 2: Single-Encoding Attachment Pipeline (~25% Wire Savings)
+## 2. Pillar 2: Binary Attachment Envelope (`OTSM2`, 0% Base64 Inflation)
 
-### The Double-Encoding Problem
-In legacy implementations:
-1. Client encodes file binary into Base64 string inside SecretAttachment.Data.
-2. Outer OTSMeta JSON payload is encrypted and Base64-encoded a second time.
-- Legacy Overhead Calculation: 1.333 * 1.333 = 1.777 (+77.7% size inflation).
+### Eliminating Double- and Single-Base64 Attachment Overhead
+In earlier releases, binary attachments were Base64-encoded inside JSON metadata and then outer-encoded again (`+77.7%` total overhead, later reduced to `+33.3%`). Phase 6 replaces JSON attachment containers entirely on native clients with the compact length-prefixed **`OTSM2`** binary frame (`pkg/client/otsMeta.go` & `src/ots-meta.js`):
 
-### Optimized Single-Encoding Protocol (pkg/client/otsMeta.go & src/ots-meta.js)
-Store attachment content as raw binary bytes ([]byte / Uint8Array) inside the internal OTSMeta JSON struct before container encryption. Apply Base64 encoding only once on the outer encrypted ciphertext.
+- Unframed shortcut: plain secrets without sender notes or file attachments (and not prefixed with `OTSM2\x02`) are stored and transmitted as raw UTF-8 bytes directly (`0` bytes envelope overhead).
+- Framed envelope: `6B "OTSM2\x02" || 1B format (0=text,1=md,2=html,3=json) || 2B msgLen || msg || 4B secretLen || secret || 2B fileCount || [2B nameLen || name || 2B typeLen || type || 4B dataLen || rawBytes]...`
 
 ```go
 type SecretAttachment struct {
-    Name    string `json:"name"`
-    Type    string `json:"type"`
-    Content []byte `json:"data"` // Go JSON marshals []byte into standard Base64 once!
-}
-```
-
-- Optimized Overhead Calculation: 1.333 (+33.3% standard Base64 size).
-- Net Payload Savings: ~25% reduction in network body size for file uploads.
-
----
-
-## 3. Pillar 3: Unpadded URL-Safe Base64 (RawURLEncoding / RFC 4648 Section 5)
-
-### Standard vs. RawURLEncoding
-- Standard Base64 (StdEncoding): Uses +, /, and trailing = padding. Requires URL escaping (%2B, %2F, %3D) when placed in URLs, fragments, or HTTP headers.
-- Unpadded Base64URL (RawURLEncoding): Replaces + with -, / with _, and omits trailing = padding characters.
-
-### Go Implementation Guide (pkg/client/crypto.go)
-```go
-import "encoding/base64"
-
-// EncodeBytesURLSafe encodes raw ciphertext bytes to unpadded URL-safe Base64 string
-func EncodeBytesURLSafe(data []byte) string {
-    return base64.RawURLEncoding.EncodeToString(data)
-}
-
-// DecodeStringURLSafe decodes unpadded URL-safe or standard Base64 string to []byte
-func DecodeStringURLSafe(s string) ([]byte, error) {
-    // Normalize legacy standard base64 characters if present
-    s = strings.ReplaceAll(s, "+", "-")
-    s = strings.ReplaceAll(s, "/", "_")
-    s = strings.TrimRight(s, "=")
-    return base64.RawURLEncoding.DecodeString(s)
-}
-```
-
-### JS Web SPA Safe Encoding Note (`src/ots-meta.js` / `base64-js`)
-> Large attachments (>64 KB) must **never** spread typed arrays into `String.fromCharCode(...bytes)` (which throws `RangeError: Maximum call stack size exceeded`); OTS uses `base64-js` or fixed chunked loops instead:
-```javascript
-export function base64UrlEncode(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-export function base64UrlDecode(base64url) {
-  let base64 = base64url.replace(/-/g, '+').replace(/_/g, '/');
-  while (base64.length % 4) {
-    base64 += '=';
-  }
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
+	Name    string
+	Type    string
+	Content []byte // Packed as raw binary bytes inside OTSM2 frames (0% Base64 inflation)
 }
 ```
 
 ---
 
-## 4. Pillar 4: Zero-Allocation Buffer Pooling in Go (sync.Pool)
+## 3. Pillar 3: Zero-Base64 Native Wire Pipeline (`src/crypto.ts` & `pkg/client/crypto.go`)
 
-### High-Throughput Buffer Pool (helpers.go)
-To avoid allocating new []byte slices on every HTTP request during high-concurrency API calls:
-
-```go
-package main
-
-import (
-    "encoding/base64"
-    "sync"
-)
-
-const maxPooledBufferSize = 2 * 1024 * 1024 // 2MB Max Pooled Buffer
-
-var decodeBufferPool = sync.Pool{
-    New: func() any {
-        b := make([]byte, 64*1024) // 64KB initial capacity
-        return &b
-    },
-}
-
-// DecodeBase64Pooled decodes src string into a pooled byte slice to minimize GC allocations
-func DecodeBase64Pooled(src string) ([]byte, func(), error) {
-    reqLen := base64.RawURLEncoding.DecodedLen(len(src))
-    
-    bufPtr := decodeBufferPool.Get().(*[]byte)
-    buf := *bufPtr
-
-    if cap(buf) < reqLen {
-        buf = make([]byte, reqLen)
-    } else {
-        buf = buf[:reqLen]
-    }
-
-    n, err := base64.RawURLEncoding.Decode(buf, []byte(src))
-    if err != nil {
-        // Fallback for legacy padded standard Base64
-        n, err = base64.StdEncoding.Decode(buf, []byte(src))
-        if err != nil {
-            decodeBufferPool.Put(bufPtr)
-            return nil, func() {}, err
-        }
-    }
-
-    cleanup := func() {
-        if cap(buf) <= maxPooledBufferSize {
-            *bufPtr = buf[:0]
-            decodeBufferPool.Put(bufPtr)
-        }
-    }
-
-    return buf[:n], cleanup, nil
-}
-```
+- All native SPA (`create.vue`, `secret-display.vue`) and Go SDK/CLI (`pkg/client/client.go`) operations work directly on `Uint8Array` / `[]byte` using `OTSGCM2` (`7B "OTSGCM2" || 16B Salt || 12B Nonce || Ciphertext+16B Tag`).
+- The legacy `base64-js` frontend dependency was removed entirely (`package.json`), leaving standard UTF-8 / `TextEncoder` + binary `Uint8Array` / `ArrayBuffer` handling.
+- Thin REST compatibility edges remain on `POST /api/create` and default JSON `GET /api/get/{id}` (`Accept: application/json`) so `curl`, Ansible, and OpenAPI JSON clients continue working cleanly without client SDK code.
 
 ---
 
-## 5. Pillar 5: Direct Binary Streaming for Large Files (>10 MB)
+## 4. Pillar 4: Pre-Sized Body Reads & Gzip Buffer Pooling (`api.go` & `helpers.go`)
 
-### Endpoint Overview (POST /api/create/raw)
-For large binary payloads, bypass JSON and Base64 request framing via `Content-Type: application/octet-stream` (see `api.go` `handleCreateRaw`; returns HTTP `201 Created` with `secret_id` and rejects `reads != 1` or bodies exceeding `maxSecretSize` with `413`):
+- Raw binary uploads bypass intermediate multi-allocation growth when `Content-Length` is known and bounded via `readRawBodyBounded(body, contentLength, maxBytes)` (`api.go`), allocating the exact target slice once before `io.Copy`.
+- Outbound HTTP response compression reuses `*gzip.Writer` buffers via `gzipWriterPool` (`sync.Pool` in `helpers.go`) to minimize GC pressure under high concurrency.
+
+---
+
+## 5. Pillar 5: Direct Binary HTTP Streaming (`POST /api/create/raw` & `Accept: application/octet-stream`)
+
+### Endpoint Overview (`api.go`)
+All native uploads (SPA + Go SDK + `ots-cli`) stream `OTSGCM2` bytes over `POST /api/create/raw` with `Content-Type: application/octet-stream`, supporting optional `?reads=N` and `?expire=S`, returning HTTP `201 Created` with `secret_id`, `expires_at`, and `reads_remaining` (`413` on size overflow):
 
 ```go
-// Conceptual shape matching api.go (reads==1, enforces rate limits, expiry override policy & MaxBytesReader)
 func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
-    r.Body = http.MaxBytesReader(res, r.Body, maxReadSize)
-    payloadBytes, err := io.ReadAll(r.Body)
-    // ...
-    id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, 1)
-    // ...
-    a.jsonResponse(res, http.StatusCreated, apiResponse{
-        Success:  true,
-        SecretID: id,
-    })
+	// Validates rate limits, ?reads=N (via validateRequestedReads), ?expire=S,
+	// enforces maxSecretSize via http.MaxBytesReader, and reads with readRawBodyBounded.
+	id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, requestedReads)
+	// Returns JSON { success: true, secret_id: id, expires_at, reads_remaining }
 }
 ```
+
+On retrieval, native clients send `GET /api/get/{id}` with `Accept: application/octet-stream`, receiving raw ciphertext bytes directly with `X-Reads-Remaining` in response headers.
 
 ---
 
 ## Performance & Efficiency Matrix
 
-| Metric | Unoptimized Legacy Setup | Optimized Base64 Architecture | Net Gain / Technical Benefit |
+| Metric | Legacy Pre-Phase-6 Setup | Current Phase 6 Architecture | Net Gain / Technical Benefit |
 | :--- | :--- | :--- | :--- |
-| Database Storage Footprint | ASCII Base64 String | Raw []byte / BLOB | 33.3% Storage Savings |
-| Attachment Payload Size | Double Base64 (+77.7%) | Single Base64 (+33.3%) | ~25% Wire Size Savings |
-| URL Parsing Reliability | Standard Base64 (+, /, =) | RawURLEncoding (-, _) | Zero URL Escaping Failures |
-| Memory Allocations | Slice allocated per request | sync.Pool Buffer Reuse | Reduced GC CPU Overhead |
-| Large File Uploads (>10 MB) | Base64 JSON String | application/octet-stream | 0% Encoding Overhead |
+| Database Storage Footprint | Base64 ASCII / JSON metadata wrapper | Raw `[]byte` / BLOB + 5-byte binary frame | 33.3% Storage Savings |
+| Attachment Payload Size | Double Base64 (+77.7%) / Single (+33.3%) | Raw `OTSM2` binary bytes inside `OTSGCM2` | 0% Base64 Inflation |
+| Frontend Dependencies | `base64-js` + base64 loops | Native WebCrypto `Uint8Array` / `ArrayBuffer` | Zero external Base64 polyfill |
+| HTTP Body & Response Buffers | Base64 string decode allocations | `readRawBodyBounded` + `gzipWriterPool` (`sync.Pool`) | Minimal GC Allocation Churn |
+| Native Secret Transport | Base64 JSON string | `POST /api/create/raw` + `Accept: application/octet-stream` | 0% Wire Encoding Overhead |
 
 ---
 
 ## Implementation Checklist
 
-### Phase 1: Storage Layer []byte Normalization
-- [ ] Update pkg/storage/storage.go interface method signatures to []byte.
-- [ ] Update pkg/storage/memory/memory.go store.
-- [ ] Update pkg/storage/sqlite/sqlite.go schema to BLOB and update SQL queries.
-- [ ] Update pkg/storage/badger/badger.go txn.SetEntry.
-- [ ] Update pkg/storage/redis/redis.go rdb.Set and LUA script.
-- [ ] Update pkg/storage/memcached/memcached.go mc.Set.
+### Phase 1: Storage Layer `[]byte` & Binary Framing
+- [x] Normalized `pkg/storage/storage.go` interface method signatures to `[]byte` + `Purge` + `EncodeBinaryEntry` / `DecodeBinaryEntry`.
+- [x] Implemented `pkg/storage/memory/memory.go` in-memory `[]byte` store.
+- [x] Updated `pkg/storage/sqlite/sqlite.go` schema to `BLOB` and SQL queries.
+- [x] Updated `pkg/storage/badger/badger.go` ZSTD-compressed entries.
+- [x] Updated `pkg/storage/redis/redis.go` single-key 5-byte binary framing & `luaReadAndDestroy` byte unpacking.
+- [x] Updated `pkg/storage/memcached/memcached.go` 5-byte binary framing & CAS read-and-destroy.
 
-### Phase 2: API Handler Base64 Boundary Decoding
-- [ ] Update api.go (handleCreate) to decode Base64 body to []byte before calling store.Create().
-- [ ] Update api.go (handleRead) to re-encode []byte to Base64 (or RawURLEncoding) before returning JSON.
+### Phase 2: Binary HTTP Streaming & Thin Compatibility Edges (`api.go`)
+- [x] Implemented `POST /api/create/raw` (`?reads=`, `?expire=`, `expires_at`, `reads_remaining`) using `readRawBodyBounded`.
+- [x] Implemented `GET /api/get/{id}` `Accept: application/octet-stream` binary response with `X-Reads-Remaining` while preserving JSON edges for `curl`/Ansible/OpenAPI.
 
-### Phase 3: Client & SDK Base64URL Conversion
-- [ ] Update pkg/client/crypto.go to use base64.RawURLEncoding with fallback decoding.
-- [ ] Update src/ots-meta.js to use Base64URL string replacement (.replace(/\+/g, '-').replace(/\//g, '_')).
-- [ ] Update pkg/client/otsMeta.go to store raw binary []byte for attachments inside internal struct.
+### Phase 3: Client, CLI & SPA Zero-Base64 Binary Pipeline
+- [x] Implemented `OTSGCM2` (`pkg/client/crypto.go`, `src/crypto.ts`) and `OTSM2` binary envelopes (`pkg/client/otsMeta.go`, `src/ots-meta.js`).
+- [x] Switched `pkg/client/client.go`, `src/components/create.vue`, and `src/components/secret-display.vue` to default binary transport and removed `base64-js` & `--raw`.
 
-### Phase 4: Verification & Benchmarking
-- [ ] Run go test -v ./... across all submodules to verify 100% test pass rate.
-- [ ] Run go test -bench=. ./... to verify allocation reduction.
+### Phase 4: Verification
+- [x] Verified Go (`-race` + `e2e`), Vitest (`tests/ui/unit`), and Playwright (`tests/ui/e2e`) suites across all storage backends and cross-interoperability vectors.

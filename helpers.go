@@ -77,6 +77,17 @@ func (f fsStack) ReadFile(name string) ([]byte, error) {
 	return nil, fs.ErrNotExist
 }
 
+func (w *gzipResponseWriter) Flush() {
+	if w.compressed {
+		_ = w.gz.Flush()
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
@@ -207,10 +218,43 @@ func isPrecompressedAsset(urlPath string) bool {
 	}
 }
 
+func acceptsGzip(acceptEncoding string) bool {
+	for token := range strings.SplitSeq(acceptEncoding, ",") {
+		coding, params, hasParams := strings.Cut(token, ";")
+		coding = strings.TrimSpace(coding)
+		if !strings.EqualFold(coding, "gzip") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		rejected := false
+		for param := range strings.SplitSeq(params, ";") {
+			k, v, ok := strings.Cut(param, "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+				continue
+			}
+			val := strings.TrimSpace(v)
+			if val == "0" || val == "0.0" || val == "0.00" || val == "0.000" {
+				rejected = true
+				break
+			}
+		}
+		if !rejected {
+			return true
+		}
+	}
+	return false
+}
+
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPrecompressedAsset(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		w.Header().Add("Vary", "Accept-Encoding")
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") || isPrecompressedAsset(r.URL.Path) {
+		if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
 			next.ServeHTTP(w, r)
 			return
 		}

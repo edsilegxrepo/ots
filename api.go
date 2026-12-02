@@ -145,6 +145,11 @@ func (a *APIServer) decodeCreatePayload(res http.ResponseWriter, r *http.Request
 			a.errorResponse(res, http.StatusBadRequest, err, "decoding request body")
 			return "", 0, false
 		}
+		if tmp.Reads < 0 {
+			a.collector.CountSecretCreateError(errorReasonInvalidJSON)
+			a.errorResponse(res, http.StatusBadRequest, errors.New("invalid reads parameter"), "")
+			return "", 0, false
+		}
 		if tmp.Reads > 1 {
 			requestedReads = tmp.Reads
 		}
@@ -493,6 +498,11 @@ func (*APIServer) parseExpiryOverride(r *http.Request, expiry int64) (int64, err
 }
 
 func (a *APIServer) parseValidatedExpiry(res http.ResponseWriter, r *http.Request) (int64, bool) {
+	if cust.DisableExpiryOverride && r.URL.Query().Has("expire") {
+		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)
+		a.errorResponse(res, http.StatusBadRequest, errors.New("custom expiry is disabled on this instance"), "")
+		return 0, false
+	}
 	expiry, err := a.parseExpiryOverride(r, cfg.SecretExpiry)
 	if err != nil {
 		a.collector.CountSecretCreateError(errorReasonInvalidExpiry)

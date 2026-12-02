@@ -10,6 +10,7 @@ package main
 import (
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -177,14 +178,33 @@ func getClientIP(r *http.Request) string {
 		return fallbackHost
 	}
 
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Walk right-to-left skipping known trusted proxy hops without slice allocation.
-		var lastValidIP net.IP
+	if xffHeaders := r.Header.Values("X-Forwarded-For"); len(xffHeaders) > 0 {
+		if ip := extractClientIPFromXFF(xffHeaders); ip != "" {
+			return ip
+		}
+	}
+
+	if xri := r.Header.Get("X-Real-IP"); xri != "" {
+		if parsed := net.ParseIP(strings.TrimSpace(xri)); parsed != nil {
+			return parsed.String()
+		}
+	}
+
+	return fallbackHost
+}
+
+func extractClientIPFromXFF(xffHeaders []string) string {
+	// Walk headers and comma-separated hops right-to-left skipping trusted proxies without slice allocation.
+	var lastValidIP net.IP
+	for _, xff := range slices.Backward(xffHeaders) {
 		for end := len(xff); end > 0; {
 			comma := strings.LastIndexByte(xff[:end], ',')
 			part := strings.TrimSpace(xff[comma+1 : end])
 			parsed := net.ParseIP(part)
 			if parsed == nil {
+				if lastValidIP != nil {
+					return lastValidIP.String()
+				}
 				break
 			}
 			lastValidIP = parsed
@@ -196,16 +216,9 @@ func getClientIP(r *http.Request) string {
 			}
 			end = comma
 		}
-		if lastValidIP != nil {
-			return lastValidIP.String()
-		}
 	}
-
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		if parsed := net.ParseIP(strings.TrimSpace(xri)); parsed != nil {
-			return parsed.String()
-		}
+	if lastValidIP != nil {
+		return lastValidIP.String()
 	}
-
-	return fallbackHost
+	return ""
 }

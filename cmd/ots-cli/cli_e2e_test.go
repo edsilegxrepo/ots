@@ -367,6 +367,7 @@ func TestMapExitCode(t *testing.T) {
 	assert.Equal(t, ExitSuccess, mapExitCode(nil))
 	assert.Equal(t, ExitGeneralError, mapExitCode(errors.New("unknown failure")))
 	assert.Equal(t, ExitInvalidArgs, mapExitCode(fmt.Errorf("wrapped: %w", client.ErrInvalidURL)))
+	assert.Equal(t, ExitInvalidArgs, mapExitCode(client.ErrInvalidInput))
 	assert.Equal(t, ExitInvalidArgs, mapExitCode(client.ErrAttachmentTypeNotAllowed))
 	assert.Equal(t, ExitNetworkError, mapExitCode(fmt.Errorf("wrapped: %w", client.ErrNetwork)))
 	assert.Equal(t, ExitSecretNotFound, mapExitCode(storage.ErrSecretNotFound))
@@ -374,8 +375,11 @@ func TestMapExitCode(t *testing.T) {
 	assert.Equal(t, ExitDecryptionFailed, mapExitCode(fmt.Errorf("wrapped: %w", client.ErrDecryptionFailed)))
 	assert.Equal(t, ExitAuthError, mapExitCode(client.ErrUnauthorized))
 	assert.Equal(t, ExitAuthError, mapExitCode(client.ErrForbidden))
+	assert.Equal(t, ExitFileIOError, mapExitCode(os.ErrNotExist))
+	assert.Equal(t, ExitFileIOError, mapExitCode(os.ErrPermission))
 	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrRateLimited))
 	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrPayloadTooLarge))
+	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrSecretTooLarge))
 	assert.Equal(t, ExitQuotaError, mapExitCode(client.ErrStorageFull))
 }
 

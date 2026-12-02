@@ -2,8 +2,11 @@
 package memcached
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -18,6 +21,9 @@ const (
 	defaultMemcachedTTLSeconds int32 = 86400   // Default 24h fallback TTL
 	maxCASRetries              int32 = 5       // Maximum Compare-And-Swap retry attempts
 	memcachedMaxRelativeTTL    int64 = 2592000 // 30 days in seconds per Memcached protocol spec
+	memcachedEntryMagic        byte  = 0x03    // 1B magic + 4B reads + 8B expiresAtUnix
+	memcachedReadsEndOffset    int   = 5
+	memcachedEntryHeaderLen    int   = 13
 )
 
 // MemcachedClient abstracts the gomemcache.Client methods for dependency injection and mocking.
@@ -42,7 +48,10 @@ type Storage struct {
 func New(connStr string) (*Storage, error) {
 	servers := []string{"127.0.0.1:11211"}
 	if connStr != "" {
-		trimmed := strings.TrimPrefix(connStr, "memcached://")
+		trimmed := connStr
+		if len(connStr) >= len("memcached://") && strings.EqualFold(connStr[:len("memcached://")], "memcached://") {
+			trimmed = connStr[len("memcached://"):]
+		}
 		if trimmed != "" {
 			u, err := url.Parse("http://" + trimmed)
 			if err == nil && u.Host != "" {
@@ -67,7 +76,12 @@ func NewWithClient(client MemcachedClient) *Storage {
 }
 
 // Close satisfies io.Closer for uniform server shutdown cleanup.
-func (*Storage) Close() error {
+func (s *Storage) Close() error {
+	if c, ok := s.client.(io.Closer); ok {
+		if err := c.Close(); err != nil {
+			return fmt.Errorf("closing memcached client: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -83,19 +97,13 @@ func (s *Storage) Count() (int64, error) {
 // Create inserts a raw binary secret blob with TTL expiration and total allowed reads.
 func (s *Storage) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
 	id := storage.GenerateUUID()
-	data := storage.EncodeBinaryEntry(reads, payload)
-
-	var expiration int32
-	if expireIn <= 0 {
-		expiration = defaultMemcachedTTLSeconds
-	} else if ttlSec := int64(expireIn.Seconds()); ttlSec <= 0 {
-		expiration = 1
-	} else if ttlSec > memcachedMaxRelativeTTL {
-		// Per Memcached protocol, expirations > 30 days (2592000s) must be absolute Unix timestamps
-		expiration = int32(time.Now().Add(expireIn).Unix()) //#nosec:G115 // Memcached protocol uses 32-bit Expiration field
-	} else {
-		expiration = int32(ttlSec) //#nosec:G115 // Bounded <= 2592000s above
+	effectiveTTL := expireIn
+	if effectiveTTL <= 0 {
+		effectiveTTL = time.Duration(defaultMemcachedTTLSeconds) * time.Second
 	}
+	expiresAtUnix := time.Now().Add(effectiveTTL).Unix()
+	expiration := memcachedExpirationForUnix(expiresAtUnix, effectiveTTL)
+	data := encodeMemcachedEntry(reads, expiresAtUnix, payload)
 
 	err := s.client.Set(&memcache.Item{
 		Expiration: expiration,
@@ -130,7 +138,7 @@ func (s *Storage) Purge(id string) ([]byte, error) {
 		return nil, fmt.Errorf("memcached get purge: %w", err)
 	}
 
-	_, content, err := storage.DecodeBinaryEntry(item.Value)
+	_, expiresAtUnix, content, err := decodeMemcachedEntry(item.Value)
 	if err != nil {
 		return nil, fmt.Errorf("decoding memcached purge entry: %w", err)
 	}
@@ -143,50 +151,118 @@ func (s *Storage) Purge(id string) ([]byte, error) {
 	}
 
 	s.countTracker.Add(-1)
+	if expiresAtUnix > 0 && time.Now().Unix() >= expiresAtUnix {
+		return nil, storage.ErrSecretNotFound
+	}
 	return content, nil
 }
 
 // ReadAndDestroy returns raw binary secret payload, atomically decrements remaining reads via CAS, and deletes key when reads <= 0.
 func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
 	for range maxCASRetries {
-		item, err := s.client.Get(id)
-		if err != nil {
-			if err == memcache.ErrCacheMiss {
-				return nil, 0, storage.ErrSecretNotFound
-			}
-			return nil, 0, fmt.Errorf("getting memcached item: %w", err)
+		content, readsRemaining, retry, err := s.tryReadAndDestroyOnce(id)
+		if !retry {
+			return content, readsRemaining, err
 		}
-
-		readsRemaining, content, err := storage.DecodeBinaryEntry(item.Value)
-		if err != nil {
-			return nil, 0, fmt.Errorf("decoding memcached entry: %w", err)
-		}
-
-		readsRemaining--
-
-		if readsRemaining <= 0 {
-			// Delete atomically and check ErrCacheMiss to prevent concurrent final-read double retrieval
-			if err := s.client.Delete(id); err != nil {
-				if errors.Is(err, memcache.ErrCacheMiss) {
-					return nil, 0, storage.ErrSecretNotFound
-				}
-				return nil, 0, fmt.Errorf("deleting memcached key: %w", err)
-			}
-			s.countTracker.Add(-1)
-			return content, 0, nil
-		}
-
-		item.Value = storage.EncodeBinaryEntry(readsRemaining, content)
-		err = s.client.CompareAndSwap(item)
-		if err == nil {
-			return content, readsRemaining, nil
-		}
-		if err != memcache.ErrCASConflict {
-			return nil, 0, fmt.Errorf("memcached CAS error: %w", err)
-		}
-		// If CAS conflict occurs, retry loop
 	}
 
 	// Fallback if CAS retries exhausted
 	return nil, 0, storage.ErrSecretNotFound
+}
+
+func (s *Storage) tryReadAndDestroyOnce(id string) (content []byte, readsRemaining int, retry bool, err error) {
+	item, err := s.client.Get(id)
+	if err != nil {
+		if errors.Is(err, memcache.ErrCacheMiss) {
+			return nil, 0, false, storage.ErrSecretNotFound
+		}
+		return nil, 0, false, fmt.Errorf("getting memcached item: %w", err)
+	}
+
+	readsRemaining, expiresAtUnix, content, err := decodeMemcachedEntry(item.Value)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("decoding memcached entry: %w", err)
+	}
+
+	if expiresAtUnix > 0 && time.Now().Unix() >= expiresAtUnix {
+		_ = s.client.Delete(id)
+		s.countTracker.Add(-1)
+		return nil, 0, false, storage.ErrSecretNotFound
+	}
+
+	readsRemaining--
+	if readsRemaining <= 0 {
+		// Delete atomically and check ErrCacheMiss to prevent concurrent final-read double retrieval
+		if delErr := s.client.Delete(id); delErr != nil {
+			if errors.Is(delErr, memcache.ErrCacheMiss) {
+				return nil, 0, false, storage.ErrSecretNotFound
+			}
+			return nil, 0, false, fmt.Errorf("deleting memcached key: %w", delErr)
+		}
+		s.countTracker.Add(-1)
+		return content, 0, false, nil
+	}
+
+	if expiresAtUnix > 0 {
+		remaining := time.Until(time.Unix(expiresAtUnix, 0))
+		if remaining <= 0 {
+			_ = s.client.Delete(id)
+			s.countTracker.Add(-1)
+			return nil, 0, false, storage.ErrSecretNotFound
+		}
+		item.Expiration = memcachedExpirationForUnix(expiresAtUnix, remaining)
+	}
+
+	item.Value = encodeMemcachedEntry(readsRemaining, expiresAtUnix, content)
+	err = s.client.CompareAndSwap(item)
+	if err == nil {
+		return content, readsRemaining, false, nil
+	}
+	if errors.Is(err, memcache.ErrCacheMiss) {
+		return nil, 0, false, storage.ErrSecretNotFound
+	}
+	if !errors.Is(err, memcache.ErrCASConflict) {
+		return nil, 0, false, fmt.Errorf("memcached CAS error: %w", err)
+	}
+	return nil, 0, true, nil
+}
+
+func encodeMemcachedEntry(reads int, expiresAtUnix int64, payload []byte) []byte {
+	normalized := min(storage.NormalizeReads(reads), math.MaxUint32)
+	buf := make([]byte, memcachedEntryHeaderLen+len(payload))
+	buf[0] = memcachedEntryMagic
+	binary.BigEndian.PutUint32(buf[1:memcachedReadsEndOffset], uint32(normalized)) //nolint:gosec // Clamped above
+	if expiresAtUnix < 0 {
+		expiresAtUnix = 0
+	}
+	binary.BigEndian.PutUint64(buf[memcachedReadsEndOffset:memcachedEntryHeaderLen], uint64(expiresAtUnix))
+	copy(buf[memcachedEntryHeaderLen:], payload)
+	return buf
+}
+
+func decodeMemcachedEntry(raw []byte) (reads int, expiresAtUnix int64, payload []byte, err error) {
+	if len(raw) >= memcachedEntryHeaderLen && raw[0] == memcachedEntryMagic {
+		reads = int(binary.BigEndian.Uint32(raw[1:memcachedReadsEndOffset]))
+		expU64 := min(binary.BigEndian.Uint64(raw[memcachedReadsEndOffset:memcachedEntryHeaderLen]), math.MaxInt64)
+		return reads, int64(expU64), raw[memcachedEntryHeaderLen:], nil
+	}
+	reads, payload, err = storage.DecodeBinaryEntry(raw)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("decoding fallback memcached entry: %w", err)
+	}
+	return reads, 0, payload, nil
+}
+
+func memcachedExpirationForUnix(expiresAtUnix int64, ttl time.Duration) int32 {
+	ttlSec := int64(ttl.Seconds())
+	if ttlSec <= 0 {
+		return 1
+	}
+	if ttlSec > memcachedMaxRelativeTTL {
+		if expiresAtUnix > math.MaxInt32 {
+			return math.MaxInt32
+		}
+		return int32(expiresAtUnix) //#nosec:G115 // Clamped within int32 above
+	}
+	return int32(ttlSec) //#nosec:G115 // Bounded <= 2592000s above
 }

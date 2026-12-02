@@ -49,7 +49,9 @@ if #data >= 5 and string.byte(data, 1) == 2 then
         local pttl = redis.call("PTTL", key)
         if pttl > 0 then
             redis.call("SET", key, updated, "PX", pttl)
-        else
+        elseif pttl == 0 then
+            redis.call("SET", key, updated, "PX", 1)
+        elseif pttl == -1 then
             redis.call("SET", key, updated)
         end
     end

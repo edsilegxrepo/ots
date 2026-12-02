@@ -43,6 +43,7 @@ type Storage struct {
 	db        *sql.DB
 	closeOnce sync.Once
 	stopChan  chan struct{}
+	wg        sync.WaitGroup
 }
 
 // New initializes a pure Go SQLite storage instance (e.g. "sqlite:///path/to/ots.db" or "sqlite://:memory:")
@@ -103,7 +104,7 @@ func New(connStr string) (*Storage, error) {
 	}
 
 	// Start background cleanup ticker
-	go s.startExpirationTicker()
+	s.wg.Go(s.startExpirationTicker)
 
 	return s, nil
 }
@@ -113,6 +114,7 @@ func (s *Storage) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.stopChan)
 	})
+	s.wg.Wait()
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("sqlite close db: %w", err)
 	}

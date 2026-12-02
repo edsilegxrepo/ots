@@ -163,5 +163,5 @@ func (s *storageMem) storePruner() {
 }
 
 func (m *memStorageSecret) hasExpired() bool {
-	return !m.Expiry.IsZero() && m.Expiry.Before(time.Now())
+	return !m.Expiry.IsZero() && !time.Now().Before(m.Expiry)
 }

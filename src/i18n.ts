@@ -26,10 +26,18 @@ export function parseCookieString(rawCookie: string): Record<string, string> {
 
 const cookieSet = parseCookieString(typeof document !== "undefined" ? document.cookie : "");
 
+function resolveInitialLocale(candidate: string): string {
+  if (!candidate) return "en";
+  if (Object.hasOwn(messages, candidate)) return candidate;
+  const base = candidate.split(/[-_]/)[0]?.toLowerCase();
+  if (base && Object.hasOwn(messages, base)) return base;
+  return "en";
+}
+
 const i18n = createI18n({
   legacy: false,
   fallbackLocale: "en",
-  locale: cookieSet.lang || navigator?.language || "en",
+  locale: resolveInitialLocale(cookieSet.lang || navigator?.language || "en"),
   messages,
 });
 

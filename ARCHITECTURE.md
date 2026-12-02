@@ -95,13 +95,13 @@ sequenceDiagram
     rect rgb(230, 245, 230)
         note over Sender, Store: Secret Creation & Encryption Flow
         Sender->>SPA: Input secret text & file attachments
-        SPA->>SPA: Generate CSPRNG 20-char random key & PBKDF2 salt
-        SPA->>SPA: Encrypt payload locally via AES-256-CBC
-        SPA->>RL: POST /api/create (Encrypted Base64 Payload)
+        SPA->>SPA: Pack OTSM2 binary envelope (if notes/files) & generate CSPRNG key
+        SPA->>SPA: Encrypt locally via OTSGCM2 (HKDF-SHA256 + AES-256-GCM AAD)
+        SPA->>RL: POST /api/create/raw (application/octet-stream)
         RL-->>API: Rate limit check OK (IP under limit)
-        API->>Store: Create(encryptedBlob, duration)
-        Store-->>API: Persist payload & return secret_id
-        API-->>SPA: 201 Created (secret_id, expires_at)
+        API->>Store: Create(rawBytes, duration, reads)
+        Store-->>API: Persist raw binary frame & return secret_id
+        API-->>SPA: 201 Created (secret_id, expires_at, reads_remaining)
         SPA-->>Sender: Return Secret Link: http://ots.local/#secret_id|key
     end
 
@@ -110,22 +110,22 @@ sequenceDiagram
         Sender->>Receiver: Channel A: Send URL http://ots.local/#secret_id
         Sender->>Receiver: Channel B: Send Key (decryption_key)
         Receiver->>SPA: Open link & input key
-        SPA->>API: GET /api/get/secret_id (Omit Key from HTTP request)
+        SPA->>API: GET /api/get/secret_id (Accept: application/octet-stream)
         API->>Store: ReadAndDestroy(secret_id)
-        Store-->>API: Return encrypted blob & atomically delete entry
-        API-->>SPA: 200 OK (Encrypted Base64 Payload)
-        SPA->>SPA: Decrypt blob locally using Key
+        Store-->>API: Return raw bytes & purge when reads_remaining == 0
+        API-->>SPA: 200 OK (application/octet-stream + X-Reads-Remaining)
+        SPA->>SPA: Decrypt OTSGCM2 locally -> Unpack OTSM2 -> Render Secret & Files
         SPA-->>Receiver: Display plaintext secret & attachments
     end
 ```
 
 ### Code Relationships & Components:
-- **`main.go` & `helpers.go`**: Parses CLI flags via standard `flag` with `os.Getenv` fallbacks, configures loggers, sets up CORS and security headers via custom `CSP`, provides layered filesystem asset resolution (`fsStack`), serves gzip compression (`gzipMiddleware`) and request logging (`httpLoggerMiddleware`), embeds static web assets, and launches HTTP server listeners.
-- **`api.go` (`APIServer`)**: Orchestrates `/api/create`, `/api/get/{id}`, `/api/settings`, `/healthz`, and `/isWritable`.
+- **`main.go` & `helpers.go`**: Parses CLI flags via standard `flag` with `os.Getenv` fallbacks, configures `log/slog`, sets up CORS and security headers via custom `CSP`, provides layered filesystem asset resolution (`fsStack`), serves gzip compression (`gzipMiddleware`) and request logging (`httpLoggerMiddleware`), embeds static web assets, and launches HTTP server listeners (`http.ServeMux`).
+- **`api.go` (`APIServer`)**: Orchestrates `/api/create`, `/api/create/raw`, `/api/get/{id}`, `/api/settings`, `/healthz`, and `/isWritable`.
 - **`ratelimit.go` (`ipRateLimiter`)**: Thread-safe sliding window rate limiter tracking request timestamps per client IP.
 - **`pkg/auth`**: Decoupled Identity & Access Management subsystem providing `ForwardAuth` proxy header trust, `Local` Argon2id password verification (`users.yaml`), and `RBAC` policy evaluation (`allowedGroups`).
 - **`pkg/customization` (`Customize`)**: Resolves operator settings, default expiry choices, and expands group extension aliases (`@images`, `@office`, `@archives`, `@packages`, `@binaries`).
-- **`pkg/client` (`crypto.go`, `client.go`)**: Pure Go 1.26+ Cryptographic Client SDK providing OpenSSL-compatible AES-256-CBC + PBKDF2 encryption, constant-time PKCS7 unpadding, legacy MD5 KDF fallback, and programmatic `Create`, `Fetch`, `FetchWithKey`, and `SplitSecretURL` methods.
+- **`pkg/client` (`crypto.go`, `otsMeta.go`, `client.go`)**: Pure Go `1.27+` binary Cryptographic Client SDK providing `OTSGCM2` (AES-256-GCM + 1-pass HKDF-SHA256 + 35-byte header AAD), `OTSM2` binary envelope serialization, and programmatic `Create`, `CreateWithOpts`, `Fetch`, `FetchWithKey`, and `SplitSecretURL` methods over `/api/create/raw` and `Accept: application/octet-stream`.
 - **`cmd/ots-cli`**: Standalone CLI client providing secret note creation (`create`), retrieval (`fetch`), immediate destruction (`burn`), server settings & allowed extension queries (`info`), CSPRNG password generation (`genpass`), and `ots-cli user` user directory management (`add`, `list`, `disable`, `delete`).
 
 ---
@@ -166,20 +166,20 @@ graph TD
     end
 
     subgraph "Standard Library & Third-Party Dependencies"
-        Mux["github.com/gorilla/mux<br/>(HTTP Router v1.8.1)"]
-        StdCrypto["golang.org/x/crypto/pbkdf2<br/>(Native OpenSSL PBKDF2 / AES-256-CBC)"]
-        Prometheus["github.com/prometheus/client_golang<br/>(Metrics v1.24.1)"]
-        GoRedis["github.com/redis/go-redis/v9<br/>(Redis Client v9.22.0)"]
-        SQLiteDriver["modernc.org/sqlite<br/>(Pure Go CGO-Free SQLite v1.56.0)"]
+        Mux["Go stdlib net/http<br/>(HTTP ServeMux Router)"]
+        StdCrypto["Go stdlib crypto/hkdf & aes<br/>(OTSGCM2 1-pass HKDF-SHA256 / AES-256-GCM)"]
+        Prometheus["github.com/prometheus/client_golang<br/>(Metrics v1.25.0)"]
+        GoRedis["github.com/redis/go-redis/v9<br/>(Redis Client v9.24.1)"]
+        SQLiteDriver["modernc.org/sqlite<br/>(Pure Go CGO-Free SQLite v1.63.0)"]
         BadgerDriver["github.com/dgraph-io/badger/v4<br/>(BadgerDB LSM v4.9.6)"]
         MemcachedDriver["github.com/bradfitz/gomemcache<br/>(Memcached Client)"]
-        Logrus["github.com/sirupsen/logrus<br/>(Structured Logging v1.9.4)"]
-        UUID["github.com/gofrs/uuid<br/>(UUID Generator v4.4.0)"]
-        Testify["github.com/stretchr/testify<br/>(Testing Toolkit v1.11.1)"]
+        Slog["Go stdlib log/slog<br/>(Structured Logging)"]
+        UUID["Go stdlib crypto/rand<br/>(RFC 4122 v4 UUID)"]
+        Testify["github.com/stretchr/testify<br/>(Testing Toolkit v1.12.1)"]
     end
 
     MainModule --> Mux
-    MainModule --> Logrus
+    MainModule --> Slog
     MainModule --> UUID
     MainModule --> CustModule
     MainModule --> MetricsModule
@@ -193,8 +193,8 @@ graph TD
     StorageBadger --> BadgerDriver
     StorageMemcached --> MemcachedDriver
 
-    ClientModule --> OpenSSL
-    ClientModule --> Logrus
+    ClientModule --> StdCrypto
+    ClientModule --> Slog
 
     CLIModule --> ClientModule
 

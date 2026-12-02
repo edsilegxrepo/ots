@@ -13,10 +13,7 @@ import (
 )
 
 const (
-	otsGCM1OverheadBytes   = 51
-	otsGCM1SizePad         = 2
-	base64InputGroupBytes  = 3
-	base64OutputGroupBytes = 4
+	otsGCM2OverheadBytes = 51 // 7B "OTSGCM2" + 16B salt + 12B nonce + 16B GCM tag
 )
 
 var (
@@ -84,14 +81,14 @@ func SanityCheckWithContext(ctx context.Context, instanceURL string, secret Secr
 		}
 	}
 
-	// Check whether serialized secret payload fits within server maxSecretSize
+	// Check whether serialized binary secret payload fits within server maxSecretSize
 	if cust.MaxSecretSize > 0 {
 		rawPayload, serErr := secret.serialize("")
 		if serErr != nil {
 			return fmt.Errorf("serializing secret for size check: %w", serErr)
 		}
-		// Estimate OTSGCM1 (51B overhead: 7B header + 16B salt + 12B nonce + 16B tag) + Base64 expansion.
-		estimatedLen := ((int64(len(rawPayload)) + otsGCM1OverheadBytes + otsGCM1SizePad) / base64InputGroupBytes) * base64OutputGroupBytes
+		// Binary wire payload over /api/create/raw: raw OTSM2/UTF-8 bytes + 51B OTSGCM2 header/tag overhead
+		estimatedLen := int64(len(rawPayload)) + otsGCM2OverheadBytes
 		if estimatedLen > cust.MaxSecretSize {
 			return ErrSecretTooLarge
 		}

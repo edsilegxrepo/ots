@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -15,7 +16,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/mitchellh/hashstructure/v2"
 	"gopkg.in/yaml.v3"
 
 	"github.com/edsilegxrepo/ots/pkg/tplfunc"
@@ -141,7 +141,7 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("loading translation file: %w", err)
 	}
 
-	tfHash, err := hashstructure.Hash(tf, hashstructure.FormatV2, nil)
+	tfHash, err := hashTranslationFile(tf)
 	if err != nil {
 		return fmt.Errorf("hashing source translations: %w", err)
 	}
@@ -162,7 +162,7 @@ func run(logger *slog.Logger) error {
 		}
 	}
 
-	tfHashNew, err := hashstructure.Hash(tf, hashstructure.FormatV2, nil)
+	tfHashNew, err := hashTranslationFile(tf)
 	if err != nil {
 		return fmt.Errorf("hashing processed translations: %w", err)
 	}
@@ -392,4 +392,12 @@ func saveTranslationFile(tf translationFile, logger *slog.Logger) error {
 	}
 
 	return nil
+}
+
+func hashTranslationFile(tf translationFile) ([sha256.Size]byte, error) {
+	encoded, err := json.Marshal(tf)
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("marshaling translation file for hashing: %w", err)
+	}
+	return sha256.Sum256(encoded), nil
 }

@@ -256,7 +256,7 @@ func initApp() (*os.File, *slog.Logger, error) {
 		}
 		return nil, nil, fmt.Errorf("creating sub-fs for assets: %w", err)
 	}
-	assets = append(assets, frontendFS)
+	assets = fsStack{frontendFS}
 
 	if cust.OverlayFSPath != "" {
 		overlayRoot, err := os.OpenRoot(cust.OverlayFSPath)
@@ -513,6 +513,10 @@ func (s *Server) assetDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func init() {
+	_ = mime.AddExtensionType(".woff2", "font/woff2")
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	inlineContentNonce := make([]byte, scriptNonceSize)
 	if _, err := rand.Read(inlineContentNonce); err != nil {
@@ -530,7 +534,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("X-XSS-Protection", "1; mode=block")
 	w.Header().Set("Content-Security-Policy", policy.ToHeaderValue())
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if s.cust.IsSearchIndexDisabled() {

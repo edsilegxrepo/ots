@@ -99,9 +99,10 @@ func TestSanityCheck(t *testing.T) {
 	err = SanityCheck(u, s)
 	require.NoError(t, err)
 
-	// maxSecretSize boundary check
+	// maxSecretSize boundary check (raw binary: 40B + 51B OTSGCM2 = 91B <= 100B succeeds; 60B + 51B = 111B > 100B fails)
 	m.Response = &customization.Customize{MaxSecretSize: 100}
-	err = SanityCheck(u, Secret{Secret: string(bytes.Repeat([]byte("A"), 200))})
+	require.NoError(t, SanityCheck(u, Secret{Secret: string(bytes.Repeat([]byte("A"), 40))}))
+	err = SanityCheck(u, Secret{Secret: string(bytes.Repeat([]byte("A"), 60))})
 	require.ErrorIs(t, err, ErrSecretTooLarge)
 }
 

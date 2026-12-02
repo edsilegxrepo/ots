@@ -6,7 +6,6 @@ replace github.com/edsilegxrepo/ots/pkg/tplfunc => ../../pkg/tplfunc
 
 require (
 	github.com/edsilegxrepo/ots/pkg/tplfunc v0.0.0-20260812030811-13517ead49c7
-	github.com/mitchellh/hashstructure/v2 v2.0.2
 	gopkg.in/yaml.v3 v3.0.1
 )
 

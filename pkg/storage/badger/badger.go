@@ -48,6 +48,7 @@ type Storage struct {
 	db           *badgerdb.DB
 	closeOnce    sync.Once
 	stopChan     chan struct{}
+	wg           sync.WaitGroup
 }
 
 // New initializes a BadgerDB storage instance (e.g. "badger:///path/to/data" or "badger://:memory:")
@@ -77,7 +78,7 @@ func New(connStr string) (*Storage, error) {
 	}
 
 	// Start value log GC ticker
-	go s.startGCTicker()
+	s.wg.Go(s.startGCTicker)
 
 	return s, nil
 }
@@ -87,6 +88,7 @@ func (s *Storage) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.stopChan)
 	})
+	s.wg.Wait()
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("badger close db: %w", err)
 	}

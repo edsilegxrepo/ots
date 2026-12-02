@@ -54,251 +54,222 @@ The versioned AES-256-GCM payload structure is self-contained:
 
 ---
 
-## 3. Dual-Cipher Decryption Routing Strategy
+## 3. Zero-Legacy Cipher Architecture
 
-To ensure zero downtime and 100% backward compatibility for secrets created prior to v1.50.0:
+In Phase 6 (`v1.50.x`), all legacy `OTSGCM1` (PBKDF2 300k), OpenSSL `Salted__` AES-256-CBC, and MD5 key-derivation paths were removed so client-side encryption uses a single high-performance AEAD format across Go and WebCrypto:
 
 ```
-Incoming Encrypted Blob
+Incoming Encrypted Payload
        |
-       +---> Starts with "OTSGCM1" (7 bytes)?
-       |        |-- YES: Execute AES-256-GCM Decryptor
-       |
-       +---> Starts with "Salted__" (8 bytes)?
-       |        |-- YES: Execute Legacy OpenSSL AES-256-CBC Decryptor
-       |
-       +---> Unrecognized Header?
-                |-- Fallback to Plaintext / Legacy MD5 KDF Parser
+       +---> Starts with "OTSGCM2" (7 bytes) and len >= 51?
+                |-- YES: Derive 256-bit key via 1-pass HKDF-SHA256 (info = "ots-gcm-v2")
+                |        Verify 16-byte GCM tag over ciphertext + 35-byte header AAD (raw[0:35])
+                |-- NO:  Reject immediately with ErrInvalidCiphertext
 ```
 
 ---
 
-## 4. Go Technical Implementation Blueprint (pkg/client/crypto.go)
+## 4. Go Implementation (`pkg/client/crypto.go`)
 
 ```go
 package client
 
 import (
-    "crypto/aes"
-    "crypto/cipher"
-    "crypto/rand"
-    "crypto/sha256"
-    "errors"
-    "fmt"
-    "io"
-
-    "golang.org/x/crypto/pbkdf2"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
 )
 
 const (
-    gcmHeader       = "OTSGCM1"
-    gcmSaltSize     = 16
-    gcmNonceSize    = 12
-    gcmTagSize      = 16
-    gcmKDFIterations = 300000
+	gcmHeaderMagic = "OTSGCM2"
+	gcmHKDFInfo    = "ots-gcm-v2"
+
+	gcmSaltSize   = 16
+	gcmNonceSize  = 12
+	gcmTagSize    = 16
+	gcmHeaderSize = len(gcmHeaderMagic) + gcmSaltSize + gcmNonceSize // 35 bytes
+	aesKeySize    = 32
 )
 
 var (
-    ErrGCMAuthenticationFailed = errors.New("authentication tag mismatch: payload has been tampered with")
-    ErrInvalidGCMPayload       = errors.New("invalid GCM payload size or format")
+	ErrInvalidCiphertext       = errors.New("invalid ciphertext format or magic header")
+	ErrGCMAuthenticationFailed = errors.New("authentication tag mismatch: payload has been tampered with")
 )
 
-// EncryptGCM encrypts plaintext using AES-256-GCM and PBKDF2-HMAC-SHA256
+// EncryptGCM encrypts plaintext using AES-256-GCM with HKDF-SHA256 key derivation and AAD header binding.
 func EncryptGCM(passphrase string, plaintext []byte) ([]byte, error) {
-    salt := make([]byte, gcmSaltSize)
-    if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-        return nil, fmt.Errorf("generating salt: %w", err)
-    }
+	if len(plaintext) == 0 {
+		return nil, nil
+	}
 
-    key := pbkdf2.Key([]byte(passphrase), salt, gcmKDFIterations, 32, sha256.New)
+	raw := make([]byte, gcmHeaderSize, gcmHeaderSize+len(plaintext)+gcmTagSize)
+	copy(raw[:len(gcmHeaderMagic)], gcmHeaderMagic)
 
-    block, err := aes.NewCipher(key)
-    if err != nil {
-        return nil, fmt.Errorf("creating AES cipher: %w", err)
-    }
+	salt := raw[len(gcmHeaderMagic) : len(gcmHeaderMagic)+gcmSaltSize]
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, fmt.Errorf("generating salt: %w", err)
+	}
 
-    gcm, err := cipher.NewGCM(block)
-    if err != nil {
-        return nil, fmt.Errorf("creating GCM mode: %w", err)
-    }
+	nonce := raw[len(gcmHeaderMagic)+gcmSaltSize : gcmHeaderSize]
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, fmt.Errorf("generating nonce: %w", err)
+	}
 
-    nonce := make([]byte, gcmNonceSize)
-    if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-        return nil, fmt.Errorf("generating nonce: %w", err)
-    }
+	key, err := hkdf.Key(sha256.New, []byte(passphrase), salt, gcmHKDFInfo, aesKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("deriving HKDF key: %w", err)
+	}
+	defer clear(key)
 
-    // Seal appends ciphertext + auth tag to dst
-    ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("creating AES cipher: %w", err)
+	}
 
-    // Assemble payload: Header (7B) || Salt (16B) || Nonce (12B) || Ciphertext+Tag
-    out := make([]byte, 0, len(gcmHeader)+gcmSaltSize+gcmNonceSize+len(ciphertext))
-    out = append(out, []byte(gcmHeader)...)
-    out = append(out, salt...)
-    out = append(out, nonce...)
-    out = append(out, ciphertext...)
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("creating GCM mode: %w", err)
+	}
 
-    return out, nil
+	return gcm.Seal(raw, nonce, plaintext, raw[:gcmHeaderSize]), nil
 }
 
-// DecryptGCM decrypts payload using AES-256-GCM, verifying authentication tag
-func DecryptGCM(passphrase string, payload []byte) ([]byte, error) {
-    minSize := len(gcmHeader) + gcmSaltSize + gcmNonceSize + gcmTagSize
-    if len(payload) < minSize {
-        return nil, ErrInvalidGCMPayload
-    }
+// DecryptGCM decrypts a raw binary OTSGCM2 payload and verifies both ciphertext and 35-byte header AAD.
+func DecryptGCM(passphrase string, data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if len(data) < gcmHeaderSize+gcmTagSize || !bytes.HasPrefix(data, []byte(gcmHeaderMagic)) {
+		return nil, ErrInvalidCiphertext
+	}
 
-    header := string(payload[:len(gcmHeader)])
-    if header != gcmHeader {
-        return nil, fmt.Errorf("invalid GCM header: %s", header)
-    }
+	header := data[:gcmHeaderSize]
+	salt := data[len(gcmHeaderMagic) : len(gcmHeaderMagic)+gcmSaltSize]
+	nonce := data[len(gcmHeaderMagic)+gcmSaltSize : gcmHeaderSize]
+	ciphertext := data[gcmHeaderSize:]
 
-    offset := len(gcmHeader)
-    salt := payload[offset : offset+gcmSaltSize]
-    offset += gcmSaltSize
+	key, err := hkdf.Key(sha256.New, []byte(passphrase), salt, gcmHKDFInfo, aesKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("deriving HKDF key: %w", err)
+	}
+	defer clear(key)
 
-    nonce := payload[offset : offset+gcmNonceSize]
-    offset += gcmNonceSize
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("creating AES cipher: %w", err)
+	}
 
-    ciphertext := payload[offset:]
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("creating GCM mode: %w", err)
+	}
 
-    key := pbkdf2.Key([]byte(passphrase), salt, gcmKDFIterations, 32, sha256.New)
-
-    block, err := aes.NewCipher(key)
-    if err != nil {
-        return nil, fmt.Errorf("creating AES cipher: %w", err)
-    }
-
-    gcm, err := cipher.NewGCM(block)
-    if err != nil {
-        return nil, fmt.Errorf("creating GCM mode: %w", err)
-    }
-
-    plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-    if err != nil {
-        return nil, ErrGCMAuthenticationFailed
-    }
-
-    return plaintext, nil
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, header)
+	if err != nil {
+		return nil, ErrGCMAuthenticationFailed
+	}
+	return plaintext, nil
 }
 ```
 
 ---
 
-## 5. WebCrypto JavaScript Implementation Blueprint (src/ots-meta.js)
+## 5. WebCrypto TypeScript Implementation (`src/crypto.ts`)
 
-```javascript
-const GCM_HEADER = "OTSGCM1";
-const GCM_SALT_SIZE = 16;
-const GCM_NONCE_SIZE = 12;
-const GCM_PBKDF2_ITERATIONS = 300000;
+```typescript
+const gcmBanner = new TextEncoder().encode("OTSGCM2");
+const hkdfInfo = new TextEncoder().encode("ots-gcm-v2");
+const gcmSaltSize = 16;
+const gcmNonceSize = 12;
+const gcmTagSize = 16;
+const gcmHeaderSize = gcmBanner.byteLength + gcmSaltSize + gcmNonceSize; // 35 bytes
 
-export async function encryptGCM(passphrase, plaintextBytes) {
-  const encoder = new TextEncoder();
-  const salt = window.crypto.getRandomValues(new Uint8Array(GCM_SALT_SIZE));
-  const nonce = window.crypto.getRandomValues(new Uint8Array(GCM_NONCE_SIZE));
-
+async function deriveAESGCMKey(
+  passphrase: string,
+  salt: Uint8Array<ArrayBuffer>,
+  usage: "encrypt" | "decrypt",
+): Promise<CryptoKey> {
   const baseKey = await window.crypto.subtle.importKey(
     "raw",
-    encoder.encode(passphrase),
-    { name: "PBKDF2" },
+    new TextEncoder().encode(passphrase),
+    "HKDF",
     false,
-    ["deriveKey"]
+    ["deriveKey"],
   );
-
-  const aesKey = await window.crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      salt: salt,
-      iterations: GCM_PBKDF2_ITERATIONS,
-      hash: "SHA-256"
-    },
+  return window.crypto.subtle.deriveKey(
+    { hash: "SHA-256", info: hkdfInfo, name: "HKDF", salt },
     baseKey,
-    { name: "AES-GCM", length: 256 },
+    { length: 256, name: "AES-GCM" },
     false,
-    ["encrypt"]
+    [usage],
   );
+}
 
-  const ciphertext = await window.crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: nonce },
+async function encBytes(plainData: Uint8Array | string, passphrase: string): Promise<Uint8Array> {
+  const plainBytes = typeof plainData === "string"
+    ? new TextEncoder().encode(plainData)
+    : plainData;
+
+  const outHeader = new Uint8Array(gcmHeaderSize);
+  outHeader.set(gcmBanner, 0);
+
+  const salt = outHeader.subarray(gcmBanner.byteLength, gcmBanner.byteLength + gcmSaltSize);
+  const nonce = outHeader.subarray(gcmBanner.byteLength + gcmSaltSize, gcmHeaderSize);
+  window.crypto.getRandomValues(salt);
+  window.crypto.getRandomValues(nonce);
+
+  const aesKey = await deriveAESGCMKey(passphrase, new Uint8Array(salt), "encrypt");
+  const encrypted = await window.crypto.subtle.encrypt(
+    { additionalData: outHeader, iv: new Uint8Array(nonce), name: "AES-GCM" },
     aesKey,
-    plaintextBytes
+    new Uint8Array(plainBytes),
   );
 
-  const headerBytes = encoder.encode(GCM_HEADER);
-  const totalLength = headerBytes.length + salt.length + nonce.length + ciphertext.byteLength;
-  const result = new Uint8Array(totalLength);
-
-  let offset = 0;
-  result.set(headerBytes, offset); offset += headerBytes.length;
-  result.set(salt, offset);        offset += salt.length;
-  result.set(nonce, offset);       offset += nonce.length;
-  result.set(new Uint8Array(ciphertext), offset);
-
-  return result.buffer;
+  const cipherBytes = new Uint8Array(encrypted);
+  const result = new Uint8Array(gcmHeaderSize + cipherBytes.byteLength);
+  result.set(outHeader, 0);
+  result.set(cipherBytes, gcmHeaderSize);
+  return result;
 }
 
-export async function decryptGCM(passphrase, encryptedBuffer) {
-  const decoder = new TextDecoder();
-  const bytes = new Uint8Array(encryptedBuffer);
-  const headerBytes = bytes.subarray(0, 7);
-  const header = decoder.decode(headerBytes);
-
-  if (header !== GCM_HEADER) {
-    throw new Error("Invalid GCM magic header");
+async function decBytes(data: Uint8Array, passphrase: string): Promise<Uint8Array> {
+  if (data.byteLength < gcmHeaderSize + gcmTagSize || !hasPrefix(data, gcmBanner)) {
+    throw new Error("Invalid OTSGCM2 payload header or size");
   }
 
-  let offset = 7;
-  const salt = bytes.subarray(offset, offset + GCM_SALT_SIZE); offset += GCM_SALT_SIZE;
-  const nonce = bytes.subarray(offset, offset + GCM_NONCE_SIZE); offset += GCM_NONCE_SIZE;
-  const ciphertext = bytes.subarray(offset);
+  const header = data.slice(0, gcmHeaderSize);
+  const salt = data.slice(gcmBanner.byteLength, gcmBanner.byteLength + gcmSaltSize);
+  const nonce = data.slice(gcmBanner.byteLength + gcmSaltSize, gcmHeaderSize);
+  const ciphertext = data.slice(gcmHeaderSize);
 
-  const encoder = new TextEncoder();
-  const baseKey = await window.crypto.subtle.importKey(
-    "raw",
-    encoder.encode(passphrase),
-    { name: "PBKDF2" },
-    false,
-    ["deriveKey"]
+  const aesKey = await deriveAESGCMKey(passphrase, salt, "decrypt");
+  const decrypted = await window.crypto.subtle.decrypt(
+    { additionalData: header, iv: nonce, name: "AES-GCM" },
+    aesKey,
+    ciphertext,
   );
-
-  const aesKey = await window.crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      salt: salt,
-      iterations: GCM_PBKDF2_ITERATIONS,
-      hash: "SHA-256"
-    },
-    baseKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["decrypt"]
-  );
-
-  try {
-    return await window.crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: nonce },
-      aesKey,
-      ciphertext
-    );
-  } catch (e) {
-    throw new Error("Authentication tag mismatch or invalid passphrase");
-  }
+  return new Uint8Array(decrypted);
 }
 ```
 
 ---
 
-## 6. Implementation Action Plan
+## 6. Implementation Status Checklist
 
-### Phase 1: Go Crypto Subsystem Implementation
-- [ ] Add `EncryptGCM` and `DecryptGCM` to `pkg/client/crypto.go`.
-- [ ] Add header router in `pkg/client/otsMeta.go`: if starts with `OTSGCM1`, call `DecryptGCM`; if `Salted__`, call `DecryptOpenSSL`.
-- [ ] Add unit tests in `pkg/client/crypto_test.go` verifying GCM encryption, decryption, authentication tag tampering rejection, wrong password rejection, and legacy CBC decryption.
+### Phase 1: Go Crypto Subsystem (`pkg/client/crypto.go`)
+- [x] Implemented `OTSGCM2` (`EncryptGCM` / `DecryptGCM` via `crypto/hkdf` SHA-256 + 35-byte header AAD).
+- [x] Removed `OTSGCM1`, OpenSSL `Salted__` CBC, and legacy MD5 key derivation (`pkg/client/crypto.go`, `pkg/client/crypto_test.go`).
+- [x] Verified header AAD tampering rejection, wrong passphrase rejection, and `OTSGCM2` round-trips in `pkg/client/crypto_test.go`.
 
-### Phase 2: Web Client SPA Integration
-- [ ] Update `src/ots-meta.js` to implement `encryptGCM` and `decryptGCM`.
-- [ ] Add magic header sniffing in `src/ots-meta.js` to support dual-cipher decryption in the browser.
+### Phase 2: Web Client SPA Integration (`src/crypto.ts` & `src/ots-meta.js`)
+- [x] Implemented WebCrypto `encBytes` and `decBytes` using `HKDF` SHA-256 + `AES-GCM` with `additionalData: header`.
+- [x] Switched SPA creation and retrieval paths (`src/components/create.vue`, `src/components/secret-display.vue`) directly to binary `Uint8Array` / `ArrayBuffer` transport.
 
-### Phase 3: Verification & Integration Testing
-- [ ] Run `go test -v ./...` across all submodules to verify 100% test pass rate.
-- [ ] Validate cross-interoperability: encrypt with Go CLI, decrypt in Web SPA; encrypt in Web SPA, decrypt with Go CLI.
+### Phase 3: Cross-Platform Verification
+- [x] Verified Go <-> TypeScript byte-level cross-interoperability in `tests/ui/unit/components-and-crypto.test.ts` and Playwright E2E tests.

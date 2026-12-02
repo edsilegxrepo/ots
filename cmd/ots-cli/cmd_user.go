@@ -146,7 +146,7 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 	_, _ = fmt.Fprintf(out, "=========================================================================\n")
 	if provider == "local" && password != "" {
 		if createOTSLink {
-			return renderProvisionedOTSLink(out, username, password, otsURL)
+			return renderProvisionedOTSLink(cmd, out, username, password, otsURL)
 		}
 		renderProvisionedPlainPassword(out, username, password)
 	}
@@ -181,7 +181,13 @@ func resolveUserCredentials(provider string, passwordReader io.Reader) (password
 	return password, hash, nil
 }
 
-func renderProvisionedOTSLink(out io.Writer, username, password, otsURL string) error {
+func renderProvisionedOTSLink(cmd *cobra.Command, out io.Writer, username, password, otsURL string) error {
+	httpClient, err := constructHTTPClient(cmd)
+	if err != nil {
+		return fmt.Errorf("configuring HTTP client: %w", err)
+	}
+	client.HTTPClient = httpClient
+
 	onboardingText := fmt.Sprintf("Hello %s,\nYour OTS account has been created.\nUsername: %s\nPassword: %s", username, username, password)
 	secretURL, expiresAt, err := client.Create(otsURL, client.Secret{Secret: onboardingText}, 0)
 	if err != nil {

@@ -114,8 +114,7 @@ This document outlines the selected GitHub issues and repository improvements pl
 #### 8. Major Enhancement: High-Capacity Attachment Support (>64MB Memory Optimization)
 - **Problem:** Historical 64MB frontend attachment limits were caused by V8 call-stack overflows when unpacking large binary arrays (`[...uint8Array]`) and monolithic string memory allocations in `btoa()`.
 - **Solution:**
-  - Replaced array-spreading call-stack operations in `src/crypto.ts` with TypedArray direct zero-copy `set()` buffer operations.
-  - Enabled memory-efficient chunked base64 processing via `base64-js`.
+  - Replaced array-spreading call-stack operations in `src/crypto.ts` with TypedArray direct zero-copy `set()` buffer operations (`base64-js` later removed completely in Phase 6 in favor of native `Uint8Array` / `ArrayBuffer` binary pipelines).
   - Configurable server-side storage and secret size limits (`maxSecretSize` and `maxAttachmentSizeTotal`) allowing administrators to safely host larger attachments (256MB, 512MB, 1GB+).
 
 ---
@@ -154,8 +153,8 @@ This document outlines the selected GitHub issues and repository improvements pl
   - Defined explicit diagnostic exit codes:
     - `ExitSuccess = 0`
     - `ExitConfigError = 2` (Configuration parsing or template loading failures)
-    - `ExitStorageError = 3` (Backend storage initialization failure)
-    - `ExitNetworkError = 4` (HTTP/HTTPS server listen or bind failure)
+    - `ExitNetworkError = 3` (HTTP/HTTPS server listen or bind failure)
+    - `ExitStorageError = 4` (Backend storage initialization failure)
   - Synchronously validated TLS configuration prior to spawning server listeners.
   - Implemented cross-platform signal handling (`SIGINT`, `SIGTERM`) with `server.Shutdown(ctx)` (10s timeout window).
 
@@ -165,7 +164,7 @@ This document outlines the selected GitHub issues and repository improvements pl
   - Template execution failures written to `http.Error` leaked template internal errors to HTTP clients.
 - **Remediation:**
   - Removed unthrottled goroutine spawns inside HTTP request handlers, delegating counts strictly to the background ticker in `main.go`.
-  - Sanitized template error responses to generic `Internal Server Error` while logging internal trace details via `logrus`.
+  - Sanitized template error responses to generic `Internal Server Error` while logging internal trace details via `log/slog`.
 
 ### 5. Non-TLS Listener Security Hardening (`main.go`)
 - **Finding:** Running unencrypted HTTP on open/wildcard interfaces (`0.0.0.0` or `:3000`) without TLS exposes plain HTTP traffic over public networks, while blindly overriding explicit operator `--listen 0.0.0.0` flags would break Docker/Kubernetes container ingress networking.
@@ -266,10 +265,9 @@ To support fine-grained enterprise authorization and seamless user experience wh
 - **Recipient Directory Autocomplete:** Senders can search and select recipients from an authenticated user directory (users possessing `recipient-only` or `sender-recipient` roles), automatically populating `recipient_email` without manual typing.
 
 #### C. Explicit Identity Provider Binding & Anti-Spoofing Rules
-- **Explicit Provider Field:** `UserIdentity.Provider` ([identity.go](../pkg/auth/identity.go#L15)) and `UserRecord.Provider` ([identity.go](../pkg/auth/identity.go#L22)) strictly record the originating auth provider (`"forwardauth"`, `"local"`, `"htpasswd"`).
+- **Explicit Provider Binding:** `UserIdentity.Provider` ([identity.go](../pkg/auth/identity.go#L15)) and `UserRecord.Provider` ([identity.go](../pkg/auth/identity.go#L22)) strictly record the originating auth provider (`"forwardauth"`, `"local"`).
 - **Strict Provider Verification:** When authenticating a caller, OTS verifies that `UserIdentity.Provider` matches `UserRecord.Provider`. A user registered as `provider: "local"` cannot bypass Argon2id verification via proxy header injection, and a user registered as `provider: "forwardauth"` cannot attempt HTTP Basic Auth.
-- **Apache/Nginx HTPasswd Compatibility:** When `connector: "htpasswd"` is active, OTS reads standard Apache/Nginx `htpasswd` files supporting **bcrypt (`$2y$` / `$2a$`)**, **APR1-MD5 (`$apr1$`)**, and **SHA-1 (`{SHA}`)** formats for drop-in proxy compatibility.
-- **Audit Provenance:** All NDJSON audit logs explicitly record `actor.auth_provider` (`"forwardauth"`, `"local"`, `"htpasswd"`) on every authenticated request for compliance auditing.
+- **Audit Provenance:** All future NDJSON audit logs (Phase 7) explicitly record `actor.auth_provider` (`"forwardauth"`, `"local"`, future OIDC/LDAP) on every authenticated request for compliance auditing.
 
 
 ---

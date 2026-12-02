@@ -44,14 +44,6 @@ paths:
             type: integer
             format: int64
             minimum: 0
-        - name: reads
-          in: query
-          description: >-
-            Number of allowed views before secret is permanently destroyed (default 1).
-          required: false
-          schema:
-            type: integer
-            minimum: 1
       requestBody:
         required: true
         content:
@@ -102,8 +94,9 @@ paths:
     post:
       summary: Store raw binary payload directly on the OTS server
       description: >-
-        Stream raw binary payload in request body. Only single-read secrets (`reads=1` or omitted)
-        are supported on the raw endpoint.
+        Stream raw binary payload (`Content-Type: application/octet-stream`) directly in the
+        request body. Supports multi-read limits via optional `?reads=N` and returns `expires_at`
+        and `reads_remaining` alongside `secret_id`.
       operationId: createSecretRaw
       parameters:
         - name: expire
@@ -114,12 +107,11 @@ paths:
             format: int64
         - name: reads
           in: query
-          description: Optional view count; values other than `1` are rejected with HTTP `400`.
+          description: Optional view count (`>= 1`); bounded by server `maxSecretReads` when `> 1`.
           required: false
           schema:
             type: integer
-            enum:
-              - 1
+            minimum: 1
       requestBody:
         required: true
         content:
@@ -135,7 +127,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/CreatedSecret'
         '400':
-          description: Empty payload, invalid expiry, or `reads != 1`.
+          description: Empty payload, invalid expiry, or invalid/exceeded `reads` count.
           content:
             application/json:
               schema:
@@ -148,6 +140,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           description: IP Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal storage or server error.
           content:
             application/json:
               schema:
@@ -204,31 +202,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
   /burn/{id}:
-    get:
-      summary: Immediately burn and destroy an unread secret
-      description: >-
-        Permanently deletes the secret without returning content. Idempotent: returns `200 OK`
-        with `reads_remaining: 0` even if the secret was already burned or expired.
-      operationId: burnSecretGet
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Secret burned (or already absent).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/BurnResponse'
-        '400':
-          description: Secret ID missing.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
     post:
       summary: Immediately burn and destroy an unread secret
       description: >-
@@ -266,12 +239,29 @@ paths:
             application/json:
               schema:
                 type: object
-        '400':
-          description: Bad request.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
+                properties:
+                  appTitle:
+                    type: string
+                  maxAttachmentSizeTotal:
+                    type: integer
+                    format: int64
+                  maxSecretSize:
+                    type: integer
+                    format: int64
+                  maxSecretReads:
+                    type: integer
+                  disableExpiryOverride:
+                    type: boolean
+                  disableReusabilityOverride:
+                    type: boolean
+                  disableFileAttachment:
+                    type: boolean
+                  resolvedAcceptedExtensions:
+                    type: array
+                    items:
+                      type: string
+        '401':
+          description: Authentication required when protected by IAM policy.
   /isWritable:
     get:
       summary: Check if instance accepts write operations
@@ -294,8 +284,8 @@ paths:
       responses:
         '200':
           description: Instance is healthy.
-        '400':
-          description: Invalid health check request.
+        '401':
+          description: Authentication required when protected by IAM policy.
         '503':
           description: Storage health check failed.
           content:
@@ -310,7 +300,7 @@ components:
     forwardAuthHeader:
       type: apiKey
       in: header
-      name: X-Forwarded-User
+      name: Remote-User
   schemas:
     Secret:
       type: object
@@ -357,10 +347,6 @@ components:
         reads_remaining:
           type: integer
           example: 0
-        expires_at:
-          type: string
-          format: date-time
-          example: '2026-12-31T23:59:59Z'
     BurnResponse:
       type: object
       properties:

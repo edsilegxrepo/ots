@@ -13,10 +13,9 @@ Following a detailed audit of the Vue 3 frontend components, key UI and UX refin
 
 ---
 
-## 1. Repository Link Reconciliation (src/app.vue)
+## 1. Repository Link Reconciliation (`src/app.vue`)
 
-- Current Observation: Line 42 in src/app.vue links to the legacy repository path https://github.com/Luzifer/ots.
-- Recommendation: Update the href attribute to https://github.com/edsilegxrepo/ots to match the updated repository namespace.
+- Reconciled (`v1.50.x`): Updated footer link to `https://github.com/edsilegxrepo/ots`.
 
 ---
 
@@ -73,7 +72,7 @@ Upon inspecting src/components/secret-display.vue (lines 18-24), a full Zip bund
 | src/components/navbar.vue | Header | Preserve High-Contrast Auto / Dark / Light theme toggle | Enhanced night-mode accessibility |
 | src/components/create.vue | Form Shortcuts | Add Cmd+Enter / Ctrl+Enter creation shortcut | Faster workflow for power users |
 | src/components/display-url.vue | Secret Link | Add QR Code generator modal for instant mobile scanning | Easy mobile link sharing |
-| src/components/secret-display.vue | Secret Receiver | Add live countdown timer for expiring secrets | Visual time-to-live awareness |
+| `src/components/secret-display.vue` | Secret Receiver | Pre-reveal countdown intentionally omitted *(no unauthenticated ID/TTL probe oracle; post-create countdown lives on `display-url.vue`)* | Preserves secret ID secrecy |
 | src/components/message-modal.vue | Sender Modal | Add JSON icon & Multi-MIME "Copy Rich HTML" button for Outlook/Teams | Formatted rich text pasting in Outlook & Teams |
 | src/components/secret-display.vue | Secret Receiver | Add Rendered / Raw Source Code toggle for received notes | Flexibility to inspect raw HTML/MD source |
 
@@ -87,8 +86,8 @@ Upon inspecting src/components/secret-display.vue (lines 18-24), a full Zip bund
 2. **QR Code Generator for Secret Sharing (`src/components/display-url.vue`):**
    - Adds an optional 1-click QR code display toggle on the generated URL page, allowing users to scan secret links directly onto mobile phones without manually copying text.
 
-3. **Active Secret TTL Countdown Timer (`src/components/secret-display.vue`):**
-   - Displays a dynamic real-time expiration countdown timer (*"Expires in 59m 42s"*) on active secret view pages before redemption.
+3. **Post-Create Secret TTL Countdown Badge (`src/components/display-url.vue`):**
+   - Displays a dynamic expiration countdown badge on `display-url.vue` for the sender; pre-reveal countdowns on `secret-display.vue` were intentionally omitted so unauthenticated GET requests cannot probe secret TTL or existence prior to explicit reveal.
 
 4. **Visual Segmented Controls for Expiry & Reads (`src/components/create.vue`):**
    - Replaces standard HTML select dropdowns with sleek segmented pill buttons for quick 1-tap selection of lifetime duration and read count limits.

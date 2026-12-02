@@ -62,8 +62,8 @@ sequenceDiagram
     
     User->>App: Fills Secret Payload & Clicks "Create Secret"
     App->>App: Client-Side AES-256-GCM Encryption
-    App->>API: POST /api/create (Includes Session Cookie)
-    API-->>App: 200 OK { "secret_id": "a1b2c3d4..." }
+    App->>API: POST /api/create/raw (Includes Session Cookie)
+    API-->>App: 201 Created { "secret_id": "a1b2c3d4..." }
 ```
 
 ---

@@ -133,11 +133,14 @@ func TestMockMemcachedStorageLifecycle(t *testing.T) {
 	id2, err := store.Create([]byte("mc_secret_multi"), time.Hour, 2)
 	require.NoError(t, err)
 
-	// Read 1 (1 remaining) - exercises CAS retry on 1st attempt
+	// Read 1 (1 remaining) - exercises CAS retry on 1st attempt and preserves non-zero expiration
 	content, remaining, err = store.ReadAndDestroy(id2)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("mc_secret_multi"), content)
 	assert.Equal(t, 1, remaining)
+	multiItemAfterRead1, err := mock.Get(id2)
+	require.NoError(t, err)
+	assert.Positive(t, multiItemAfterRead1.Expiration)
 
 	// Read 2 (0 remaining)
 	_, remaining, err = store.ReadAndDestroy(id2)
@@ -187,4 +190,16 @@ func TestMockMemcachedStorageLifecycle(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, 1, winners)
 	assert.Equal(t, 7, misses)
+
+	// Expired secret returns ErrSecretNotFound on ReadAndDestroy
+	expiredID := storage.GenerateUUID()
+	require.NoError(t, mock.Set(&memcache.Item{
+		Expiration: 60,
+		Key:        expiredID,
+		Value:      encodeMemcachedEntry(1, time.Now().Add(-time.Minute).Unix(), []byte("expired_mc")),
+	}))
+	_, _, err = store.ReadAndDestroy(expiredID)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	require.NoError(t, store.Close())
 }

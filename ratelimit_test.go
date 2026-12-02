@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -64,6 +66,13 @@ func TestGetClientIPTrustedProxies(t *testing.T) {
 	req2.Header.Set("X-Forwarded-For", "203.0.113.195")
 	assert.Equal(t, "198.51.100.2", getClientIP(req2))
 
+	// Multi-header X-Forwarded-For honors rightmost untrusted IP across header boundaries
+	reqMultiHdr := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	reqMultiHdr.RemoteAddr = "10.0.0.5:12345"
+	reqMultiHdr.Header.Add("X-Forwarded-For", "198.51.100.77")
+	reqMultiHdr.Header.Add("X-Forwarded-For", "10.0.0.9")
+	assert.Equal(t, "198.51.100.77", getClientIP(reqMultiHdr))
+
 	// Reset cust.TrustedProxies
 	cust.TrustedProxies = nil
 	cust.ApplyFixes()
@@ -78,4 +87,37 @@ func TestIPRateLimiterSharding(t *testing.T) {
 		assert.True(t, limiter.Allow(ip))
 		assert.False(t, limiter.Allow(ip)) // 3rd request per IP rejected
 	}
+}
+
+func TestIPRateLimiterConcurrentAndWindowExpiry(t *testing.T) {
+	t.Run("parallel stress", func(t *testing.T) {
+		limiter := newIPRateLimiter(50, time.Minute)
+		defer limiter.Close()
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				for range 25 {
+					limiter.Allow("203.0.113.10")
+					limiter.Allow("203.0.113.11")
+				}
+			})
+		}
+		wg.Wait()
+		assert.False(t, limiter.Allow("203.0.113.10"))
+	})
+
+	t.Run("virtual-time window expiration", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			limiter := newIPRateLimiter(2, 10*time.Second)
+			defer limiter.Close()
+
+			assert.True(t, limiter.Allow("198.51.100.9"))
+			assert.True(t, limiter.Allow("198.51.100.9"))
+			assert.False(t, limiter.Allow("198.51.100.9"))
+
+			time.Sleep(11 * time.Second)
+			assert.True(t, limiter.Allow("198.51.100.9"))
+		})
+	})
 }

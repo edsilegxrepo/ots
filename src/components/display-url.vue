@@ -133,6 +133,7 @@
       <!-- Burn Confirmation Modal Popup (Sender) -->
       <app-burn-modal
         :show="showBurnModal"
+        :is-burning="burnRunning"
         :secret-id="secretId"
         @close="showBurnModal = false"
         @confirm="confirmBurnSecret"
@@ -214,6 +215,7 @@ export default defineComponent({
 
   data() {
     return {
+      burnRunning: false,
       burned: false,
       countdownText: '',
       deliveryTab: 'single',
@@ -226,6 +228,10 @@ export default defineComponent({
 
   methods: {
     confirmBurnSecret(): Promise<void> {
+      if (this.burnRunning) {
+        return Promise.resolve()
+      }
+      this.burnRunning = true
       return fetch(`/api/burn/${this.secretId}`, { method: 'POST' })
         .then(resp => {
           if (!resp.ok) {
@@ -237,6 +243,9 @@ export default defineComponent({
         })
         .catch(() => {
           this.$emit('error', this.$t('alert-something-went-wrong'))
+        })
+        .finally(() => {
+          this.burnRunning = false
         })
     },
 

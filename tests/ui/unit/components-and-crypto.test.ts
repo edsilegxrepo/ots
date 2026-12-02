@@ -187,7 +187,7 @@ describe("AppSecretDisplay two-phase retry & ZIP bundle", () => {
         },
       });
 
-      // Attempt 1 with wrong key (WebCrypto PBKDF2 runs asynchronously on threadpool)
+      // Attempt 1 with wrong key (WebCrypto HKDF + AES-GCM runs asynchronously)
       await wrapper.find("#decryptionKeyInput").setValue("WrongPass");
       await wrapper.find("button.btn-success").trigger("click");
       await vi.waitFor(() => {
@@ -289,5 +289,51 @@ describe("AppCreate component", () => {
     const navEvents = wrapper.emitted("navigate");
     expect(navEvents).toBeDefined();
     expect((navEvents![0][0] as { path: string }).path).toBe("/display-secret-url");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith("/api/create/raw"))).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("renders segmented expiry pills when expiryChoices <= 5 and updates selection", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 204,
+      }),
+    );
+
+    const win = window as unknown as Record<string, unknown>;
+    win.OTSCustomize = {
+      disableFileAttachment: false,
+      expiryChoices: [300, 3600],
+      maxAttachmentSizeTotal: 1024,
+      maxSecretReads: 3,
+    };
+    win.maxSecretExpire = 3600;
+
+    const wrapper = mount(AppCreate, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          FilesDisplay: true,
+          GrowArea: true,
+        },
+      },
+    });
+
+    await flushPromises();
+    expect(wrapper.find("select#createSecretExpiry").exists()).toBe(false);
+    const pillGroup = wrapper.find("#createSecretExpiry");
+    expect(pillGroup.exists()).toBe(true);
+    const pills = pillGroup.findAll("button");
+    expect(pills).toHaveLength(3); // default + 2 choices
+
+    await pills[1].trigger("click");
+    expect((wrapper.vm.$data as { selectedExpiry: string | null }).selectedExpiry).toBe("300");
+    await pills[2].trigger("click");
+    expect((wrapper.vm.$data as { selectedExpiry: string | null }).selectedExpiry).toBe("3600");
+    wrapper.unmount();
+    delete win.OTSCustomize;
+    delete win.maxSecretExpire;
   });
 });

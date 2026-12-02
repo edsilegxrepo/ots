@@ -24,7 +24,11 @@ function compress_archive() {
       zip -q "${archive_base}.zip" "${binary_name}"
       return 0
     elif command -v powershell &> /dev/null; then
-      powershell -NoProfile -Command "Compress-Archive -Path '${binary_name}' -DestinationPath '${archive_base}.zip' -Force"
+      local dest_zip="${archive_base}.zip"
+      if command -v cygpath &> /dev/null; then
+        dest_zip="$(cygpath -w "${dest_zip}")"
+      fi
+      powershell -NoProfile -Command "Compress-Archive -Path '${binary_name}' -DestinationPath '${dest_zip}' -Force"
       return 0
     else
       log "ERR: No zip compression utility (zip/powershell) available for ${archive_base}"

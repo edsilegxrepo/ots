@@ -9,7 +9,7 @@ This document provides complete operational, deployment, security assessment, us
 **OTS (One-Time Secrets)** is an enterprise-grade, zero-knowledge end-to-end encrypted secret and file attachment sharing web application and command-line system for **Windows x86_64** and **Linux amd64** platforms.
 
 ### Objectives:
-- **Zero-Knowledge Confidentiality:** Encrypt secret text and file attachments on the client side using AES-256-GCM / PBKDF2 key derivation (300,000 iterations). The server receives only encrypted base64 blobs and never sees plaintext content or passphrases.
+- **Zero-Knowledge Confidentiality:** Encrypt secret text and file attachments on the client side using AES-256-GCM (`OTSGCM2`) with 1-pass HKDF-SHA256 and 35-byte header AAD. Native clients stream raw binary payloads over `/api/create/raw` and `Accept: application/octet-stream`, while the server never sees plaintext content or passphrases.
 - **One-Time Read & Destroy:** Automatically and permanently purge secrets from storage immediately upon initial retrieval or upon expiration using $O(1)$ single-query atomic purging across all backends.
 - **Dual-Channel Delivery (Issue #208):** Support splitting secret URLs into a Base URL (`#secret_id`) and a separate Decryption Key for transmission over independent communication channels (e.g., Email + Signal).
 - **Group-Based Extension Management:** Provide administrator-configurable file group aliases (`@images`, `@office`, `@archives`, `@packages`, `@binaries`) for robust attachment policy enforcement.
@@ -40,13 +40,13 @@ All third-party libraries used in OTS are up-to-date and verified non-vulnerable
 
 | Dependency / Module | Purpose | Security Audit Status |
 |---|---|---|
-| **Go `1.26+`** | Runtime & Core Server | **CLEAN** (0 GoVulnCheck issues) |
+| **Go `1.27+`** | Runtime & Core Server | **CLEAN** (0 GoVulnCheck issues) |
 | **Go `crypto/rand` Stdlib** | RFC 4122 v4 UUID Generation | **CLEAN** (Zero third-party dependency) |
-| **`github.com/edsilegxrepo/ots/pkg/client`** | PBKDF2/AES Key Derivation | **CLEAN** (Verified PBKDF2 300k iterations) |
-| **`github.com/gorilla/mux v1.8.1`** | HTTP Router & Request Multiplexer | **CLEAN** (0 vulnerabilities) |
-| **`github.com/prometheus/client_golang v1.24.1`** | Prometheus Metrics Collector | **CLEAN** (0 vulnerabilities) |
-| **`github.com/redis/go-redis/v9 v9.22.0`** | Redis Key-Value Client | **CLEAN** (0 vulnerabilities) |
-| **NPM Frontend Toolchain** | Vue 3.5+, TypeScript 5.8+ | **CLEAN** (0 vulnerabilities in `npm audit`) |
+| **`github.com/edsilegxrepo/ots/pkg/client`** | `OTSGCM2` (HKDF-SHA256 + AES-256-GCM) & `OTSM2` Envelope | **CLEAN** (Zero-legacy binary pipeline) |
+| **Go `net/http.ServeMux` Stdlib** | HTTP Router & Method+Path Routing | **CLEAN** (Zero third-party router dependency) |
+| **`github.com/prometheus/client_golang v1.25.0`** | Prometheus Metrics Collector | **CLEAN** (0 vulnerabilities) |
+| **`github.com/redis/go-redis/v9 v9.24.1`** | Redis Key-Value Client | **CLEAN** (0 vulnerabilities) |
+| **NPM Frontend Toolchain** | Vue 3.5+, TypeScript 6.0+ | **CLEAN** (0 vulnerabilities in `npm audit`) |
 
 ---
 
@@ -58,7 +58,7 @@ The codebase adheres strictly to Go and TypeScript best practices, enforced by c
 - **Gosec Security Linter:** **0 security issues** (`gosec` scanner version 2.27.1).
 - **TruffleHog Secrets Scanner:** **0 hardcoded secrets or credentials** detected.
 - **ShellCheck (Bash Linting):** **100% clean** across all deployment and CI automation scripts.
-- **Sanitized Error Logging:** Internal server errors log full diagnostic details to `logrus` using generated UUID error trace IDs (`err_id`), while returning sanitized JSON responses to clients to prevent internal stack trace leakage.
+- **Sanitized Error Logging:** Internal server errors log full diagnostic details via `log/slog` using generated UUID error trace IDs (`err_id`), while returning sanitized JSON responses to clients to prevent internal stack trace leakage.
 - **Code Coverage Statistics:**
 
 | Submodule / Package | Statement Coverage | Required Threshold | Status |

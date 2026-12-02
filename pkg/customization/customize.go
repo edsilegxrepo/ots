@@ -202,11 +202,13 @@ func (c Customize) ToJSON() (string, error) {
 func (c *Customize) resolveTrustedProxies(logger *slog.Logger) {
 	c.ResolvedTrustedCIDRs = nil
 	c.ResolvedTrustedIPs = nil
+	cleanedProxies := make([]string, 0, len(c.TrustedProxies))
 	for _, rawEntry := range c.TrustedProxies {
 		entry := strings.TrimSpace(rawEntry)
 		if entry == "" {
 			continue
 		}
+		cleanedProxies = append(cleanedProxies, entry)
 		_, cidr, err := net.ParseCIDR(entry)
 		if err == nil {
 			c.ResolvedTrustedCIDRs = append(c.ResolvedTrustedCIDRs, cidr)
@@ -218,4 +220,5 @@ func (c *Customize) resolveTrustedProxies(logger *slog.Logger) {
 		}
 		logger.Warn("invalid trusted proxy entry in customization file", "proxy", entry)
 	}
+	c.TrustedProxies = cleanedProxies
 }

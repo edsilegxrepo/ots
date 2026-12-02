@@ -503,10 +503,20 @@ export default defineComponent({
     mailtoHref(): string {
       const subject = `Confidential One-Time Secret [${this.secretId}]`
       const raw = this.currentTab?.content || this.fullLinkTemplate
-      const body = this.selectedFormat === 'html'
+      const fullBody = this.selectedFormat === 'html'
         ? this.stripHTMLToPlainText(raw)
         : raw
-      return `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
+      const baseHref = `mailto:?subject=${encodeURIComponent(subject)}&body=`
+      const maxHrefLen = 1800
+      let encodedBody = encodeURIComponent(fullBody)
+      if (baseHref.length + encodedBody.length > maxHrefLen) {
+        let truncated = fullBody.slice(0, 600)
+        while (truncated.length > 0 && baseHref.length + encodeURIComponent(`${truncated}\n\n[Truncated — use Copy button]`).length > maxHrefLen) {
+          truncated = truncated.slice(0, Math.floor(truncated.length * 0.8))
+        }
+        encodedBody = encodeURIComponent(`${truncated}\n\n[Truncated — use Copy button]`)
+      }
+      return `${baseHref}${encodedBody}`
     },
 
     secretId(): string {
@@ -543,26 +553,11 @@ export default defineComponent({
         ])
         success = true
       } catch {
-        const listener = (e: ClipboardEvent) => {
-          e.preventDefault()
-          if (e.clipboardData) {
-            e.clipboardData.setData('text/html', templateText)
-            e.clipboardData.setData('text/plain', plainText)
-          }
-        }
-
-        document.addEventListener('copy', listener)
         try {
-          success = document.execCommand('copy')
+          await navigator.clipboard.writeText(plainText)
+          success = true
         } catch {
-          try {
-            await navigator.clipboard.writeText(plainText)
-            success = true
-          } catch {
-            // copy failed
-          }
-        } finally {
-          document.removeEventListener('copy', listener)
+          // copy failed
         }
       }
 

@@ -83,7 +83,7 @@
               >{{ $t('label-secret-data') }}</label>
               <span
                 class="badge bg-success-subtle text-success-emphasis border border-success-subtle font-monospace"
-                title="End-to-end client encryption using AES-256-GCM AEAD (PBKDF2-SHA256)"
+                title="End-to-end client encryption using AES-256-GCM AEAD (HKDF-SHA256)"
               >
                 <i class="fas fa-lock me-1" /> AES-256-GCM
               </span>
@@ -279,6 +279,7 @@
                 >{{ $t('label-expiry') }}</label>
                 <div
                   v-if="expiryChoices.length <= 5"
+                  id="createSecretExpiry"
                   class="btn-group btn-group-sm shadow-sm flex-wrap"
                   role="group"
                   aria-label="Secret expiration selector"
@@ -508,7 +509,8 @@ export default defineComponent({
 
     canCreate(): boolean {
       return (
-        (this.secret.trim().length > 0 || this.selectedFileMeta.length > 0) &&
+        !this.createRunning &&
+				(this.secret.trim().length > 0 || this.selectedFileMeta.length > 0) &&
 				!this.maxFileSizeExceeded &&
 				!this.maxSecretSizeExceeded &&
 				!this.invalidFilesSelected
@@ -520,10 +522,16 @@ export default defineComponent({
     },
 
     estimatedPayloadSize(): number {
-      const secretBytes = new TextEncoder().encode(this.secret || '').length
+      const encoder = new TextEncoder()
+      const secretBytes = encoder.encode(this.secret || '').length
+      const noteBytes = this.senderNote ? encoder.encode(this.senderNote).length : 0
       const rawAttachmentBytes = this.fileSize
-      // Match encrypted base64 expansion (~1.33x per base64 pass; attachments encode inside OTSMeta + outer ciphertext)
-      return Math.ceil((secretBytes + rawAttachmentBytes * (16 / 9) + 512) * 1.35)
+      const hasEnvelope = Boolean(noteBytes || this.attachedFiles.length > 0)
+      // Binary OTSM2 envelope (15B header + 64B est per file name/mime/len) + 51B OTSGCM2 header/tag overhead
+      const envelopeBytes = hasEnvelope
+        ? 15 + noteBytes + secretBytes + this.attachedFiles.length * 64 + rawAttachmentBytes
+        : secretBytes
+      return envelopeBytes + 51
     },
 
     expiryChoices(): Record<string, string | null>[] {

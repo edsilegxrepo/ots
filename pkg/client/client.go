@@ -1,20 +1,19 @@
-// Package client implements a client library for OTS supporting the
-// OTSMeta content format for file upload support.
+// Package client implements a zero-Base64 binary client SDK for OTS supporting the
+// OTSM2 binary content envelope for secrets, sender notes, and file attachments.
 //
 // Objectives:
-// - Implements zero-knowledge client-side encryption and decryption of secrets and file attachments.
-// - Provides a Go SDK for creating, fetching, and dual-channel splitting of OTS secret URLs.
+// - Implements zero-knowledge client-side OTSGCM2 (AES-256-GCM + 1-pass HKDF-SHA256) encryption.
+// - Provides a Go SDK for creating, fetching, burning, and dual-channel splitting of OTS secret URLs.
 // - Ensures cross-interoperability between the Go CLI, Go SDK, and Vue SPA browser frontend.
 //
 // Core Components:
-// - Create: Generates a cryptographically secure key, encrypts secret & attachments via PBKDF2/AES, and posts to server.
-// - Fetch: Retrieves encrypted secret blob from server and decrypts payload using URL fragment key.
-// - FetchWithKey: Supports dual-channel decryption when secret URL and key are transmitted separately (Issue #208).
+// - Create / CreateWithOpts: Generates a CSPRNG key, encrypts OTSM2/plaintext via OTSGCM2, and POSTs binary bytes to /api/create/raw.
+// - Fetch / FetchWithKey: Requests application/octet-stream from GET /api/get/{secret_id} and decrypts locally.
 // - SplitSecretURL: Utility function splitting unified URL into base URL (#secret_id) and decryption key.
 //
 // Data Flow:
-// 1. Secret Payload -> PBKDF2/OpenSSL AES Encryption -> JSON Payload -> POST /api/create -> Server returns Secret ID.
-// 2. Secret URL -> GET /api/get/{secret_id} -> Server returns Encrypted Blob -> Client Decrypts Payload via Key -> Secret Restored.
+// 1. Secret Payload -> Binary OTSM2 (if notes/attachments) -> OTSGCM2 Encryption -> POST /api/create/raw -> Server returns Secret ID.
+// 2. Secret URL -> GET /api/get/{secret_id} (Accept: application/octet-stream) -> Decrypt OTSGCM2 via Key -> Secret Restored.
 package client
 
 import (
@@ -124,7 +123,7 @@ func buildCreateRequest(ctx context.Context, u *url.URL, data []byte, opts Creat
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL.String(), bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return nil, fmt.Errorf("%w: creating request: %w", ErrInvalidURL, err)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("User-Agent", UserAgent)
@@ -251,7 +250,7 @@ func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (
 
 	cipherBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return s, fmt.Errorf("reading response body: %w", err)
+		return s, fmt.Errorf("%w: reading response body: %w", ErrNetwork, err)
 	}
 
 	if err = s.read(cipherBytes, key); err != nil {
@@ -266,17 +265,17 @@ func FetchWithKeyContext(ctx context.Context, secretURL, decryptionKey string) (
 func SplitSecretURL(secretURL string) (baseURL, decryptionKey string, err error) {
 	u, err := url.Parse(secretURL)
 	if err != nil {
-		return "", "", fmt.Errorf("parsing secret URL: %w", err)
+		return "", "", fmt.Errorf("%w: parsing secret URL: %w", ErrInvalidURL, err)
 	}
 
 	fragment, err := url.QueryUnescape(u.Fragment)
 	if err != nil {
-		return "", "", fmt.Errorf("unescaping fragment: %w", err)
+		return "", "", fmt.Errorf("%w: unescaping fragment: %w", ErrInvalidURL, err)
 	}
 
 	parts := strings.SplitN(fragment, "|", 2)
 	if len(parts) < 2 {
-		return "", "", fmt.Errorf("invalid secret URL format: missing decryption key fragment")
+		return "", "", fmt.Errorf("%w: invalid secret URL format: missing decryption key fragment", ErrInvalidURL)
 	}
 
 	u.Fragment = parts[0]

@@ -72,7 +72,7 @@ else
 	pnpm test:ui
 endif
 
-test-e2e:
+test-e2e: frontend
 	go test -v -tags=e2e -timeout 20m ./...
 	cd cmd/ots-cli && go test -v -tags=e2e -timeout 20m .
 ifdef IS_WINDOWS
@@ -88,7 +88,7 @@ else
 	pnpm test:ui
 endif
 
-test-ui-e2e:
+test-ui-e2e: frontend
 ifdef IS_WINDOWS
 	cmd /c pnpm test:ui:e2e
 else
