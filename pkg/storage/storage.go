@@ -39,6 +39,8 @@ type (
 		ReadAndDestroy(id string) (payload []byte, readsRemaining int, err error)
 		// Purge immediately destroys a secret entry in a single atomic operation without looping decrements
 		Purge(id string) (payload []byte, err error)
+		// Type returns the canonical storage backend identifier (e.g. "memory", "sqlite", "badger", "redis", "memcached")
+		Type() string
 	}
 
 	// ByteSizeProvider is optionally implemented by backends able to report total live non-expired payload bytes.

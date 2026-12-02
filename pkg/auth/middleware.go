@@ -6,10 +6,15 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/edsilegxrepo/ots/pkg/audit"
 )
 
 // UserIdentityContextKey is the request context key used to retrieve authenticated UserIdentity.
 const UserIdentityContextKey = contextKey("user_identity")
+
+const auditMicrosPerMillis = 1000.0
 
 type contextKey string
 
@@ -22,6 +27,8 @@ type AuthMiddleware struct {
 	localAuth   *LocalAuthenticator
 	logger      *slog.Logger
 	rbac        *RBACEvaluator
+	audit       *audit.Logger
+	clientIP    func(*http.Request) string
 }
 
 // NewAuthMiddleware initializes authentication middleware based on IAMConfig using a discard logger.
@@ -90,15 +97,22 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 			return
 		}
 
+		start := time.Now()
 		var identity *UserIdentity
 		var authErr error
 
 		connector := strings.ToLower(strings.TrimSpace(am.config.Connector))
+		providerLabel := connector
 		switch {
 		case (connector == "forwardauth" || connector == "") && am.forwardAuth != nil:
+			providerLabel = "forwardauth"
 			identity, authErr = am.forwardAuth.Authenticate(r)
 		case (connector == "local" || connector == "") && am.localAuth != nil:
+			providerLabel = "local"
 			identity, authErr = am.localAuth.AuthenticateBasic(r)
+		}
+		if providerLabel == "" {
+			providerLabel = "unknown"
 		}
 
 		logger := am.logger
@@ -107,16 +121,7 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 		}
 
 		if identity == nil {
-			logger.Warn("Authentication failed on protected endpoint",
-				"path", r.URL.Path,
-				"remoteAddr", r.RemoteAddr,
-				"error", authErr,
-			)
-
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("WWW-Authenticate", `Basic realm="OTS Authentication Required"`)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"Authentication required"}`))
+			am.handleUnauthenticated(w, r, logger, providerLabel, authErr, start)
 			return
 		}
 
@@ -127,6 +132,13 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 				"groups", identity.Groups,
 				"path", r.URL.Path,
 			)
+			if !am.emitAuthAudit(w, r, audit.EventAuthzDenied, audit.Actor{
+				User:         identity.Username,
+				Groups:       identity.Groups,
+				AuthProvider: identity.Provider,
+			}, http.StatusForbidden, start) {
+				return
+			}
 
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusForbidden)
@@ -134,9 +146,91 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 			return
 		}
 
+		if !am.emitAuthAudit(w, r, audit.EventAuthSuccess, audit.Actor{
+			User:         identity.Username,
+			Groups:       identity.Groups,
+			AuthProvider: identity.Provider,
+		}, http.StatusOK, start) {
+			return
+		}
+
 		ctx := context.WithValue(r.Context(), UserIdentityContextKey, identity)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// WithAuditLogger attaches an optional async NDJSON audit logger and client IP resolver.
+func (am *AuthMiddleware) WithAuditLogger(l *audit.Logger, clientIPFn func(*http.Request) string) *AuthMiddleware {
+	am.audit = l
+	am.clientIP = clientIPFn
+	return am
+}
+
+func (am *AuthMiddleware) emitAuthAudit(
+	w http.ResponseWriter,
+	r *http.Request,
+	evType string,
+	actor audit.Actor,
+	status int,
+	start time.Time,
+) bool {
+	if am.audit == nil {
+		return true
+	}
+	clientIP := r.RemoteAddr
+	if am.clientIP != nil {
+		clientIP = am.clientIP(r)
+	}
+	actor.IP = clientIP
+	actor.UserAgent = r.UserAgent()
+	err := am.audit.Emit(audit.Event{
+		EventType: evType,
+		Actor:     actor,
+		Access: audit.Access{
+			Type:       "auth_check",
+			HTTPMethod: r.Method,
+			Path:       audit.SanitizeAuditPath(r.URL.Path),
+			StatusCode: status,
+			DurationMS: float64(time.Since(start).Microseconds()) / auditMicrosPerMillis,
+		},
+	})
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"Audit subsystem unavailable"}`))
+		return false
+	}
+	return true
+}
+
+func (am *AuthMiddleware) handleUnauthenticated(
+	w http.ResponseWriter,
+	r *http.Request,
+	logger *slog.Logger,
+	providerLabel string,
+	authErr error,
+	start time.Time,
+) {
+	logger.Warn("Authentication failed on protected endpoint",
+		"path", r.URL.Path,
+		"remoteAddr", r.RemoteAddr,
+		"error", authErr,
+	)
+	userAttempt := "unknown"
+	if u, _, ok := r.BasicAuth(); ok && u != "" {
+		userAttempt = u
+	}
+	if !am.emitAuthAudit(w, r, audit.EventAuthFailure, audit.Actor{
+		User:         userAttempt,
+		AuthProvider: providerLabel,
+	}, http.StatusUnauthorized, start) {
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("WWW-Authenticate", `Basic realm="OTS Authentication Required"`)
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error":"Authentication required"}`))
 }
 
 // GetUserIdentity retrieves authenticated UserIdentity from request context.

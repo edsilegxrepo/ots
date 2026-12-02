@@ -170,6 +170,9 @@ func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
 	return nil, 0, storage.ErrSecretNotFound
 }
 
+// Type returns the canonical storage backend identifier.
+func (*Storage) Type() string { return "memcached" }
+
 func (s *Storage) tryReadAndDestroyOnce(id string) (content []byte, readsRemaining int, retry bool, err error) {
 	item, err := s.client.Get(id)
 	if err != nil {

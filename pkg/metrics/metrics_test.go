@@ -22,6 +22,7 @@ func TestMetricsCollectorAndHandler(t *testing.T) {
 	collector.CountSecretCreateError("test_reason")
 	collector.CountSecretReadError("not_found")
 	collector.UpdateSecretsCount(42)
+	collector.CountAuditEventDropped()
 
 	// Test HTTP Handler serves recorded metrics
 	handler := collector.Handler()
@@ -31,4 +32,5 @@ func TestMetricsCollectorAndHandler(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "ots_secrets_created")
 	assert.Contains(t, rec.Body.String(), "ots_secrets_stored 42")
+	assert.Contains(t, rec.Body.String(), "ots_audit_events_dropped_total 1")
 }

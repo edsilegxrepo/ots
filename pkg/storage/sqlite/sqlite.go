@@ -270,6 +270,9 @@ func (s *Storage) StorageBytes() (int64, error) {
 	return total, nil
 }
 
+// Type returns the canonical storage backend identifier.
+func (*Storage) Type() string { return "sqlite" }
+
 func (s *Storage) startExpirationTicker() {
 	ticker := time.NewTicker(sqliteCleanupInterval)
 	defer ticker.Stop()

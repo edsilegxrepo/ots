@@ -295,6 +295,9 @@ func (s *Storage) StorageBytes() (int64, error) {
 	return total, nil
 }
 
+// Type returns the canonical storage backend identifier.
+func (*Storage) Type() string { return "badger" }
+
 func (s *Storage) initCount() {
 	now := time.Now()
 	var count int64

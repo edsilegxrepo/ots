@@ -40,6 +40,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/edsilegxrepo/ots/pkg/audit"
 	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
@@ -63,19 +64,22 @@ const (
 )
 
 type serverConfig struct {
-	Customize      string `flag:"customize" default:"" description:"Customize-File to load"`
-	Listen         string `flag:"listen" default:":3000" description:"IP/Port to listen on"`
-	LogRequests    bool   `flag:"log-requests" default:"true" description:"Enable request logging"`
-	LogLevel       string `flag:"log-level" default:"info" description:"Set log level (debug, info, warning, error)"`
-	LogFilePath    string `flag:"log-file-path" default:"" description:"Path to file for appending log output (e.g. /var/log/ots.log)"`
-	LogFormat      string `flag:"log-format" default:"text" description:"Set log output format (text, json, ndjson)"`
-	SecretExpiry   int64  `flag:"secret-expiry" default:"86400" description:"Maximum expiry of the stored secrets in seconds"`
-	StorageType    string `flag:"storage-type" default:"mem" description:"Storage to use for putting secrets to"`
-	VersionAndExit bool   `flag:"version" default:"false" description:"Print version information and exit"`
-	EnableTLS      bool   `flag:"enable-tls" default:"false" description:"Enable HTTPS/TLS"`
-	CertFile       string `flag:"cert-file" default:"" description:"Path to the TLS certificate file"`
-	KeyFile        string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
-	IAMConfigFile  string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
+	Customize          string `flag:"customize" default:"" description:"Customize-File to load"`
+	Listen             string `flag:"listen" default:":3000" description:"IP/Port to listen on"`
+	LogRequests        bool   `flag:"log-requests" default:"true" description:"Enable request logging"`
+	LogLevel           string `flag:"log-level" default:"info" description:"Set log level (debug, info, warning, error)"`
+	LogFilePath        string `flag:"log-file-path" default:"" description:"Path to file for appending log output (e.g. /var/log/ots.log)"`
+	LogFormat          string `flag:"log-format" default:"text" description:"Set log output format (text, json, ndjson)"`
+	AuditLogPath       string `flag:"log" default:"" description:"Path to append-only NDJSON audit log file"`
+	AuditLogBufferSize int    `flag:"log-buffer-size" default:"10000" description:"Asynchronous audit event buffer capacity"`
+	AuditFailClosed    bool   `flag:"audit-fail-closed" default:"false" description:"Reject requests with 503 if audit log buffer is full or write fails"`
+	SecretExpiry       int64  `flag:"secret-expiry" default:"86400" description:"Maximum expiry of the stored secrets in seconds"`
+	StorageType        string `flag:"storage-type" default:"mem" description:"Storage to use for putting secrets to"`
+	VersionAndExit     bool   `flag:"version" default:"false" description:"Print version information and exit"`
+	EnableTLS          bool   `flag:"enable-tls" default:"false" description:"Enable HTTPS/TLS"`
+	CertFile           string `flag:"cert-file" default:"" description:"Path to the TLS certificate file"`
+	KeyFile            string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
+	IAMConfigFile      string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
 }
 
 // Server encapsulates runtime HTTP dependencies without relying on implicit package state inside handlers.
@@ -175,6 +179,9 @@ func parseFlags() error {
 	flagSet.StringVar(&cfg.LogLevel, "log-level", getEnvOrDefault("LOG_LEVEL", "info"), "Set log level")
 	flagSet.StringVar(&cfg.LogFilePath, "log-file-path", getEnvOrDefault("LOG_FILE_PATH", ""), "Path to file for appending log output")
 	flagSet.StringVar(&cfg.LogFormat, "log-format", getEnvOrDefault("LOG_FORMAT", "text"), "Set log output format")
+	flagSet.StringVar(&cfg.AuditLogPath, "log", getEnvOrDefault("OTS_AUDIT_LOG", ""), "Path to append-only NDJSON audit log file")
+	flagSet.IntVar(&cfg.AuditLogBufferSize, "log-buffer-size", int(getEnvOrDefaultInt64("OTS_LOG_BUFFER_SIZE", audit.DefaultBufferSize)), "Asynchronous audit event buffer capacity")
+	flagSet.BoolVar(&cfg.AuditFailClosed, "audit-fail-closed", getEnvOrDefaultBool("OTS_AUDIT_FAIL_CLOSED", false), "Reject requests if audit log buffer is full or write fails")
 	flagSet.Int64Var(&cfg.SecretExpiry, "secret-expiry", getEnvOrDefaultInt64("SECRET_EXPIRY", defaultSecretExpirySec), "Maximum expiry in seconds")
 	flagSet.StringVar(&cfg.StorageType, "storage-type", getEnvOrDefault("STORAGE_TYPE", "mem"), "Storage engine type")
 	flagSet.BoolVar(&cfg.VersionAndExit, "version", false, "Print version information and exit")
@@ -351,6 +358,31 @@ func startAndServe(logger *slog.Logger) int {
 
 	api := NewAPIWithLogger(store, collector, log)
 	defer func() { _ = api.Close() }()
+
+	if cfg.AuditLogPath != "" {
+		auditLog, auditErr := audit.New(audit.Config{
+			LogPath:    cfg.AuditLogPath,
+			BufferSize: cfg.AuditLogBufferSize,
+			FailClosed: cfg.AuditFailClosed,
+			Logger:     log,
+			OnDrop:     collector.CountAuditEventDropped,
+		})
+		if auditErr != nil {
+			log.Error("initializing NDJSON audit log", "path", cfg.AuditLogPath, "error", auditErr)
+			return ExitFileIOError
+		}
+		api.SetAuditLogger(auditLog)
+		defer func() {
+			if closeErr := auditLog.Close(); closeErr != nil {
+				log.Error("closing audit log cleanly", "error", closeErr)
+			}
+		}()
+		log.Info("Enterprise NDJSON audit logging enabled",
+			"path", cfg.AuditLogPath,
+			"buffer_size", auditLog.BufferSize(),
+			"fail_closed", cfg.AuditFailClosed,
+		)
+	}
 
 	hdl, exitCode, err := setupHTTPHandler(api)
 	if err != nil {
@@ -614,6 +646,9 @@ func (s *Server) handler() (http.Handler, int, error) {
 		authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, s.logger)
 		if err != nil {
 			return nil, ExitAuthError, fmt.Errorf("initializing IAM auth middleware: %w", err)
+		}
+		if s.api != nil && s.api.audit != nil {
+			authMW.WithAuditLogger(s.api.audit, getClientIP)
 		}
 		hdl = authMW.Handler(hdl)
 		ensureLogger(s.logger).Info("IAM Authentication middleware enabled",

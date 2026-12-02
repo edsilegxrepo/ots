@@ -47,6 +47,14 @@ LOG_REQUESTS="true"
 # Ensure systemd ReadWritePaths permits the parent directory when enabled.
 # LOG_FILE_PATH="/var/log/ots/ots.log"
 
+# --- Enterprise NDJSON Audit Logging ---
+# Optional path to append-only compliance NDJSON audit log file (disabled when empty)
+# OTS_AUDIT_LOG="/var/log/ots/audit.ndjson"
+# Asynchronous audit event channel capacity (default 10000)
+# OTS_LOG_BUFFER_SIZE="10000"
+# Reject create/read/burn/auth requests with 503 when audit queue is full or write fails
+# OTS_AUDIT_FAIL_CLOSED="false"
+
 # --- CLI (`ots-cli`) Environment Variables (for host/operator shells) ---
 # Default OTS server base URL used by `ots-cli create` and `ots-cli info`
 # OTS_INSTANCE="https://ots.example.com/"

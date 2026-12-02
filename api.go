@@ -32,6 +32,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/edsilegxrepo/ots/pkg/audit"
+	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
@@ -44,13 +46,15 @@ const (
 	errorReasonSecretSize     = "secret_size"
 	errorReasonStorageError   = "storage_error"
 
-	defaultMaxSecretBytes int64 = 64 * 1024 * 1024
-	envelopeOverheadBytes int64 = 1 << 20 // 1 MiB for JSON/form keys & framing
-	maxExpirySeconds            = int64(1<<63-1) / int64(time.Second)
+	defaultMaxSecretBytes int64   = 64 * 1024 * 1024
+	envelopeOverheadBytes int64   = 1 << 20 // 1 MiB for JSON/form keys & framing
+	maxExpirySeconds              = int64(1<<63-1) / int64(time.Second)
+	microsPerMillis       float64 = 1000.0
 )
 
 // APIServer encapsulates storage backends, rate limiting engines, atomic storage tracking, and Prometheus metrics.
 type APIServer struct {
+	audit        *audit.Logger
 	byteSyncMu   sync.RWMutex
 	collector    *metrics.Collector
 	logger       *slog.Logger
@@ -122,6 +126,22 @@ func (a *APIServer) Register(r *http.ServeMux) {
 	r.HandleFunc("/healthz", a.handleHealthz)
 }
 
+// SetAuditLogger attaches an optional async NDJSON audit logger to the API server.
+func (a *APIServer) SetAuditLogger(l *audit.Logger) {
+	a.audit = l
+}
+
+func (a *APIServer) checkAuditReady(res http.ResponseWriter) bool {
+	if a.audit == nil {
+		return true
+	}
+	if err := a.audit.EnsureAvailable(); err != nil {
+		a.errorResponse(res, http.StatusServiceUnavailable, err, "audit pipeline unavailable (fail-closed)")
+		return false
+	}
+	return true
+}
+
 func (a *APIServer) checkStorageReady() error {
 	if pc, ok := a.store.(storage.PingChecker); ok {
 		if err := pc.Ping(); err != nil {
@@ -129,6 +149,28 @@ func (a *APIServer) checkStorageReady() error {
 		}
 	}
 	return nil
+}
+
+func (a *APIServer) completeCreate(res http.ResponseWriter, r *http.Request, id string, payloadSize, expiry int64, requestedReads int, accessType string, start time.Time) {
+	var expiresAt *time.Time
+	if expiry > 0 {
+		t := time.Now().UTC().Add(time.Duration(expiry) * time.Second)
+		expiresAt = &t
+	}
+
+	reads := requestedReads
+	if !a.emitSecretAudit(res, r, audit.EventSecretCreated, id, payloadSize, expiry, &reads, accessType, http.StatusCreated, start) {
+		a.rollbackCreatedSecret(id, payloadSize)
+		return
+	}
+
+	a.collector.CountSecretCreated()
+	a.jsonResponse(res, http.StatusCreated, apiResponse{
+		ExpiresAt:      expiresAt,
+		ReadsRemaining: requestedReads,
+		Success:        true,
+		SecretID:       id,
+	})
 }
 
 func (a *APIServer) decodeCreatePayload(res http.ResponseWriter, r *http.Request) (secret string, requestedReads int, ok bool) {
@@ -180,6 +222,66 @@ func (a *APIServer) decodeCreatePayload(res http.ResponseWriter, r *http.Request
 	return secret, requestedReads, true
 }
 
+func (a *APIServer) emitSecretAudit(
+	res http.ResponseWriter,
+	r *http.Request,
+	evType string,
+	secretID string,
+	payloadSize int64,
+	expirySec int64,
+	readsRemaining *int,
+	accessType string,
+	statusCode int,
+	start time.Time,
+) bool {
+	if a.audit == nil {
+		return true
+	}
+	actor := audit.Actor{
+		IP:           getClientIP(r),
+		User:         "anonymous",
+		AuthProvider: "anonymous",
+		UserAgent:    r.UserAgent(),
+	}
+	if identity := auth.GetUserIdentity(r); identity != nil {
+		actor.User = identity.Username
+		if identity.Groups != nil {
+			actor.Groups = identity.Groups
+		}
+		if identity.Provider != "" {
+			actor.AuthProvider = identity.Provider
+		}
+	}
+	backend := ""
+	if a.store != nil {
+		backend = a.store.Type()
+	}
+	err := a.audit.Emit(audit.Event{
+		EventType: evType,
+		Actor:     actor,
+		Resource: audit.Resource{
+			SecretIDPrefix:   audit.PrefixSecretID(secretID),
+			RedisKeyHash:     audit.HashResourceID(secretID),
+			StorageBackend:   backend,
+			PayloadSizeBytes: payloadSize,
+			ExpirySeconds:    expirySec,
+			ReadsRemaining:   readsRemaining,
+		},
+		Access: audit.Access{
+			Type:       accessType,
+			HTTPMethod: r.Method,
+			Path:       audit.SanitizeAuditPath(r.URL.Path),
+			StatusCode: statusCode,
+			DurationMS: float64(time.Since(start).Microseconds()) / microsPerMillis,
+		},
+	})
+	if err != nil && res != nil {
+		a.errorResponse(res, http.StatusServiceUnavailable, err, "audit event emission failed (fail-closed)")
+		return false
+	}
+	return err == nil
+}
+
 func (a *APIServer) enforceRateLimit(res http.ResponseWriter, r *http.Request) bool {
 	clientIP := getClientIP(r)
 	if !a.rateLimiter.Allow(clientIP) {
@@ -206,9 +308,13 @@ func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error
 
 // handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
 func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	id := r.PathValue("id")
 	if id == "" {
 		a.errorResponse(res, http.StatusBadRequest, errors.New("id missing"), "")
+		return
+	}
+	if !a.checkAuditReady(res) {
 		return
 	}
 
@@ -217,12 +323,17 @@ func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		a.byteSyncMu.RUnlock()
 		if errors.Is(err, storage.ErrSecretNotFound) {
+			zero := 0
+			if !a.emitSecretAudit(res, r, audit.EventSecretBurned, id, 0, 0, &zero, "burn", http.StatusOK, start) {
+				return
+			}
 			a.jsonResponse(res, http.StatusOK, apiResponse{
 				ReadsRemaining: 0,
 				Success:        true,
 			})
 			return
 		}
+		_ = a.emitSecretAudit(nil, r, audit.EventSecretBurnFailed, id, 0, 0, nil, "burn", http.StatusInternalServerError, start)
 		a.errorResponse(res, http.StatusInternalServerError, err, "purging secret")
 		return
 	}
@@ -232,6 +343,10 @@ func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 	}
 	a.byteSyncMu.RUnlock()
 
+	zero := 0
+	if !a.emitSecretAudit(res, r, audit.EventSecretBurned, id, int64(len(payloadBytes)), 0, &zero, "burn", http.StatusOK, start) {
+		return
+	}
 	a.jsonResponse(res, http.StatusOK, apiResponse{
 		ReadsRemaining: 0,
 		Success:        true,
@@ -241,7 +356,8 @@ func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 // handleCreate processes incoming secret creation requests (JSON or form-urlencoded), enforcing rate limits,
 // storage caps, maximum secret payload boundaries, and expiration lifetimes.
 func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
-	if !a.enforceRateLimit(res, r) {
+	start := time.Now()
+	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
 		return
 	}
 
@@ -280,42 +396,17 @@ func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var expiresAt *time.Time
-	if expiry > 0 {
-		t := time.Now().UTC().Add(time.Duration(expiry) * time.Second)
-		expiresAt = &t
-	}
-
-	a.collector.CountSecretCreated()
-	a.jsonResponse(res, http.StatusCreated, apiResponse{
-		ExpiresAt:      expiresAt,
-		ReadsRemaining: requestedReads,
-		Success:        true,
-		SecretID:       id,
-	})
+	a.completeCreate(res, r, id, int64(len(payloadBytes)), expiry, requestedReads, "create", start)
 }
 
 // handleCreateRaw processes raw binary payload submissions (application/octet-stream) directly into storage.
 func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
-	if !a.enforceRateLimit(res, r) {
+	start := time.Now()
+	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
 		return
 	}
 
-	requestedReads := 1
-	if rawReads := r.URL.Query().Get("reads"); rawReads != "" {
-		readsVal, err := strconv.Atoi(rawReads)
-		if err != nil || readsVal < 1 {
-			a.collector.CountSecretCreateError("invalid_reads")
-			a.errorResponse(res, http.StatusBadRequest, errors.New("invalid requested reads count"), "")
-			return
-		}
-		requestedReads = readsVal
-	}
-	if !a.validateRequestedReads(res, requestedReads) {
-		return
-	}
-
-	expiry, ok := a.parseValidatedExpiry(res, r)
+	requestedReads, expiry, ok := a.parseCreateRawParams(res, r)
 	if !ok {
 		return
 	}
@@ -345,30 +436,21 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 
 	id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, requestedReads)
 	if err != nil {
-		if errors.Is(err, errStorageLimitReached) {
-			a.collector.CountSecretCreateError(errorReasonSecretSize)
-			a.errorResponse(res, http.StatusInsufficientStorage, err, "storage limit reached")
-			return
-		}
-		a.collector.CountSecretCreateError(errorReasonStorageError)
-		a.errorResponse(res, http.StatusInternalServerError, err, "creating raw secret")
+		a.handleCreateStorageError(res, err, "creating raw secret")
 		return
 	}
 
-	var expiresAt *time.Time
-	if expiry > 0 {
-		t := time.Now().UTC().Add(time.Duration(expiry) * time.Second)
-		expiresAt = &t
+	a.completeCreate(res, r, id, int64(len(payloadBytes)), expiry, requestedReads, "create_raw", start)
+}
+
+func (a *APIServer) handleCreateStorageError(res http.ResponseWriter, err error, desc string) {
+	if errors.Is(err, errStorageLimitReached) {
+		a.collector.CountSecretCreateError(errorReasonSecretSize)
+		a.errorResponse(res, http.StatusInsufficientStorage, err, "storage limit reached")
+		return
 	}
-
-	a.collector.CountSecretCreated()
-
-	a.jsonResponse(res, http.StatusCreated, apiResponse{
-		ExpiresAt:      expiresAt,
-		ReadsRemaining: requestedReads,
-		Success:        true,
-		SecretID:       id,
-	})
+	a.collector.CountSecretCreateError(errorReasonStorageError)
+	a.errorResponse(res, http.StatusInternalServerError, err, desc)
 }
 
 func (a *APIServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -389,9 +471,13 @@ func (a *APIServer) handleIsWritable(w http.ResponseWriter, _ *http.Request) {
 
 // handleRead retrieves and atomically destroys a stored secret by secret ID (one-time read).
 func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	id := r.PathValue("id")
 	if id == "" {
 		a.errorResponse(res, http.StatusBadRequest, errors.New("id missing"), "")
+		return
+	}
+	if !a.checkAuditReady(res) {
 		return
 	}
 
@@ -406,6 +492,7 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 		} else {
 			a.collector.CountSecretReadError(errorReasonStorageError)
 		}
+		_ = a.emitSecretAudit(nil, r, audit.EventSecretBurnFailed, id, 0, 0, nil, "read_attempt", status, start)
 		a.errorResponse(res, status, err, "reading & destroying secret")
 		return
 	}
@@ -416,6 +503,10 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	a.byteSyncMu.RUnlock()
 
 	a.collector.CountSecretRead()
+	reads := readsRemaining
+	if !a.emitSecretAudit(res, r, audit.EventSecretAccessed, id, int64(len(payloadBytes)), 0, &reads, "read_and_burn", http.StatusOK, start) {
+		return
+	}
 
 	// Allow loss-free binary retrieval via Accept: application/octet-stream, and encode non-UTF-8
 	// binary blobs safely via Base64 in JSON responses to prevent \uFFFD replacement corruption.
@@ -464,6 +555,27 @@ func (a *APIServer) jsonResponse(res http.ResponseWriter, status int, response a
 	if _, err := buf.WriteTo(res); err != nil {
 		ensureLogger(a.logger).Error("writing JSON response", "error", err)
 	}
+}
+
+func (a *APIServer) parseCreateRawParams(res http.ResponseWriter, r *http.Request) (requestedReads int, expiry int64, ok bool) {
+	requestedReads = 1
+	if rawReads := r.URL.Query().Get("reads"); rawReads != "" {
+		readsVal, err := strconv.Atoi(rawReads)
+		if err != nil || readsVal < 1 {
+			a.collector.CountSecretCreateError("invalid_reads")
+			a.errorResponse(res, http.StatusBadRequest, errors.New("invalid requested reads count"), "")
+			return 0, 0, false
+		}
+		requestedReads = readsVal
+	}
+	if !a.validateRequestedReads(res, requestedReads) {
+		return 0, 0, false
+	}
+	expiry, ok = a.parseValidatedExpiry(res, r)
+	if !ok {
+		return 0, 0, false
+	}
+	return requestedReads, expiry, true
 }
 
 // parseExpiryOverride evaluates optional custom secret expiry request query parameters against server limits.
@@ -584,6 +696,17 @@ func (a *APIServer) reserveStorage(n int64) bool {
 			return true
 		}
 	}
+}
+
+// rollbackCreatedSecret removes a freshly stored secret and releases reserved bytes when mandatory auditing fails.
+func (a *APIServer) rollbackCreatedSecret(id string, payloadSize int64) {
+	a.byteSyncMu.RLock()
+	defer a.byteSyncMu.RUnlock()
+
+	if _, err := a.store.Purge(id); err != nil {
+		ensureLogger(a.logger).Error("rolling back created secret after audit failure", "secret_id_prefix", audit.PrefixSecretID(id), "error", err)
+	}
+	a.releaseStorage(payloadSize)
 }
 
 func (a *APIServer) validateCreateConstraints(res http.ResponseWriter, secret string, requestedReads int) bool {

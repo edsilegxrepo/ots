@@ -16,6 +16,7 @@ const (
 	metricSecretsCreateErrors = "secrets_create_errors"
 	metricsSecretsReadErrors  = "secrets_read_errors"
 	metricsSecretsStored      = "secrets_stored"
+	metricAuditEventsDropped  = "audit_events_dropped_total"
 
 	labelReason = "reason"
 
@@ -33,6 +34,7 @@ type (
 		secretsCreateErrors *prometheus.CounterVec
 		secretsReadErrors   *prometheus.CounterVec
 		secretsStored       prometheus.Gauge
+		auditEventsDropped  prometheus.Counter
 	}
 )
 
@@ -85,6 +87,19 @@ func NewWithRegistry(reg *prometheus.Registry) *Collector {
 			Name:      metricsSecretsStored,
 			Help:      "number of secrets currently held in the backend store",
 		}),
+
+		auditEventsDropped: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      metricAuditEventsDropped,
+			Help:      "number of audit events dropped due to full async queue or write errors",
+		}),
+	}
+}
+
+// CountAuditEventDropped records that an asynchronous audit event was dropped.
+func (c *Collector) CountAuditEventDropped() {
+	if c != nil && c.auditEventsDropped != nil {
+		c.auditEventsDropped.Inc()
 	}
 }
 

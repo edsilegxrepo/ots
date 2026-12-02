@@ -140,6 +140,9 @@ func (s *storageMem) StorageBytes() (int64, error) {
 	return total, nil
 }
 
+// Type returns the canonical storage backend identifier.
+func (*storageMem) Type() string { return "memory" }
+
 func (s *storageMem) pruneStore() {
 	s.Lock()
 	defer s.Unlock()

@@ -3,6 +3,17 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.8] - 2026-11-26
+
+### Added
+- **Non-Blocking Enterprise NDJSON Audit Pipeline (`pkg/audit/`, `main.go`, `api.go`, `pkg/auth/middleware.go`, `pkg/metrics/`, `pkg/storage/`):**
+  - Implemented buffered asynchronous NDJSON audit logging in `pkg/audit` (`New`, `NewWithWriter`, `BufferSize`, `Emit`, `EnsureAvailable`, `FailClosed`, `Close`) with `DefaultBufferSize = 10000`, graceful shutdown queue drain + sync, empty `"groups":[]` JSON serialization via `Actor.MarshalJSON`, SHA-256 secret correlation (`HashResourceID` + `PrefixSecretID`), and sanitized API paths (`SanitizeAuditPath`) without ever logging plaintext secrets, raw secret IDs, or encryption keys.
+  - Added `--log` (`OTS_AUDIT_LOG`), `--log-buffer-size` (`OTS_LOG_BUFFER_SIZE`), and `--audit-fail-closed` (`OTS_AUDIT_FAIL_CLOSED`) configuration in `main.go`, documented them in `tools/ots.sysconfig` and `docs/AUDIT.md`, and marked Phase 7 complete in `docs/REVIEW.md`.
+  - Added `Storage.Type() string` across all five storage backends (`memory`, `sqlite`, `badger`, `redis`, `memcached`), wired IAM audit events (`auth_success`, `auth_failure`, `authz_denied`) and pre-flight `503` checks in `pkg/auth/middleware.go` (`WithAuditLogger`), wired secret lifecycle events (`secret_created`, `secret_accessed`, `secret_burned`, `secret_burn_failed`) and atomic create rollback (`completeCreate` / `rollbackCreatedSecret`) in `api.go`, and added the `ots_audit_events_dropped_total` metric in `pkg/metrics/`.
+  - Added unit tests ([audit_test.go](pkg/audit/audit_test.go), [metrics_test.go](pkg/metrics/metrics_test.go)) and E2E suites ([production_e2e_test.go](production_e2e_test.go): `TestPhase7AuditPipelineE2E`, `TestPhase7FailClosedHTTPAndRollbackE2E`, `TestPhase7AuditBinaryFlagsAndGracefulDrainE2E`) verified with `golangci-lint` (`0 issues` across all 6 Go modules) and `go test -race -count=1 ./...`.
+
+---
+
 ## [v1.50.7] - 2026-11-25
 
 ### Changed

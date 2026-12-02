@@ -37,14 +37,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/edsilegxrepo/ots/pkg/audit"
 	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/client"
+	"github.com/edsilegxrepo/ots/pkg/metrics"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 	"github.com/edsilegxrepo/ots/pkg/storage/factory"
 	"github.com/edsilegxrepo/ots/pkg/storage/memory"
 )
 
 type (
+	auditRaceStore struct {
+		storage.Storage
+		onCreated func()
+	}
+
 	basicAuthClient struct {
 		username string
 		password string
@@ -70,6 +77,17 @@ type (
 		items  map[string]loopbackMemcachedItem
 	}
 )
+
+func (s *auditRaceStore) Create(payload []byte, expireIn time.Duration, reads int) (string, error) {
+	id, err := s.Storage.Create(payload, expireIn, reads)
+	if err != nil {
+		return "", fmt.Errorf("delegating test create: %w", err)
+	}
+	if s.onCreated != nil {
+		s.onCreated()
+	}
+	return id, nil
+}
 
 func (b *basicAuthClient) Do(req *http.Request) (*http.Response, error) {
 	req.SetBasicAuth(b.username, b.password)
@@ -1171,4 +1189,386 @@ policy:
 	}, strings.NewReader(`{"secret":"spoof"}`))
 	_ = respSpoof.Body.Close()
 	assert.Equal(t, http.StatusUnauthorized, respSpoof.StatusCode)
+}
+
+func TestPhase7AuditPipelineE2E(t *testing.T) {
+	tmpDir := t.TempDir()
+	auditPath := filepath.Join(tmpDir, "audit.ndjson")
+	usersFile := filepath.Join(tmpDir, "users.yaml")
+	iamFile := filepath.Join(tmpDir, "iam.yaml")
+
+	aliceHash, err := auth.HashPassword("ValidPass123!")
+	require.NoError(t, err)
+	guestHash, err := auth.HashPassword("ValidPass123!")
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(usersFile, []byte(fmt.Sprintf(`users:
+  - username: alice
+    provider: local
+    groups: ["OTS-Creators"]
+    hash: %q
+  - username: guest_u
+    provider: local
+    groups: ["Guests"]
+    hash: %q
+`, aliceHash, guestHash)), 0o600))
+
+	require.NoError(t, os.WriteFile(iamFile, []byte(fmt.Sprintf(`enabled: true
+connector: "local"
+usersFilePath: %q
+protectedEndpoints: ["/api/create", "/api/create/raw", "/api/burn"]
+policy:
+  defaultPolicy: "deny"
+  allowedGroups: ["OTS-Creators"]
+`, usersFile)), 0o600))
+
+	prevIAM := cfg.IAMConfigFile
+	prevListen := cfg.Listen
+	cfg.IAMConfigFile = iamFile
+	cfg.Listen = "127.0.0.1:0"
+	defer func() {
+		cfg.IAMConfigFile = prevIAM
+		cfg.Listen = prevListen
+	}()
+
+	cust.MetricsAllowedSubnets = []string{"127.0.0.1/32"}
+	cust.ApplyFixes()
+
+	store := memory.New()
+	defer func() { _ = store.(io.Closer).Close() }()
+	collector := metrics.New()
+	auditLog, err := audit.New(audit.Config{
+		LogPath:    auditPath,
+		BufferSize: 128,
+		OnDrop:     collector.CountAuditEventDropped,
+	})
+	require.NoError(t, err)
+
+	api := NewAPI(store, collector)
+	api.SetAuditLogger(auditLog)
+	defer func() { _ = api.Close() }()
+
+	hdl, exitCode, err := setupHTTPHandler(api)
+	require.NoError(t, err)
+	require.Equal(t, ExitSuccess, exitCode)
+
+	srv := httptest.NewServer(hdl)
+	defer srv.Close()
+
+	verifyPhase7AuditLifecycle(t, srv.URL, collector, auditLog, auditPath)
+}
+
+func verifyPhase7AuditLifecycle(t *testing.T, baseURL string, collector *metrics.Collector, auditLog *audit.Logger, auditPath string) {
+	t.Helper()
+
+	// 1. 401 auth_failure
+	r401 := mustDoRequest(t, http.MethodPost, baseURL+"/api/create", map[string]string{"Content-Type": "application/json"}, strings.NewReader(`{"secret":"s"}`))
+	_ = r401.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, r401.StatusCode)
+
+	// 2. 403 authz_denied
+	req403, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/create", strings.NewReader(`{"secret":"s"}`))
+	require.NoError(t, err)
+	req403.Header.Set("Content-Type", "application/json")
+	req403.SetBasicAuth("guest_u", "ValidPass123!")
+	r403, err := http.DefaultClient.Do(req403)
+	require.NoError(t, err)
+	_ = r403.Body.Close()
+	assert.Equal(t, http.StatusForbidden, r403.StatusCode)
+
+	// 3. 201 auth_success + secret_created
+	reqCreate, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/create/raw", bytes.NewReader([]byte("phase7-secret-blob")))
+	require.NoError(t, err)
+	reqCreate.Header.Set("Content-Type", "application/octet-stream")
+	reqCreate.SetBasicAuth("alice", "ValidPass123!")
+	rCreate, err := http.DefaultClient.Do(reqCreate)
+	require.NoError(t, err)
+	var created apiResponse
+	require.NoError(t, json.NewDecoder(rCreate.Body).Decode(&created))
+	_ = rCreate.Body.Close()
+	require.Equal(t, http.StatusCreated, rCreate.StatusCode)
+	require.NotEmpty(t, created.SecretID)
+
+	// 4. 200 secret_accessed
+	rRead := mustDoRequest(t, http.MethodGet, baseURL+"/api/get/"+created.SecretID, map[string]string{"Accept": "application/octet-stream"}, nil)
+	_ = rRead.Body.Close()
+	assert.Equal(t, http.StatusOK, rRead.StatusCode)
+
+	// 5. 404 secret_burn_failed
+	rMiss := mustDoRequest(t, http.MethodGet, baseURL+"/api/get/"+created.SecretID, nil, nil)
+	_ = rMiss.Body.Close()
+	assert.Equal(t, http.StatusNotFound, rMiss.StatusCode)
+
+	// 6. 200 secret_burned
+	reqBurn, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/burn/"+created.SecretID, nil)
+	require.NoError(t, err)
+	reqBurn.SetBasicAuth("alice", "ValidPass123!")
+	rBurn, err := http.DefaultClient.Do(reqBurn)
+	require.NoError(t, err)
+	_ = rBurn.Body.Close()
+	assert.Equal(t, http.StatusOK, rBurn.StatusCode)
+
+	// Drain & verify NDJSON compliance output
+	require.NoError(t, auditLog.Close())
+	rawAudit, err := os.ReadFile(auditPath) //#nosec:G304 // Test path under t.TempDir()
+	require.NoError(t, err)
+	auditStr := string(rawAudit)
+	assert.NotContains(t, auditStr, created.SecretID, "raw secret_id must never appear in NDJSON audit log")
+	assert.Contains(t, auditStr, audit.HashResourceID(created.SecretID))
+	for _, evType := range []string{
+		audit.EventAuthFailure,
+		audit.EventAuthzDenied,
+		audit.EventAuthSuccess,
+		audit.EventSecretCreated,
+		audit.EventSecretAccessed,
+		audit.EventSecretBurnFailed,
+		audit.EventSecretBurned,
+	} {
+		assert.Contains(t, auditStr, `"event_type":"`+evType+`"`)
+	}
+	assert.Contains(t, auditStr, `"storage_backend":"memory"`)
+
+	// Verify ots_audit_events_dropped_total metric increments on drop
+	collector.CountAuditEventDropped()
+	mResp := mustDoRequest(t, http.MethodGet, baseURL+"/metrics", nil, nil)
+	mBody, err := io.ReadAll(mResp.Body)
+	require.NoError(t, err)
+	_ = mResp.Body.Close()
+	assert.Equal(t, http.StatusOK, mResp.StatusCode)
+	assert.Contains(t, string(mBody), "ots_audit_events_dropped_total 1")
+}
+
+// TestPhase7FailClosedHTTPAndRollbackE2E verifies HTTP 503 enforcement when mandatory auditing fails or fills,
+// including storage rollback on create/create_raw and AuthMiddleware fail-closed rejection.
+func TestPhase7FailClosedHTTPAndRollbackE2E(t *testing.T) {
+	prevMaxTotal := cust.MaxAttachmentSizeTotal
+	prevSubnets := cust.MetricsAllowedSubnets
+	cust.MaxAttachmentSizeTotal = 4096
+	cust.MetricsAllowedSubnets = []string{"127.0.0.1/32"}
+	cust.ApplyFixes()
+	defer func() {
+		cust.MaxAttachmentSizeTotal = prevMaxTotal
+		cust.MetricsAllowedSubnets = prevSubnets
+		cust.ApplyFixes()
+	}()
+
+	collector := metrics.New()
+	baseStore := memory.New()
+	defer func() { _ = baseStore.(io.Closer).Close() }()
+	store := &auditRaceStore{Storage: baseStore}
+
+	rPipe, wPipe := io.Pipe()
+	auditLog, err := audit.NewWithWriter(wPipe, audit.Config{
+		BufferSize: 1,
+		FailClosed: true,
+		OnDrop:     collector.CountAuditEventDropped,
+	})
+	require.NoError(t, err)
+
+	api := NewAPI(store, collector)
+	api.SetAuditLogger(auditLog)
+	defer func() { _ = api.Close() }()
+	mux := http.NewServeMux()
+	api.MountAPI(mux)
+	mux.Handle("GET /metrics", collector.Handler())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	verifyPhase7CreateRollback(t, srv.URL, store, api, auditLog, rPipe)
+
+	// 3. Broken writer triggers AuthMiddleware 503 Service Unavailable before auth challenge.
+	verifyPhase7AuthMiddlewareFailClosed(t, store, collector)
+}
+
+func verifyPhase7CreateRollback(t *testing.T, baseURL string, store *auditRaceStore, api *APIServer, auditLog *audit.Logger, rPipe *io.PipeReader) {
+	t.Helper()
+
+	drainDone := make(chan struct{})
+	drainOnce := func() {
+		go func() {
+			defer close(drainDone)
+			_, _ = io.Copy(io.Discard, rPipe)
+		}()
+	}
+
+	// Stall drainLoop inside wPipe.Write on event #1 while leaving queue slot (0/1) open for pre-flight checkAuditReady.
+	require.NoError(t, auditLog.Emit(audit.Event{EventType: audit.EventSecretBurned}))
+	_, readErr := rPipe.Read(make([]byte, 1))
+	require.NoError(t, readErr)
+
+	// Fill capacity-1 channel DURING store.Create to force post-create emitSecretAudit failure + rollback.
+	store.onCreated = func() {
+		_ = auditLog.Emit(audit.Event{EventType: audit.EventSecretBurned})
+	}
+
+	// 1. JSON /api/create passes checkAuditReady, stores secret, then hits full buffer at emitSecretAudit -> 503 + rollback + drop metric.
+	respCreate := mustDoRequest(t, http.MethodPost, baseURL+"/api/create", map[string]string{"Content-Type": "application/json"}, strings.NewReader(`{"secret":"must-rollback-json"}`))
+	_ = respCreate.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, respCreate.StatusCode)
+
+	count, err := store.Count()
+	require.NoError(t, err)
+	assert.Zero(t, count, "secret must be purged when fail-closed audit emit fails")
+	assert.Zero(t, api.storageBytes.Load(), "reserved storage bytes must be released on audit rollback")
+
+	// 2. Raw /api/create/raw now sees a full buffer at pre-flight checkAuditReady -> fast-fails 503 without creating.
+	store.onCreated = nil
+	respRaw := mustDoRequest(t, http.MethodPost, baseURL+"/api/create/raw", map[string]string{"Content-Type": "application/octet-stream"}, strings.NewReader("must-rollback-raw"))
+	_ = respRaw.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, respRaw.StatusCode)
+
+	count, err = store.Count()
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	assert.Zero(t, api.storageBytes.Load())
+
+	mResp := mustDoRequest(t, http.MethodGet, baseURL+"/metrics", nil, nil)
+	mBody, err := io.ReadAll(mResp.Body)
+	require.NoError(t, err)
+	_ = mResp.Body.Close()
+	assert.Equal(t, http.StatusOK, mResp.StatusCode)
+	assert.Contains(t, string(mBody), "ots_audit_events_dropped_total 1")
+	assert.Contains(t, string(mBody), "ots_secrets_created 0")
+
+	drainOnce()
+	require.NoError(t, auditLog.Close())
+	_ = rPipe.Close()
+	<-drainDone
+}
+
+func verifyPhase7AuthMiddlewareFailClosed(t *testing.T, store storage.Storage, collector *metrics.Collector) {
+	t.Helper()
+
+	prevIAM := cfg.IAMConfigFile
+	prevListen := cfg.Listen
+	cfg.IAMConfigFile = writeRegressionLocalIAMConfig(t, t.TempDir())
+	cfg.Listen = "127.0.0.1:0"
+	defer func() {
+		cfg.IAMConfigFile = prevIAM
+		cfg.Listen = prevListen
+	}()
+
+	rPipe, wPipe := io.Pipe()
+	require.NoError(t, rPipe.Close()) // Force immediate write failure on first drainLoop Write.
+	auditLog, err := audit.NewWithWriter(wPipe, audit.Config{
+		BufferSize: 4,
+		FailClosed: true,
+		OnDrop:     collector.CountAuditEventDropped,
+	})
+	require.NoError(t, err)
+	defer func() { _ = auditLog.Close() }()
+
+	require.NoError(t, auditLog.Emit(audit.Event{EventType: audit.EventSecretBurned}))
+	require.Eventually(t, func() bool {
+		return auditLog.EnsureAvailable() != nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	api := NewAPI(store, collector)
+	api.SetAuditLogger(auditLog)
+	defer func() { _ = api.Close() }()
+	hdl, exitCode, err := setupHTTPHandler(api)
+	require.NoError(t, err)
+	require.Equal(t, ExitSuccess, exitCode)
+
+	srv := httptest.NewServer(hdl)
+	defer srv.Close()
+
+	resp := mustDoRequest(t, http.MethodPost, srv.URL+"/api/create", map[string]string{"Content-Type": "application/json"}, strings.NewReader(`{"secret":"blocked"}`))
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+}
+
+// TestPhase7AuditBinaryFlagsAndGracefulDrainE2E compiles the real ots binary and verifies
+// --log, --log-buffer-size, and --audit-fail-closed CLI wiring plus NDJSON output end-to-end.
+func TestPhase7AuditBinaryFlagsAndGracefulDrainE2E(t *testing.T) {
+	tmpDir := t.TempDir()
+	binName := "ots-test-bin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(tmpDir, binName)
+
+	buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", binPath, ".") //#nosec:G204 // Controlled build into t.TempDir()
+	buildOut, buildErr := buildCmd.CombinedOutput()
+	require.NoError(t, buildErr, "go build failed: %s", string(buildOut))
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	listenAddr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	auditPath := filepath.Join(tmpDir, "cli-audit.ndjson")
+	serverLogPath := filepath.Join(tmpDir, "ots-server.log")
+	serverLogFile, err := os.Create(serverLogPath) //#nosec:G304 // Test path under t.TempDir()
+	require.NoError(t, err)
+	defer func() { _ = serverLogFile.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binPath, //#nosec:G204 // Controlled compiled test binary
+		"--listen", listenAddr,
+		"--storage-type", "mem",
+		"--log", auditPath,
+		"--log-buffer-size", "0",
+		"--audit-fail-closed",
+	)
+	cmd.Stdout = serverLogFile
+	cmd.Stderr = serverLogFile
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		if cmd.Process != nil && cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+
+	baseURL := "http://" + listenAddr
+	require.Eventually(t, func() bool {
+		req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/healthz", nil)
+		if reqErr != nil {
+			return false
+		}
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 10*time.Second, 50*time.Millisecond, "ots binary did not become healthy on %s", baseURL)
+
+	cResp := mustDoRequest(t, http.MethodPost, baseURL+"/api/create", map[string]string{"Content-Type": "application/json"}, strings.NewReader(`{"secret":"cli-flag-secret"}`))
+	var created apiResponse
+	require.NoError(t, json.NewDecoder(cResp.Body).Decode(&created))
+	_ = cResp.Body.Close()
+	require.Equal(t, http.StatusCreated, cResp.StatusCode)
+	require.NotEmpty(t, created.SecretID)
+
+	gResp := mustDoRequest(t, http.MethodGet, baseURL+"/api/get/"+created.SecretID, nil, nil)
+	_ = gResp.Body.Close()
+	assert.Equal(t, http.StatusOK, gResp.StatusCode)
+
+	require.Eventually(t, func() bool {
+		raw, readErr := os.ReadFile(auditPath) //#nosec:G304 // Test path under t.TempDir()
+		if readErr != nil {
+			return false
+		}
+		s := string(raw)
+		return strings.Contains(s, `"event_type":"secret_created"`) && strings.Contains(s, `"event_type":"secret_accessed"`)
+	}, 5*time.Second, 25*time.Millisecond, "expected CLI NDJSON events were not flushed")
+
+	if runtime.GOOS != "windows" {
+		require.NoError(t, cmd.Process.Signal(os.Interrupt))
+		require.NoError(t, cmd.Wait())
+	} else {
+		require.NoError(t, cmd.Process.Kill())
+		_ = cmd.Wait()
+	}
+	require.NoError(t, serverLogFile.Close())
+
+	serverLog, err := os.ReadFile(serverLogPath) //#nosec:G304 // Test path under t.TempDir()
+	require.NoError(t, err)
+	assert.Contains(t, string(serverLog), "buffer_size=10000")
+	assert.Contains(t, string(serverLog), "fail_closed=true")
 }

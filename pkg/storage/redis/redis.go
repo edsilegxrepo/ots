@@ -196,6 +196,9 @@ func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
 	return rawSecret, int(readsRem), nil
 }
 
+// Type returns the canonical storage backend identifier.
+func (storageRedis) Type() string { return "redis" }
+
 func (storageRedis) redisKey(id string) string {
 	prefix := redisDefaultPrefix
 	if prfx := os.Getenv("REDIS_KEY"); prfx != "" {
