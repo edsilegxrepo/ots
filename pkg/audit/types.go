@@ -121,7 +121,8 @@ func SanitizeAuditPath(path string) string {
 		return "/api/get/{id}"
 	case strings.HasPrefix(path, "/api/burn/"), strings.HasPrefix(path, "/burn/"):
 		return "/api/burn/{id}"
-	case path == "/create", path == "/create/raw", path == "/isWritable", path == "/settings", path == "/healthz":
+	case path == "/create", path == "/create/raw", path == "/isWritable", path == "/settings", path == "/healthz",
+		path == "/auth/login", path == "/auth/logout", path == "/auth/me":
 		return "/api" + path
 	default:
 		return path

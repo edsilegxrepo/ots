@@ -118,12 +118,52 @@
             <i class="fas fa-moon" />
           </label>
         </form>
+        <div
+          v-if="authState.authRequired"
+          class="d-flex align-items-center gap-2 ms-lg-2 mt-2 mt-lg-0"
+        >
+          <template v-if="authState.authenticated && authState.user">
+            <span
+              id="otsUserBadge"
+              class="badge bg-secondary-subtle text-secondary-emphasis border border-secondary-subtle d-flex align-items-center gap-1 py-1 px-2"
+            >
+              <i class="fas fa-user-check" />
+              <span>{{ authState.user.username }}</span>
+              <span
+                v-for="grp in authState.user.groups.slice(0, 2)"
+                :key="grp"
+                class="badge bg-primary-subtle text-primary-emphasis ms-1"
+              >
+                {{ grp }}
+              </span>
+            </span>
+            <button
+              v-if="authState.authProvider === 'local'"
+              id="otsLogoutBtn"
+              type="button"
+              class="btn btn-outline-danger btn-sm"
+              @click="handleLogout"
+            >
+              <i class="fas fa-right-from-bracket me-1" /> Sign Out
+            </button>
+          </template>
+          <button
+            v-else-if="authState.authProvider === 'local'"
+            id="otsLoginBtn"
+            type="button"
+            class="btn btn-primary btn-sm"
+            @click="openLoginModal"
+          >
+            <i class="fas fa-right-to-bracket me-1" /> Sign In
+          </button>
+        </div>
       </div>
     </div>
   </nav>
 </template>
 
 <script lang="ts">
+import { authState, logoutSession, openLoginModal } from '../auth'
 import { defineComponent } from 'vue'
 
 export default defineComponent({
@@ -139,6 +179,10 @@ export default defineComponent({
 				  : this.theme
 
       return resolvedTheme === 'dark' ? darkIcon : appIcon
+    },
+
+    authState() {
+      return authState
     },
 
     availableLocales(): string[] {
@@ -164,6 +208,13 @@ export default defineComponent({
       }
       document.cookie = `lang=${encodeURIComponent(this.selectedLocale)}; path=/; max-age=31536000; SameSite=Lax`
     },
+
+    async handleLogout(): Promise<void> {
+      await logoutSession()
+      this.$emit('navigate', '/')
+    },
+
+    openLoginModal,
   },
 
   mounted(): void {

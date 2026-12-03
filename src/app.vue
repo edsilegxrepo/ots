@@ -109,17 +109,21 @@
         </div>
       </div>
     </div>
+
+    <app-login-modal />
   </div>
 </template>
 
 <script lang="ts">
 import { isNavigationFailure, NavigationFailureType } from 'vue-router'
+import AppLoginModal from './components/login-modal.vue'
 import AppNavbar from './components/navbar.vue'
 import { defineComponent } from 'vue'
+import { initAuthSession } from './auth'
 import { isSafeURL } from './helpers'
 
 export default defineComponent({
-  components: { AppNavbar },
+  components: { AppLoginModal, AppNavbar },
 
   computed: {
     isSecureEnvironment(): boolean {
@@ -206,6 +210,7 @@ export default defineComponent({
   // Trigger initialization functions
   mounted() {
     this.customize = window.OTSCustomize
+    void initAuthSession()
 
     window.onhashchange = this.hashLoad
     this.hashLoad()

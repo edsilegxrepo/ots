@@ -2,14 +2,23 @@
 package auth
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/edsilegxrepo/ots/pkg/audit"
 )
 
 func TestForwardAuthAuthenticator(t *testing.T) {
@@ -383,4 +392,311 @@ func TestLocalAuthenticatorConcurrencyAndReload(t *testing.T) {
 	for _, err := range saveErrs {
 		require.NoError(t, err)
 	}
+}
+
+func TestSessionStoreMemoryAndRedis(t *testing.T) {
+	ident := &UserIdentity{
+		Username: "bob",
+		Email:    "bob@example.com",
+		Groups:   []string{"OTS-Creators", "DevOps"},
+		Provider: "local",
+		AuthTime: time.Now().UTC(),
+	}
+
+	t.Run("MemorySessionStore lifecycle and TTL", func(t *testing.T) {
+		store := NewMemorySessionStore(80 * time.Millisecond)
+		defer func() { _ = store.Close() }()
+
+		tok, err := store.Create(ident)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, len(tok), 40)
+
+		got, err := store.Get(tok)
+		require.NoError(t, err)
+		assert.Equal(t, "bob", got.Username)
+		assert.Equal(t, []string{"OTS-Creators", "DevOps"}, got.Groups)
+
+		require.NoError(t, store.Delete(tok))
+		_, err = store.Get(tok)
+		require.ErrorIs(t, err, ErrSessionNotFound)
+
+		tokExp, err := store.Create(ident)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			_, getErr := store.Get(tokExp)
+			return getErr != nil
+		}, time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("RedisSessionStore lifecycle and SETEX TTL", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rc := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		defer func() { _ = rc.Close() }()
+
+		store, err := NewRedisSessionStore(rc, 2*time.Second)
+		require.NoError(t, err)
+		defer func() { _ = store.Close() }()
+
+		tok, err := store.Create(ident)
+		require.NoError(t, err)
+		assert.NotContains(t, strings.Join(mr.Keys(), ","), tok, "raw token must not be stored in Redis key")
+
+		got, err := store.Get(tok)
+		require.NoError(t, err)
+		assert.Equal(t, "bob", got.Username)
+
+		mr.FastForward(3 * time.Second)
+		_, err = store.Get(tok)
+		require.ErrorIs(t, err, ErrSessionNotFound)
+
+		tokDel, err := store.Create(ident)
+		require.NoError(t, err)
+		require.NoError(t, store.Delete(tokDel))
+		_, err = store.Get(tokDel)
+		require.ErrorIs(t, err, ErrSessionNotFound)
+	})
+}
+
+func TestAuthMiddlewareSessionEndpointsAndRateLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	usersFile := filepath.Join(tmpDir, "users.yaml")
+	passHash, err := HashPassword("CorrectPass123!")
+	require.NoError(t, err)
+
+	la, err := NewLocalAuthenticator(usersFile)
+	require.NoError(t, err)
+	require.NoError(t, la.UpdateUsers(func(dir UserDirectory) (UserDirectory, error) {
+		return UpsertUser(dir, UserRecord{
+			Username: "bob",
+			Provider: "local",
+			Hash:     passHash,
+			Email:    "bob@example.com",
+			Groups:   []string{"OTS-Creators"},
+		}), nil
+	}))
+
+	cfg := IAMConfig{
+		Enabled:            true,
+		Connector:          "local",
+		UsersFilePath:      usersFile,
+		ProtectedEndpoints: []string{"/api/create", "/api/isWritable"},
+		Policy: IAMPolicy{
+			DefaultPolicy: "deny",
+			AllowedGroups: []string{"OTS-Creators"},
+		},
+	}
+	am, err := NewAuthMiddleware(cfg, la)
+	require.NoError(t, err)
+	defer func() { _ = am.Close() }()
+	am.WithCookieSecurity(false, func(r *http.Request) bool {
+		return strings.HasPrefix(r.RemoteAddr, "10.0.0.")
+	})
+
+	// 1. Account rate limit stops distributed IPs after 5 failures for "bob".
+	for i := range defaultLoginAccountLimit {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login",
+			strings.NewReader(`{"username":"bob","password":"WrongPassword!"}`))
+		req.RemoteAddr = "198.51.100." + string(rune('1'+i)) + ":1234"
+		rec := httptest.NewRecorder()
+		am.HandleLogin(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	}
+	reqLocked := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"BOB","password":"CorrectPass123!"}`))
+	reqLocked.RemoteAddr = "203.0.113.9:1234"
+	recLocked := httptest.NewRecorder()
+	am.HandleLogin(recLocked, reqLocked)
+	assert.Equal(t, http.StatusTooManyRequests, recLocked.Code)
+	assert.NotEmpty(t, recLocked.Header().Get("Retry-After"))
+
+	// 2. Fresh limiter verifies cookie Secure gating, disabled invalidation, and concurrent UpdateUsers lock.
+	verifyCookieAndDisableInvalidation(t, la, cfg)
+}
+
+func verifyCookieAndDisableInvalidation(t *testing.T, la *LocalAuthenticator, cfg IAMConfig) {
+	t.Helper()
+
+	am, err := NewAuthMiddleware(cfg, la)
+	require.NoError(t, err)
+	defer func() { _ = am.Close() }()
+	am.WithCookieSecurity(false, func(r *http.Request) bool {
+		return strings.HasPrefix(r.RemoteAddr, "10.0.0.")
+	})
+
+	// HTTP loopback gets non-Secure HttpOnly SameSite=Lax cookie; trusted HTTPS proxy gets Secure.
+	reqHTTP := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"bob","password":"CorrectPass123!"}`))
+	reqHTTP.RemoteAddr = "127.0.0.1:1234"
+	recHTTP := httptest.NewRecorder()
+	am.HandleLogin(recHTTP, reqHTTP)
+	require.Equal(t, http.StatusOK, recHTTP.Code)
+	require.Len(t, recHTTP.Result().Cookies(), 1)
+	httpCookie := recHTTP.Result().Cookies()[0]
+	assert.Equal(t, SessionCookieName, httpCookie.Name)
+	assert.True(t, httpCookie.HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, httpCookie.SameSite)
+	assert.False(t, httpCookie.Secure)
+
+	reqProxy := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"bob","password":"CorrectPass123!"}`))
+	reqProxy.RemoteAddr = "10.0.0.5:4321"
+	reqProxy.Header.Set("X-Forwarded-Proto", "https")
+	recProxy := httptest.NewRecorder()
+	am.HandleLogin(recProxy, reqProxy)
+	require.Equal(t, http.StatusOK, recProxy.Code)
+	require.Len(t, recProxy.Result().Cookies(), 1)
+	assert.True(t, recProxy.Result().Cookies()[0].Secure)
+
+	// Spoofed X-Forwarded-Proto from untrusted IP does NOT elevate Secure.
+	reqSpoof := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"bob","password":"CorrectPass123!"}`))
+	reqSpoof.RemoteAddr = "198.51.100.77:4321"
+	reqSpoof.Header.Set("X-Forwarded-Proto", "https")
+	recSpoof := httptest.NewRecorder()
+	am.HandleLogin(recSpoof, reqSpoof)
+	require.Equal(t, http.StatusOK, recSpoof.Code)
+	require.Len(t, recSpoof.Result().Cookies(), 1)
+	assert.False(t, recSpoof.Result().Cookies()[0].Secure)
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(recHTTP.Body.Bytes(), &payload))
+	assert.Equal(t, "success", payload["status"])
+
+	// Disable bob in users.yaml -> existing session cookie is immediately invalidated via ResolveActiveIdentity.
+	require.NoError(t, la.UpdateUsers(func(dir UserDirectory) (UserDirectory, error) {
+		for i := range dir.Users {
+			if dir.Users[i].Username == "bob" {
+				dir.Users[i].Disabled = true
+			}
+		}
+		return dir, nil
+	}))
+	reqMe := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/me", nil)
+	reqMe.AddCookie(httpCookie)
+	recMe := httptest.NewRecorder()
+	am.HandleMe(recMe, reqMe)
+	assert.Equal(t, http.StatusUnauthorized, recMe.Code)
+}
+
+func setupPhase8TestLocalAuth(t *testing.T, usersFile string) (*LocalAuthenticator, IAMConfig) {
+	t.Helper()
+	passHash, err := HashPassword("CorrectPass123!")
+	require.NoError(t, err)
+
+	la, err := NewLocalAuthenticator(usersFile)
+	require.NoError(t, err)
+	require.NoError(t, la.UpdateUsers(func(dir UserDirectory) (UserDirectory, error) {
+		return UpsertUser(dir, UserRecord{
+			Username: "bob",
+			Provider: "local",
+			Hash:     passHash,
+			Groups:   []string{"OTS-Creators"},
+		}), nil
+	}))
+
+	cfg := IAMConfig{
+		Enabled:            true,
+		Connector:          "local",
+		UsersFilePath:      usersFile,
+		ProtectedEndpoints: []string{"/api/create"},
+		Policy:             IAMPolicy{DefaultPolicy: "deny", AllowedGroups: []string{"OTS-Creators"}},
+	}
+	return la, cfg
+}
+
+func TestAuthPhase8BasicAuthRateLimit(t *testing.T) {
+	usersFile := filepath.Join(t.TempDir(), "users.yaml")
+	la, cfg := setupPhase8TestLocalAuth(t, usersFile)
+
+	am, amErr := NewAuthMiddleware(cfg, la)
+	require.NoError(t, amErr)
+	defer func() { _ = am.Close() }()
+
+	_, credErr := la.AuthenticateCredentials("bob", strings.Repeat("a", maxPasswordBytes+1))
+	require.ErrorIs(t, credErr, ErrInvalidCredentials)
+
+	h := am.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for range defaultLoginAccountLimit {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", nil)
+		req.SetBasicAuth("bob", "BadPass!")
+		req.RemoteAddr = "198.51.100.10:1111"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	}
+	req429 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create", nil)
+	req429.SetBasicAuth("bob", "CorrectPass123!")
+	req429.RemoteAddr = "198.51.100.10:2222"
+	rec429 := httptest.NewRecorder()
+	h.ServeHTTP(rec429, req429)
+	assert.Equal(t, http.StatusTooManyRequests, rec429.Code)
+}
+
+func TestAuthPhase8TransientYAMLAndDeletedFile(t *testing.T) {
+	usersFile := filepath.Join(t.TempDir(), "users.yaml")
+	la, cfg := setupPhase8TestLocalAuth(t, usersFile)
+
+	am, amErr := NewAuthMiddleware(cfg, la)
+	require.NoError(t, amErr)
+	defer func() { _ = am.Close() }()
+
+	reqLogin := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"bob","password":"CorrectPass123!"}`))
+	reqLogin.RemoteAddr = "127.0.0.1:1000"
+	recLogin := httptest.NewRecorder()
+	am.HandleLogin(recLogin, reqLogin)
+	require.Equal(t, http.StatusOK, recLogin.Code)
+	cookie := recLogin.Result().Cookies()[0]
+
+	validYAML, readErr := os.ReadFile(usersFile) //#nosec:G304 // Test path under t.TempDir()
+	require.NoError(t, readErr)
+
+	// Corrupt users.yaml -> fails closed with 401 yet does NOT delete the session token.
+	require.NoError(t, os.WriteFile(usersFile, []byte("invalid: ["), 0o600))
+	reqBad := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/me", nil)
+	reqBad.AddCookie(cookie)
+	recBad := httptest.NewRecorder()
+	am.HandleMe(recBad, reqBad)
+	assert.Equal(t, http.StatusUnauthorized, recBad.Code)
+
+	// Restore users.yaml -> same session cookie recovers.
+	require.NoError(t, os.WriteFile(usersFile, validYAML, 0o600))
+	reqOK := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/me", nil)
+	reqOK.AddCookie(cookie)
+	recOK := httptest.NewRecorder()
+	am.HandleMe(recOK, reqOK)
+	assert.Equal(t, http.StatusOK, recOK.Code)
+
+	// Delete users.yaml -> reloadIfNeeded clears in-memory directory immediately.
+	require.NoError(t, os.Remove(usersFile))
+	_, errAfterDelete := la.AuthenticateCredentials("bob", "CorrectPass123!")
+	require.ErrorIs(t, errAfterDelete, ErrUserNotFound)
+}
+
+func TestAuthPhase8LoginAuditRollback(t *testing.T) {
+	rPipe, wPipe := io.Pipe()
+	require.NoError(t, rPipe.Close())
+	auditLog, auditErr := audit.NewWithWriter(wPipe, audit.Config{BufferSize: 2, FailClosed: true})
+	require.NoError(t, auditErr)
+	defer func() { _ = auditLog.Close() }()
+	require.NoError(t, auditLog.Emit(audit.Event{EventType: audit.EventAuthFailure}))
+	require.Eventually(t, func() bool { return auditLog.EnsureAvailable() != nil }, 2*time.Second, 10*time.Millisecond)
+
+	usersFile := filepath.Join(t.TempDir(), "users2.yaml")
+	la, cfg := setupPhase8TestLocalAuth(t, usersFile)
+
+	am, amErr := NewAuthMiddleware(cfg, la)
+	require.NoError(t, amErr)
+	defer func() { _ = am.Close() }()
+	am.WithAuditLogger(auditLog, nil)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"bob","password":"CorrectPass123!"}`))
+	req.RemoteAddr = "127.0.0.1:9999"
+	rec := httptest.NewRecorder()
+	am.HandleLogin(rec, req)
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Empty(t, rec.Result().Cookies())
 }

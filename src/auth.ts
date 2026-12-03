@@ -1,0 +1,156 @@
+import { reactive } from 'vue'
+
+export interface AuthUser {
+  email?: string
+  groups: string[]
+  provider: string
+  username: string
+}
+
+export const authState = reactive({
+  authProvider: '',
+  authRequired: false,
+  authenticated: false,
+  checked: false,
+  showLoginModal: false,
+  user: null as AuthUser | null,
+})
+
+export function closeLoginModal(): void {
+  authState.showLoginModal = false
+}
+
+let pendingInit: Promise<void> | null = null
+
+export function initAuthSession(): Promise<void> {
+  if (authState.checked) {
+    return Promise.resolve()
+  }
+  if (pendingInit) {
+    return pendingInit
+  }
+  pendingInit = runInitAuthSession().finally(() => {
+    pendingInit = null
+  })
+  return pendingInit
+}
+
+async function runInitAuthSession(): Promise<void> {
+  if (typeof fetch !== 'function') {
+    authState.checked = true
+    return
+  }
+
+  try {
+    const resp = await fetch('/api/settings', { credentials: 'same-origin' })
+    if (resp.ok && typeof resp.json === 'function') {
+      const settings = await resp
+        .json()
+        .catch(() => ({}))
+      authState.authProvider = settings.authProvider || ''
+      authState.authRequired = Boolean(settings.authRequired)
+    }
+  } catch {
+    authState.checked = true
+    return
+  }
+
+  if (authState.authRequired) {
+    await refreshAuthMe()
+  } else {
+    authState.authenticated = false
+    authState.user = null
+  }
+  authState.checked = true
+}
+
+export async function loginWithPassword(
+  username: string,
+  password: string,
+): Promise<{ error?: string; ok: boolean }> {
+  try {
+    const resp = await fetch('/api/auth/login', {
+      body: JSON.stringify({ password, username }),
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    const data = await resp
+      .json()
+      .catch(() => ({}))
+    if (resp.ok && data?.user) {
+      authState.authenticated = true
+      authState.showLoginModal = false
+      authState.user = {
+        email: data.user.email || '',
+        groups: Array.isArray(data.user.groups) ? data.user.groups : [],
+        provider: data.user.provider || 'local',
+        username: data.user.username || username,
+      }
+      return { ok: true }
+    }
+    return { error: data?.error || 'Invalid username or password', ok: false }
+  } catch {
+    return { error: 'Network error while authenticating', ok: false }
+  }
+}
+
+export async function logoutSession(): Promise<void> {
+  try {
+    if (typeof fetch === 'function') {
+      await fetch('/api/auth/logout', {
+        credentials: 'same-origin',
+        method: 'POST',
+      })
+    }
+  } catch {
+    // Clear local session state even if network call fails
+  } finally {
+    authState.authenticated = false
+    authState.user = null
+  }
+}
+
+export function openLoginModal(): void {
+  authState.showLoginModal = true
+}
+
+export async function refreshAuthMe(): Promise<boolean> {
+  if (typeof fetch !== 'function') {
+    return false
+  }
+  try {
+    const resp = await fetch('/api/auth/me', { credentials: 'same-origin' })
+    if (!resp.ok) {
+      authState.authenticated = false
+      authState.user = null
+      return false
+    }
+    const data = await resp.json()
+    if (data?.authenticated && data?.username) {
+      authState.authenticated = true
+      authState.user = {
+        email: data.email || '',
+        groups: Array.isArray(data.groups) ? data.groups : [],
+        provider: data.provider || authState.authProvider || 'local',
+        username: data.username,
+      }
+      return true
+    }
+  } catch {
+    // Ignore transient probe errors
+  }
+  authState.authenticated = false
+  authState.user = null
+  return false
+}
+
+export function resetAuthState(): void {
+  pendingInit = null
+  authState.authProvider = ''
+  authState.authRequired = false
+  authState.authenticated = false
+  authState.checked = false
+  authState.showLoginModal = false
+  authState.user = null
+}

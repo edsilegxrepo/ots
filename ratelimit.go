@@ -160,6 +160,18 @@ func isTrustedProxyIP(ip net.IP) bool {
 	return false
 }
 
+// isTrustedProxyRequest reports whether RemoteAddr belongs to a configured trusted reverse proxy.
+func isTrustedProxyRequest(r *http.Request) bool {
+	if r == nil || len(cust.TrustedProxies) == 0 {
+		return false
+	}
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = r.RemoteAddr
+	}
+	return isTrustedProxyIP(net.ParseIP(remoteHost))
+}
+
 // getClientIP extracts the client's real IP address from proxy headers if RemoteAddr originates from trusted proxies.
 func getClientIP(r *http.Request) string {
 	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)

@@ -196,6 +196,9 @@ func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
 	return rawSecret, int(readsRem), nil
 }
 
+// RedisClient exposes the pooled Redis client so auxiliary subsystems (such as session storage) can share it.
+func (s storageRedis) RedisClient() *redis.Client { return s.conn }
+
 // Type returns the canonical storage backend identifier.
 func (storageRedis) Type() string { return "redis" }
 

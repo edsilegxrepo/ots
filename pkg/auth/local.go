@@ -38,15 +38,18 @@ const (
 	maxSaltLen          = 128
 	minDecodedHashLen   = 16
 	maxDecodedHashLen   = 1024
+	maxPasswordBytes    = 1024
 	filePermUserOnly    = 0o600
 	fileRetryAttempts   = 5
 	fileRetryBaseDelay  = 10 * time.Millisecond
+	dummyArgon2idHash   = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHR2YWx1ZTEyMw$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" //#nosec:G101 // Constant dummy hash for timing equalization
 )
 
 // LocalAuthenticator manages local user accounts stored in users.yaml.
 type LocalAuthenticator struct {
 	usersFilePath string
 	lastModTime   time.Time
+	lastSize      int64
 	lock          sync.RWMutex
 	directory     UserDirectory
 }
@@ -75,31 +78,12 @@ func NewLocalAuthenticator(usersFilePath string) (*LocalAuthenticator, error) {
 	return la, nil
 }
 
-// AddUser adds or updates a user in the local directory.
+// AddUser adds or updates a user in the in-memory local directory.
 func (la *LocalAuthenticator) AddUser(rec UserRecord) error {
 	la.lock.Lock()
 	defer la.lock.Unlock()
 
-	if rec.Provider == "" {
-		rec.Provider = "local"
-	}
-	if rec.CreatedAt.IsZero() {
-		rec.CreatedAt = time.Now()
-	}
-
-	found := false
-	for i, u := range la.directory.Users {
-		if strings.EqualFold(u.Username, rec.Username) {
-			la.directory.Users[i] = rec
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		la.directory.Users = append(la.directory.Users, rec)
-	}
-
+	la.directory = UpsertUser(la.directory, rec)
 	return nil
 }
 
@@ -111,25 +95,27 @@ func (la *LocalAuthenticator) AuthenticateBasic(r *http.Request) (*UserIdentity,
 	if !ok || username == "" {
 		return nil, ErrInvalidCredentials
 	}
+	return la.AuthenticateCredentials(username, password)
+}
 
-	if err := la.reloadIfNeeded(); err != nil {
-		return nil, fmt.Errorf("reloading users directory: %w", err)
-	}
-
-	// Copy record under RLock and execute CPU/memory-heavy Argon2id verification lock-free
-	u, found := la.lookupUserCopy(username)
-	if !found {
-		return nil, ErrUserNotFound
-	}
-	if u.Disabled {
-		return nil, ErrUserDisabled
-	}
-
-	// Fail closed: reject accounts without local provider/password hash or empty credentials.
-	if u.Provider != "" && !strings.EqualFold(u.Provider, "local") {
+// AuthenticateCredentials validates raw username/password credentials against users.yaml.
+func (la *LocalAuthenticator) AuthenticateCredentials(username, password string) (*UserIdentity, error) {
+	if username == "" || password == "" || len(password) > maxPasswordBytes {
 		return nil, ErrInvalidCredentials
 	}
-	if password == "" || u.Hash == "" || !VerifyPassword(password, u.Hash) {
+
+	u, err := la.lookupActiveLocalUser(username)
+	if err != nil {
+		if errors.Is(err, ErrUserNotFound) || errors.Is(err, ErrUserDisabled) || errors.Is(err, ErrInvalidCredentials) {
+			_ = VerifyPassword(password, dummyArgon2idHash)
+		}
+		return nil, err
+	}
+	if u.Hash == "" {
+		_ = VerifyPassword(password, dummyArgon2idHash)
+		return nil, ErrInvalidCredentials
+	}
+	if !VerifyPassword(password, u.Hash) {
 		return nil, ErrInvalidCredentials
 	}
 
@@ -142,29 +128,24 @@ func (la *LocalAuthenticator) AuthenticateBasic(r *http.Request) (*UserIdentity,
 	}, nil
 }
 
-// DeleteUser removes a user from the local directory atomically.
+// DeleteUser removes a user from the local directory atomically under cross-process file lock.
 func (la *LocalAuthenticator) DeleteUser(username string) error {
-	la.lock.Lock()
-
-	newUsers := make([]UserRecord, 0, len(la.directory.Users))
-	found := false
-	for _, u := range la.directory.Users {
-		if strings.EqualFold(u.Username, username) {
-			found = true
-			continue
+	return la.UpdateUsers(func(dir UserDirectory) (UserDirectory, error) {
+		newUsers := make([]UserRecord, 0, len(dir.Users))
+		found := false
+		for _, u := range dir.Users {
+			if strings.EqualFold(u.Username, username) {
+				found = true
+				continue
+			}
+			newUsers = append(newUsers, u)
 		}
-		newUsers = append(newUsers, u)
-	}
-
-	if !found {
-		la.lock.Unlock()
-		return ErrUserNotFound
-	}
-
-	la.directory.Users = newUsers
-	la.lock.Unlock()
-
-	return la.SaveUsers()
+		if !found {
+			return dir, ErrUserNotFound
+		}
+		dir.Users = newUsers
+		return dir, nil
+	})
 }
 
 // ListUsers returns a copy of all user records in directory.
@@ -187,7 +168,26 @@ func (la *LocalAuthenticator) LoadUsers() error {
 	return la.loadUsersLocked()
 }
 
-// SaveUsers persists the current UserDirectory atomically to disk.
+// ResolveActiveIdentity reloads users.yaml if modified and returns the current identity if active and local.
+func (la *LocalAuthenticator) ResolveActiveIdentity(username string) (*UserIdentity, error) {
+	if username == "" {
+		return nil, ErrInvalidCredentials
+	}
+	u, err := la.lookupActiveLocalUser(username)
+	if err != nil {
+		return nil, err
+	}
+
+	return &UserIdentity{
+		Username: u.Username,
+		Email:    u.Email,
+		Groups:   u.Groups,
+		Provider: "local",
+		AuthTime: time.Now(),
+	}, nil
+}
+
+// SaveUsers persists the current UserDirectory atomically to disk under a cross-process file lock.
 func (la *LocalAuthenticator) SaveUsers() error {
 	la.lock.Lock()
 	defer la.lock.Unlock()
@@ -195,7 +195,165 @@ func (la *LocalAuthenticator) SaveUsers() error {
 	if la.usersFilePath == "" {
 		return errors.New("no usersFilePath configured")
 	}
+	return la.withUserFileLock(la.saveDirectoryLocked)
+}
 
+// UpdateUsers acquires an exclusive cross-process file lock, reloads the latest directory,
+// applies mutator, and persists the updated users directory atomically.
+func (la *LocalAuthenticator) UpdateUsers(mutator func(UserDirectory) (UserDirectory, error)) error {
+	la.lock.Lock()
+	defer la.lock.Unlock()
+
+	if la.usersFilePath == "" {
+		return errors.New("no usersFilePath configured")
+	}
+	return la.withUserFileLock(func() error {
+		if err := la.loadUsersWithRetryLocked(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		prevDir := UserDirectory{Users: slices.Clone(la.directory.Users)}
+		for i := range prevDir.Users {
+			prevDir.Users[i].Groups = slices.Clone(prevDir.Users[i].Groups)
+		}
+		candidateDir := UserDirectory{Users: slices.Clone(la.directory.Users)}
+		for i := range candidateDir.Users {
+			candidateDir.Users[i].Groups = slices.Clone(candidateDir.Users[i].Groups)
+		}
+		updated, err := mutator(candidateDir)
+		if err != nil {
+			return err
+		}
+		la.directory = updated
+		if err := la.saveDirectoryLocked(); err != nil {
+			la.directory = prevDir
+			return err
+		}
+		return nil
+	})
+}
+
+func (la *LocalAuthenticator) loadUsersLocked() error {
+	if la.usersFilePath == "" {
+		la.directory = UserDirectory{}
+		la.lastModTime = time.Time{}
+		la.lastSize = 0
+		return nil
+	}
+
+	info, err := os.Stat(la.usersFilePath)
+	if err != nil {
+		return fmt.Errorf("stat users file: %w", err)
+	}
+
+	data, err := os.ReadFile(la.usersFilePath)
+	if err != nil {
+		return fmt.Errorf("read users file: %w", err)
+	}
+
+	var dir UserDirectory
+	if err := yaml.Unmarshal(data, &dir); err != nil {
+		return fmt.Errorf("yaml parse error in users file: %w", err)
+	}
+
+	la.directory = dir
+	la.lastModTime = info.ModTime()
+	la.lastSize = info.Size()
+	return nil
+}
+
+func (la *LocalAuthenticator) loadUsersWithRetryLocked() error {
+	return retryFileOp(la.loadUsersLocked)
+}
+
+func (la *LocalAuthenticator) lookupActiveLocalUser(username string) (UserRecord, error) {
+	if err := la.reloadIfNeeded(); err != nil {
+		return UserRecord{}, fmt.Errorf("reloading users directory: %w", err)
+	}
+
+	u, found := la.lookupUserCopy(username)
+	if !found {
+		return UserRecord{}, ErrUserNotFound
+	}
+	if u.Disabled {
+		return UserRecord{}, ErrUserDisabled
+	}
+	if u.Provider != "" && !strings.EqualFold(u.Provider, "local") {
+		return UserRecord{}, ErrInvalidCredentials
+	}
+	return u, nil
+}
+
+func (la *LocalAuthenticator) lookupUserCopy(username string) (UserRecord, bool) {
+	la.lock.RLock()
+	defer la.lock.RUnlock()
+
+	for _, u := range la.directory.Users {
+		if strings.EqualFold(u.Username, username) {
+			copied := u
+			copied.Groups = slices.Clone(u.Groups)
+			return copied, true
+		}
+	}
+	return UserRecord{}, false
+}
+
+// reloadIfNeeded refreshes the in-memory directory when usersFilePath mtime/size changes or clears it if removed.
+func (la *LocalAuthenticator) reloadIfNeeded() error {
+	if la.usersFilePath == "" {
+		return nil
+	}
+
+	la.lock.RLock()
+	lastMod := la.lastModTime
+	lastSize := la.lastSize
+	la.lock.RUnlock()
+
+	info, err := os.Stat(la.usersFilePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if lastMod.IsZero() {
+				return nil
+			}
+			la.lock.Lock()
+			if !la.lastModTime.IsZero() {
+				if _, statErr := os.Stat(la.usersFilePath); errors.Is(statErr, os.ErrNotExist) {
+					la.directory = UserDirectory{}
+					la.lastModTime = time.Time{}
+					la.lastSize = 0
+				}
+			}
+			la.lock.Unlock()
+			return nil
+		}
+		return fmt.Errorf("stat users file: %w", err)
+	}
+	if info.ModTime().Equal(lastMod) && info.Size() == lastSize {
+		return nil
+	}
+
+	la.lock.Lock()
+	defer la.lock.Unlock()
+
+	info, err = os.Stat(la.usersFilePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if !la.lastModTime.IsZero() {
+				la.directory = UserDirectory{}
+				la.lastModTime = time.Time{}
+				la.lastSize = 0
+			}
+			return nil
+		}
+		return fmt.Errorf("stat users file: %w", err)
+	}
+	if info.ModTime().Equal(la.lastModTime) && info.Size() == la.lastSize {
+		return nil
+	}
+
+	return la.loadUsersWithRetryLocked()
+}
+
+func (la *LocalAuthenticator) saveDirectoryLocked() error {
 	data, err := yaml.Marshal(&la.directory)
 	if err != nil {
 		return fmt.Errorf("failed to marshal user directory: %w", err)
@@ -232,91 +390,25 @@ func (la *LocalAuthenticator) SaveUsers() error {
 
 	if info, err := os.Stat(la.usersFilePath); err == nil {
 		la.lastModTime = info.ModTime()
+		la.lastSize = info.Size()
 	}
-
 	return nil
 }
 
-func (la *LocalAuthenticator) loadUsersLocked() error {
-	if la.usersFilePath == "" {
-		la.directory = UserDirectory{}
-		return nil
-	}
-
-	info, err := os.Stat(la.usersFilePath)
+func (la *LocalAuthenticator) withUserFileLock(fn func() error) error {
+	lockPath := la.usersFilePath + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, filePermUserOnly) //#nosec:G304 -- Sibling lockfile for configured usersFilePath
 	if err != nil {
-		return fmt.Errorf("stat users file: %w", err)
+		return fmt.Errorf("opening users lock file: %w", err)
 	}
+	defer func() { _ = f.Close() }()
 
-	data, err := os.ReadFile(la.usersFilePath)
-	if err != nil {
-		return fmt.Errorf("read users file: %w", err)
+	if err := lockFileExclusive(f); err != nil {
+		return err
 	}
+	defer func() { _ = unlockFileExclusive(f) }()
 
-	var dir UserDirectory
-	if err := yaml.Unmarshal(data, &dir); err != nil {
-		return fmt.Errorf("yaml parse error in users file: %w", err)
-	}
-
-	la.directory = dir
-	la.lastModTime = info.ModTime()
-	return nil
-}
-
-func (la *LocalAuthenticator) loadUsersWithRetryLocked() error {
-	return retryFileOp(la.loadUsersLocked)
-}
-
-func (la *LocalAuthenticator) lookupUserCopy(username string) (UserRecord, bool) {
-	la.lock.RLock()
-	defer la.lock.RUnlock()
-
-	for _, u := range la.directory.Users {
-		if strings.EqualFold(u.Username, username) {
-			copied := u
-			copied.Groups = slices.Clone(u.Groups)
-			return copied, true
-		}
-	}
-	return UserRecord{}, false
-}
-
-// reloadIfNeeded refreshes the in-memory directory only when usersFilePath mtime advances.
-func (la *LocalAuthenticator) reloadIfNeeded() error {
-	if la.usersFilePath == "" {
-		return nil
-	}
-
-	la.lock.RLock()
-	lastMod := la.lastModTime
-	la.lock.RUnlock()
-
-	info, err := os.Stat(la.usersFilePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("stat users file: %w", err)
-	}
-	if !info.ModTime().After(lastMod) {
-		return nil
-	}
-
-	la.lock.Lock()
-	defer la.lock.Unlock()
-
-	info, err = os.Stat(la.usersFilePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("stat users file: %w", err)
-	}
-	if !info.ModTime().After(la.lastModTime) {
-		return nil
-	}
-
-	return la.loadUsersWithRetryLocked()
+	return fn()
 }
 
 // HashPassword generates an OWASP-compliant Argon2id hash string for a plaintext password.
@@ -335,6 +427,26 @@ func HashPassword(password string) (string, error) {
 		argon2.Version, argonMemory, argonIterations, argonParallelism, b64Salt, b64Hash)
 
 	return encoded, nil
+}
+
+// UpsertUser inserts or updates a UserRecord inside dir (case-insensitive username match).
+func UpsertUser(dir UserDirectory, rec UserRecord) UserDirectory {
+	if rec.Provider == "" {
+		rec.Provider = "local"
+	}
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now()
+	}
+
+	for i, u := range dir.Users {
+		if strings.EqualFold(u.Username, rec.Username) {
+			dir.Users[i] = rec
+			return dir
+		}
+	}
+
+	dir.Users = append(dir.Users, rec)
+	return dir
 }
 
 // VerifyPassword checks if a plaintext password matches an encoded Argon2id hash.

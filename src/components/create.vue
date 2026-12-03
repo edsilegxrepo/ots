@@ -21,6 +21,73 @@
     </div>
   </div>
 
+  <!-- Initial loading check (prevents lock/form flash before /api/settings + /api/isWritable settle) -->
+  <div
+    v-else-if="!authState.checked || canWrite === null"
+    id="otsLoadingCard"
+    class="card border-secondary-subtle mb-3"
+  >
+    <div class="card-body py-4 text-center text-secondary">
+      <i class="fa-solid fa-spinner fa-spin-pulse me-2" /> Checking instance access...
+    </div>
+  </div>
+
+  <!-- Authentication required lock overlay -->
+  <div
+    v-else-if="requiresLocalLogin"
+    id="otsAuthLockCard"
+    class="card border-primary-subtle shadow-sm mb-3"
+  >
+    <div class="card-header bg-primary-subtle text-primary-emphasis fw-semibold d-flex align-items-center">
+      <i class="fas fa-lock me-2" /> Authentication Required
+    </div>
+    <div class="card-body py-4 text-center">
+      <p class="mb-3 text-secondary">
+        Sign in with your local OTS account to encrypt and create one-time secrets. Zero-knowledge client-side encryption stays intact.
+      </p>
+      <button
+        id="otsLockSignInBtn"
+        type="button"
+        class="btn btn-primary"
+        @click="openLoginModal"
+      >
+        <i class="fas fa-right-to-bracket me-1" /> Sign In
+      </button>
+    </div>
+  </div>
+
+  <!-- ForwardAuth / SSO Unauthenticated notice -->
+  <div
+    v-else-if="requiresForwardAuth"
+    id="otsAuthForwardCard"
+    class="card border-warning-subtle mb-3"
+  >
+    <div class="card-header bg-warning-subtle text-warning-emphasis fw-semibold d-flex align-items-center">
+      <i class="fas fa-id-badge me-2" /> Single Sign-On Required
+    </div>
+    <div class="card-body">
+      <p class="mb-0 text-secondary">
+        Your identity proxy session could not be verified. Please refresh the page to re-authenticate through your SSO portal.
+      </p>
+    </div>
+  </div>
+
+  <!-- RBAC Forbidden notice -->
+  <div
+    v-else-if="hasInsufficientPermissions"
+    id="otsAuthForbiddenCard"
+    class="card border-danger-subtle mb-3"
+  >
+    <div class="card-header bg-danger-subtle text-danger-emphasis fw-semibold d-flex align-items-center">
+      <i class="fas fa-ban me-2" /> Insufficient Permissions
+    </div>
+    <div class="card-body">
+      <p class="mb-0 text-secondary">
+        Your account does not belong to an authorized group permitted to create secrets on this instance.
+      </p>
+    </div>
+  </div>
+
   <!-- Creation disabled -->
   <div
     v-else-if="!showCreateForm"
@@ -454,6 +521,7 @@
 </template>
 
 <script lang="ts">
+import { authState, initAuthSession, openLoginModal } from '../auth'
 import { bytesToHuman, generatePassphrase } from '../helpers'
 import appCrypto from '../crypto.ts'
 import { defineComponent } from 'vue'
@@ -505,6 +573,10 @@ export default defineComponent({
         return (this.customize as any).resolvedAcceptedExtensions.join(',')
       }
       return this.customize.acceptedFileTypes || ''
+    },
+
+    authState() {
+      return authState
     },
 
     canCreate(): boolean {
@@ -588,6 +660,10 @@ export default defineComponent({
       return choices
     },
 
+    hasInsufficientPermissions(): boolean {
+      return this.writeDeniedStatus === 403
+    },
+
     invalidFilesSelected(): boolean {
       if (
         !this.customize ||
@@ -636,12 +712,24 @@ export default defineComponent({
       return Boolean(maxSecret > 0 && this.estimatedPayloadSize > maxSecret)
     },
 
+    requiresForwardAuth(): boolean {
+      return Boolean(this.writeDeniedStatus === 401 && this.authState.authRequired && this.authState.authProvider !== 'local')
+    },
+
+    requiresLocalLogin(): boolean {
+      if (this.writeDeniedStatus === 401 && (!this.authState.authRequired || this.authState.authProvider === 'local')) {
+        return !this.authState.authenticated
+      }
+      return Boolean(this.authState.authRequired && this.authState.authProvider === 'local' && !this.authState.authenticated)
+    },
+
     sanitizedCustomBannerHTML(): string {
       return DOMPurify.sanitize(this.customize.customBannerHTML || '')
     },
 
     showCreateForm(): boolean {
-      return this.canWrite && this.isSecureEnvironment
+      const unlocked = !this.requiresLocalLogin && !this.requiresForwardAuth && !this.hasInsufficientPermissions
+      return Boolean(this.authState.checked && this.canWrite && this.isSecureEnvironment && unlocked)
     },
 
     /**
@@ -666,7 +754,7 @@ export default defineComponent({
   },
 
   created(): void {
-    this.checkWriteAccess()
+    void this.initializeCreateState()
   },
 
   data() {
@@ -688,6 +776,7 @@ export default defineComponent({
       senderNote: '',
       showMessageModal: false,
       writeAccessError: false,
+      writeDeniedStatus: null as number | null,
     }
   },
 
@@ -711,6 +800,7 @@ export default defineComponent({
 
     checkWriteAccess(): Promise<void> {
       this.writeAccessError = false
+      this.writeDeniedStatus = null
       return fetch('/api/isWritable', {
         credentials: 'same-origin',
         method: 'GET',
@@ -719,10 +809,12 @@ export default defineComponent({
         .then(resp => {
           if (resp.status === 204 || resp.ok) {
             this.canWrite = true
+            this.writeDeniedStatus = null
             return
           }
           if (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 405) {
             this.canWrite = false
+            this.writeDeniedStatus = resp.status
             return
           }
           throw new Error(`unexpected status: ${resp.status}`)
@@ -730,11 +822,23 @@ export default defineComponent({
         .catch(() => {
           this.canWrite = false
           this.writeAccessError = true
+          this.writeDeniedStatus = null
         })
     },
 
     clearMessageModal(): void {
       this.draftSenderNote = ''
+    },
+
+    clearSensitiveDraft(): void {
+      this.attachedFiles = []
+      this.draftSenderNote = ''
+      this.fileSize = 0
+      this.secret = ''
+      this.securePassword = null
+      this.selectedFileMeta = []
+      this.senderNote = ''
+      this.showMessageModal = false
     },
 
     closeMessageModal(): void {
@@ -784,11 +888,29 @@ export default defineComponent({
 
           return fetch(reqURL, {
             body: cipherBytes as unknown as Uint8Array<ArrayBuffer>,
+            credentials: 'same-origin',
             headers: {
               'content-type': 'application/octet-stream',
             },
             method: 'POST',
           }).then(resp => {
+            if (resp.status === 401) {
+              authState.authenticated = false
+              authState.user = null
+              this.canWrite = false
+              this.writeDeniedStatus = 401
+              if (!this.authState.authRequired || this.authState.authProvider === 'local') {
+                openLoginModal()
+              } else {
+                this.$emit('error', 'Your single sign-on session expired. Please refresh and sign in again.')
+              }
+              return
+            }
+            if (resp.status === 403) {
+              this.canWrite = false
+              this.writeDeniedStatus = 403
+              return
+            }
             if (resp.status !== 201) {
               // Server says "no"
               this.$emit('error', this.$t('alert-something-went-wrong'))
@@ -838,6 +960,11 @@ export default defineComponent({
       this.$refs.createSecretFiles.value = ''
     },
 
+    async initializeCreateState(): Promise<void> {
+      await initAuthSession()
+      await this.checkWriteAccess()
+    },
+
     insertFormatTemplate(): void {
       if (defaultFormatTemplates[this.draftMessageFormat]) {
         this.draftSenderNote = defaultFormatTemplates[this.draftMessageFormat]
@@ -873,6 +1000,8 @@ export default defineComponent({
       }
       return fileNameLower.endsWith(ext)
     },
+
+    openLoginModal,
 
     openMessageModal(): void {
       this.draftSenderNote = this.senderNote
@@ -945,5 +1074,15 @@ export default defineComponent({
   },
 
   name: 'AppCreate',
+
+  watch: {
+    'authState.authenticated'(isAuthenticated: boolean): void {
+      this.writeDeniedStatus = null
+      if (!isAuthenticated) {
+        this.clearSensitiveDraft()
+      }
+      void this.checkWriteAccess()
+    },
+  },
 })
 </script>

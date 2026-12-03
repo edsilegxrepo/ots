@@ -22,6 +22,7 @@ externalDocs:
 security:
   - {}
   - basicAuth: []
+  - cookieAuth: []
   - forwardAuthHeader: []
 servers:
   - url: http://127.0.0.1:3000/api
@@ -66,6 +67,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required when protected by IAM policy.
+        '403':
+          description: Authenticated caller lacks required RBAC permissions (or cross-site request blocked).
         '413':
           description: Encrypted payload exceeds maxSecretSize.
           content:
@@ -132,6 +137,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required when protected by IAM policy.
+        '403':
+          description: Authenticated caller lacks required RBAC permissions (or cross-site request blocked).
         '413':
           description: Raw payload exceeds maxSecretSize.
           content:
@@ -227,6 +236,70 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required when protected by IAM policy.
+        '403':
+          description: Authenticated caller lacks required RBAC permissions.
+  /auth/login:
+    post:
+      summary: Authenticate a local user and establish an opaque session cookie
+      operationId: authLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - username
+                - password
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+                  format: password
+      responses:
+        '200':
+          description: Authenticated successfully; sets `ots_session` HttpOnly SameSite=Lax cookie.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: success
+                  message:
+                    type: string
+                  user:
+                    $ref: '#/components/schemas/AuthUser'
+        '400':
+          description: Local authentication is not enabled.
+        '401':
+          description: Invalid username or password.
+        '429':
+          description: Too many failed login attempts (dual IP + account sliding window).
+  /auth/me:
+    get:
+      summary: Retrieve current authenticated user session metadata
+      operationId: authMe
+      responses:
+        '200':
+          description: Caller is authenticated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthUser'
+        '401':
+          description: No active authenticated session.
+  /auth/logout:
+    post:
+      summary: Revoke active server-side session token and clear cookie
+      operationId: authLogout
+      responses:
+        '200':
+          description: Session terminated cleanly.
   /settings:
     get:
       summary: Retrieve server customization parameters
@@ -260,6 +333,11 @@ paths:
                     type: array
                     items:
                       type: string
+                  authRequired:
+                    type: boolean
+                  authProvider:
+                    type: string
+                    example: local
         '401':
           description: Authentication required when protected by IAM policy.
   /isWritable:
@@ -271,6 +349,8 @@ paths:
           description: Instance is writable.
         '401':
           description: Authentication required when protected by IAM policy.
+        '403':
+          description: Authenticated caller lacks required RBAC permissions.
         '503':
           description: Storage backend writability check failed.
           content:
@@ -297,11 +377,30 @@ components:
     basicAuth:
       type: http
       scheme: basic
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: ots_session
     forwardAuthHeader:
       type: apiKey
       in: header
       name: Remote-User
   schemas:
+    AuthUser:
+      type: object
+      properties:
+        authenticated:
+          type: boolean
+        username:
+          type: string
+        email:
+          type: string
+        groups:
+          type: array
+          items:
+            type: string
+        provider:
+          type: string
     Secret:
       type: object
       properties:

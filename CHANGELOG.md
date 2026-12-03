@@ -3,6 +3,24 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.50.9] - 2026-11-27
+
+### Added
+- **Stateful Opaque Session Store & Auth API (`pkg/auth/session.go`, `pkg/auth/ratelimit.go`, `pkg/auth/middleware.go`, `api.go`, `main.go`):**
+  - Added SHA-256-hashed 32-byte CSPRNG opaque session stores (`SessionStore`, `MemorySessionStore`, `RedisSessionStore`, and `NewSessionStoreForStorage` wired via `Storage.RedisClient()`) with `DefaultSessionTTL = 8h`, re-verifying active local users and groups on every request (`ResolveActiveIdentity`) so disabled or deleted accounts lose access immediately while preserving tokens across transient YAML parse errors.
+  - Added `POST /api/auth/login` (`HandleLogin`), `POST /api/auth/logout` (`HandleLogout`), `GET /api/auth/me` (`HandleMe`), and additive `authRequired` / `authProvider` fields on `GET /api/settings`, issuing `HttpOnly; SameSite=Lax` `ots_session` cookies with dynamic `Secure` gating for TLS / trusted `X-Forwarded-Proto: https`, session rotation on re-login, audit rollback on fail-closed login/logout errors, and sanitized `/auth/*` audit paths (`pkg/audit/types.go`).
+  - Added bounded dual sliding-window brute-force rate limiting (`loginRateLimiter`: 15 failed attempts / 15m per trusted client IP via `WithClientIPResolver` and 5 / 15m per username, `ErrTooManyAttempts` -> `429` + `Retry-After`) across both form login and HTTP Basic Auth, plus `http.NewCrossOriginProtection()` CSRF middleware ordering in `main.go`.
+- **Vue 3 Local Auth Login Modal & Access-Aware UI (`src/auth.ts`, `src/components/login-modal.vue`, `src/components/navbar.vue`, `src/components/create.vue`, `src/app.vue`):**
+  - Added deduplicated session bootstrapping (`initAuthSession`), navbar Sign In / signed-in user badge / Sign Out controls, Bootstrap 5 `AppLoginModal` with show/hide password and Escape dismissal, loading skeleton gating (`#otsLoadingCard`) to eliminate initial unauthenticated form flashes, distinct lock (`#otsAuthLockCard`), ForwardAuth (`#otsAuthForwardCard`), and RBAC `403` (`#otsAuthForbiddenCard`) overlays, and draft clearing on sign-out.
+- **Argon2id Hardening, Cross-Process Locking & `ots-cli user hash-password` (`pkg/auth/local.go`, `pkg/auth/lock_*.go`, `cmd/ots-cli/cmd_user.go`):**
+  - Added `AuthenticateCredentials` password length capping (`maxPasswordBytes = 1024`) and dummy Argon2id timing equalization, deleted-file cache clearing in `reloadIfNeeded`, cross-process `<usersFilePath>.lock` locking (`flock` / `LockFileEx`) for atomic `SaveUsers` / `UpdateUsers`, and `ots-cli user hash-password` with hidden terminal prompts (`golang.org/x/term`), `--password-stdin`, and whitespace-preserving input.
+
+### Changed
+- **Documentation, OpenAPI & Full Verification (`docs/`, `pkg/auth/auth_test.go`, `cmd/ots-cli/user_cmd_test.go`, `production_e2e_test.go`, `tests/ui/`):**
+  - Updated [docs/AUTH.md](docs/AUTH.md), [docs/LOGIN_FORM_LOCALAUTH.md](docs/LOGIN_FORM_LOCALAUTH.md), [docs/openapi.yaml](docs/openapi.yaml), and [docs/REVIEW.md](docs/REVIEW.md) (Phase 8 marked complete); verified `eslint src --max-warnings 0`, `npx tsc --noEmit`, Vitest (`20 passed`), sequential `golangci-lint` (`0 issues` across all 6 Go modules), `go test -race -tags=e2e -count=1 ./...` across all Go modules, and Playwright Chromium E2E (`7 passed`, including live `--iam-config` cookie flow).
+
+---
+
 ## [v1.50.8] - 2026-11-26
 
 ### Added

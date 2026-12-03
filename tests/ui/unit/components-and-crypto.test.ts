@@ -3,8 +3,10 @@ import { flushPromises, mount } from "@vue/test-utils";
 import JSZip from "jszip";
 import appCrypto from "../../../src/crypto";
 import OTSMeta from "../../../src/ots-meta";
+import { authState, resetAuthState } from "../../../src/auth";
 import AppCreate from "../../../src/components/create.vue";
 import AppDisplayURL from "../../../src/components/display-url.vue";
+import AppLoginModal from "../../../src/components/login-modal.vue";
 import AppSecretDisplay from "../../../src/components/secret-display.vue";
 import GrowArea from "../../../src/components/growarea.vue";
 
@@ -229,6 +231,7 @@ describe("AppSecretDisplay two-phase retry & ZIP bundle", () => {
 describe("AppCreate component", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetAuthState();
   });
 
   it("checks write access, sanitizes custom banner HTML, and submits encrypted secret", async () => {
@@ -335,5 +338,147 @@ describe("AppCreate component", () => {
     wrapper.unmount();
     delete win.OTSCustomize;
     delete win.maxSecretExpire;
+  });
+
+  it("renders lock overlay when local auth is required and unlocks after login modal submission", async () => {
+    resetAuthState();
+    authState.authRequired = true;
+    authState.authProvider = "local";
+    authState.authenticated = false;
+
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/isWritable") {
+        return Promise.resolve({
+          ok: authState.authenticated,
+          status: authState.authenticated ? 204 : 401,
+        });
+      }
+      if (url === "/api/auth/login") {
+        return Promise.resolve({
+          json: () => Promise.resolve({
+            status: "success",
+            user: {
+              email: "bob@example.com",
+              groups: ["OTS-Creators"],
+              provider: "local",
+              username: "bob",
+            },
+          }),
+          ok: true,
+          status: 200,
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const createWrapper = mount(AppCreate, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          FilesDisplay: true,
+          GrowArea: {
+            emits: ["update:modelValue"],
+            props: ["modelValue"],
+            template: '<textarea :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+          },
+        },
+      },
+    });
+    const loginWrapper = mount(AppLoginModal);
+
+    await flushPromises();
+    expect(createWrapper.find("#otsAuthLockCard").exists()).toBe(true);
+    expect(createWrapper.find("#createSecretData").exists()).toBe(false);
+
+    await createWrapper.find("#otsLockSignInBtn").trigger("click");
+    await flushPromises();
+    expect(loginWrapper.find("#otsLoginModal").exists()).toBe(true);
+
+    await loginWrapper.find("#loginUsername").setValue("bob");
+    await loginWrapper.find("#loginPassword").setValue("ValidPass123!");
+    await loginWrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(authState.authenticated).toBe(true);
+    expect(authState.user?.username).toBe("bob");
+    expect(loginWrapper.find("#otsLoginModal").exists()).toBe(false);
+    expect(createWrapper.find("#otsAuthLockCard").exists()).toBe(false);
+    expect(createWrapper.find("#createSecretData").exists()).toBe(true);
+
+    // Typing a secret then signing out clears draft state and re-locks UI.
+    await createWrapper.find("#createSecretData").setValue("sensitive-draft-text");
+    authState.authenticated = false;
+    await flushPromises();
+    expect(createWrapper.find("#otsAuthLockCard").exists()).toBe(true);
+    expect((createWrapper.vm.$data as { secret: string }).secret).toBe("");
+
+    // Pressing Escape on login modal dismisses and clears username/password.
+    await createWrapper.find("#otsLockSignInBtn").trigger("click");
+    await loginWrapper.find("#loginUsername").setValue("bob");
+    await loginWrapper.find("#otsLoginModal").trigger("keydown.esc");
+    await flushPromises();
+    expect(loginWrapper.find("#otsLoginModal").exists()).toBe(false);
+    expect((loginWrapper.vm.$data as { username: string }).username).toBe("");
+
+    loginWrapper.unmount();
+    createWrapper.unmount();
+    resetAuthState();
+  });
+
+  it("prevents initial form flash when /api/isWritable is public and shows 403 notice on RBAC denial", async () => {
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") {
+        return Promise.resolve({
+          json: () => Promise.resolve({ authProvider: "local", authRequired: true }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url === "/api/auth/me") {
+        return Promise.resolve({ ok: false, status: 401 });
+      }
+      if (url === "/api/isWritable") {
+        return Promise.resolve({ ok: true, status: 204 });
+      }
+      if (url.startsWith("/api/create")) {
+        return Promise.resolve({ ok: false, status: 403 });
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const createWrapper = mount(AppCreate, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          FilesDisplay: true,
+          GrowArea: {
+            emits: ["update:modelValue"],
+            props: ["modelValue"],
+            template: '<textarea :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+          },
+        },
+      },
+    });
+
+    await flushPromises();
+    expect(createWrapper.find("#otsAuthLockCard").exists()).toBe(true);
+    expect(createWrapper.find("#createSecretData").exists()).toBe(false);
+
+    // Simulate authenticated non-creator hitting 403 on submit -> renders #otsAuthForbiddenCard.
+    authState.authenticated = true;
+    await flushPromises();
+    expect(createWrapper.find("#createSecretData").exists()).toBe(true);
+    (createWrapper.vm.$data as { secret: string }).secret = "blocked-by-rbac";
+    await createWrapper.find("form").trigger("submit.prevent");
+    await vi.waitFor(() => {
+      expect(createWrapper.find("#otsAuthForbiddenCard").exists()).toBe(true);
+    }, { timeout: 5000 });
+
+    createWrapper.unmount();
+    resetAuthState();
   });
 });

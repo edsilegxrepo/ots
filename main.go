@@ -622,40 +622,17 @@ func (s *Server) handler() (http.Handler, int, error) {
 	r.HandleFunc("GET /{$}", s.handleIndex)
 	r.HandleFunc("/", s.assetDelivery)
 
-	hdl := http.NewCrossOriginProtection().Handler(r)
+	var hdl http.Handler = r
 
 	if s.cfg.IAMConfigFile != "" {
-		iamData, err := os.ReadFile(s.cfg.IAMConfigFile)
-		if err != nil {
-			return nil, ExitConfigError, fmt.Errorf("reading iam-config file '%s': %w", s.cfg.IAMConfigFile, err)
+		iamHdl, code, iamErr := s.setupIAMHandler(hdl)
+		if iamErr != nil {
+			return nil, code, iamErr
 		}
-		iamCfg, err := auth.LoadIAMConfig(iamData)
-		if err != nil {
-			return nil, ExitConfigError, fmt.Errorf("parsing iam-config YAML '%s': %w", s.cfg.IAMConfigFile, err)
-		}
-		var localAuth *auth.LocalAuthenticator
-		if iamCfg.Connector == "local" || iamCfg.UsersFilePath != "" {
-			localAuth, err = auth.NewLocalAuthenticator(iamCfg.UsersFilePath)
-			if err != nil && iamCfg.Connector == "local" {
-				return nil, ExitAuthError, fmt.Errorf("loading local users file '%s': %w", iamCfg.UsersFilePath, err)
-			}
-			if err != nil {
-				ensureLogger(s.logger).Warn("failed to load local users file", "path", iamCfg.UsersFilePath, "error", err)
-			}
-		}
-		authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, s.logger)
-		if err != nil {
-			return nil, ExitAuthError, fmt.Errorf("initializing IAM auth middleware: %w", err)
-		}
-		if s.api != nil && s.api.audit != nil {
-			authMW.WithAuditLogger(s.api.audit, getClientIP)
-		}
-		hdl = authMW.Handler(hdl)
-		ensureLogger(s.logger).Info("IAM Authentication middleware enabled",
-			"iam_config", s.cfg.IAMConfigFile,
-			"connector", iamCfg.Connector,
-		)
+		hdl = iamHdl
 	}
+
+	hdl = http.NewCrossOriginProtection().Handler(hdl)
 
 	hdl = s.securityHeadersMiddleware(hdl)
 	hdl = gzipMiddleware(hdl)
@@ -676,4 +653,45 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
+	iamData, err := os.ReadFile(s.cfg.IAMConfigFile)
+	if err != nil {
+		return nil, ExitConfigError, fmt.Errorf("reading iam-config file '%s': %w", s.cfg.IAMConfigFile, err)
+	}
+	iamCfg, err := auth.LoadIAMConfig(iamData)
+	if err != nil {
+		return nil, ExitConfigError, fmt.Errorf("parsing iam-config YAML '%s': %w", s.cfg.IAMConfigFile, err)
+	}
+	var localAuth *auth.LocalAuthenticator
+	if iamCfg.Connector == "local" || iamCfg.UsersFilePath != "" {
+		localAuth, err = auth.NewLocalAuthenticator(iamCfg.UsersFilePath)
+		if err != nil && iamCfg.Connector == "local" {
+			return nil, ExitAuthError, fmt.Errorf("loading local users file '%s': %w", iamCfg.UsersFilePath, err)
+		}
+		if err != nil {
+			ensureLogger(s.logger).Warn("failed to load local users file", "path", iamCfg.UsersFilePath, "error", err)
+		}
+	}
+	authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, s.logger)
+	if err != nil {
+		return nil, ExitAuthError, fmt.Errorf("initializing IAM auth middleware: %w", err)
+	}
+	authMW.WithClientIPResolver(getClientIP)
+	authMW.WithCookieSecurity(s.cfg.EnableTLS, isTrustedProxyRequest)
+	if s.api != nil {
+		if authMW.ActiveConnector() == "local" {
+			authMW.WithSessionStore(auth.NewSessionStoreForStorage(s.api.store, auth.DefaultSessionTTL))
+		}
+		if s.api.audit != nil {
+			authMW.WithAuditLogger(s.api.audit, getClientIP)
+		}
+		s.api.SetAuthMiddleware(authMW)
+	}
+	ensureLogger(s.logger).Info("IAM Authentication middleware enabled",
+		"iam_config", s.cfg.IAMConfigFile,
+		"connector", iamCfg.Connector,
+	)
+	return authMW.Handler(next), ExitSuccess, nil
 }

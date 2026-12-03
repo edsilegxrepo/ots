@@ -1,8 +1,8 @@
 # OTS Local Auth Login Form & Session Subsystem Specification (LOGIN_FORM_LOCALAUTH.md)
 
-**Document Version:** 1.0.0  
+**Document Version:** 1.1.0  
 **Target Audience:** Frontend Engineers, Backend Architects, Security Engineers  
-**Status:** Proposed / Deferred Design Blueprint *(0% implemented in v1.50.x; local auth currently challenges browsers/CLI via HTTP Basic Auth in `pkg/auth/middleware.go`. Any future session cookie implementation must gate the `Secure` attribute on TLS/`X-Forwarded-Proto`, specify Redis/in-memory session revocation, apply dual IP + per-account rate limiting, and keep existing `customization.Customize` keys intact on `/api/settings`.)*  
+**Status:** Implemented (`v1.50.8+` / Phase 8 — Local Login UI, stateful CSPRNG `SessionStore` for in-memory & Redis, dynamic `Secure` `HttpOnly; SameSite=Lax` cookies, dual IP+account rate limiting, `CrossOriginProtection` CSRF safety, and non-breaking `/api/settings` additive fields while preserving HTTP Basic Auth for CLI/API automation).  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -19,7 +19,7 @@ To eliminate reliance on browser-native HTTP Basic Auth popups, OTS incorporates
 |                                                                                   |
 |  1. WHO IS CREATING THE SECRET?                                                   |
 |     Authenticated via Native Vue 3 Login Form (users.yaml / Argon2id).            |
-|     Establishes HttpOnly Session Cookie or Session Header.                        |
+|     Establishes HttpOnly, SameSite=Lax Opaque Session Cookie (ots_session).       |
 |                                                                                   |
 |  2. WHAT IS INSIDE THE SECRET?                                                    |
 |     Zero-Knowledge Encryption preserved. AES-256-GCM client-side encryption key     |
@@ -57,8 +57,8 @@ sequenceDiagram
     API->>Auth: Verify Argon2id Hash in users.yaml
     Auth-->>API: Authentication Success (UserIdentity)
     
-    API-->>App: 200 OK (Set-Cookie: ots_session=...; HttpOnly; SameSite=Strict)
-    App->>User: Unlocks Secret Creation Form & Updates Navbar ("Logged in as bob")
+    API-->>App: 200 OK (Set-Cookie: ots_session=...; HttpOnly; SameSite=Lax)
+    App->>User: Unlocks Secret Creation Form & Updates Navbar (User badge "bob" + Sign Out)
     
     User->>App: Fills Secret Payload & Clicks "Create Secret"
     App->>App: Client-Side AES-256-GCM Encryption
@@ -71,17 +71,19 @@ sequenceDiagram
 ## 3. Backend REST API Endpoint Specification
 
 ### Endpoint 1: Query Auth Status (`GET /api/settings`)
-Exposes identity requirement metadata to the single-page application on initial page load.
+Exposes customization settings alongside non-breaking additive IAM status metadata (`authRequired`, `authProvider`) while preserving all `customization.Customize` keys verbatim:
 
 * **Request**: `GET /api/settings`
 * **Response `200 OK`**:
 ```json
 {
-  "appTitle": "OTS - One-Time Secret Engine",
+  "appTitle": "OTS - One Time Secrets",
+  "acceptedFileTypes": "",
+  "disableFileAttachment": false,
+  "maxAttachmentSizeTotal": 0,
+  "maxSecretSize": 119304647,
   "authRequired": true,
-  "authProvider": "local",
-  "maxAttachmentSizeBytes": 52428800,
-  "defaultExpirySeconds": 86400
+  "authProvider": "local"
 }
 ```
 
@@ -113,9 +115,9 @@ Authenticates local username and password against `users.yaml` (Argon2id).
 }
 ```
 * **Set-Cookie Header**:
-  `ots_session=<session_token>; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=28800`
+  `ots_session=<session_token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800` *(adds `Secure` dynamically when TLS or a trusted reverse proxy sends `X-Forwarded-Proto: https`)*
 
-* **Response `401 Unauthorized`** (Invalid Credentials):
+* **Response `401 Unauthorized`** (Invalid Credentials) / **`429 Too Many Requests`** (Dual IP+Account Backoff):
 ```json
 {
   "error": "Invalid username or password"
@@ -159,7 +161,7 @@ Terminates active user session and clears authentication cookies.
 }
 ```
 * **Set-Cookie Header**:
-  `ots_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
+  `ots_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0` *(adds `Secure` dynamically when TLS or trusted `X-Forwarded-Proto: https`)*
 
 ---
 
@@ -167,18 +169,19 @@ Terminates active user session and clears authentication cookies.
 
 ### Components Overview
 1. **`src/components/login-modal.vue`**:
-   - Modern glassmorphism card/modal overlay.
+   - Bootstrap 5 modal dialog overlay (`#otsLoginModal`) with Escape/backdrop dismiss.
    - Clean forms with username, password, show/hide password toggle, and loading spinners.
-   - Inline error banners for invalid credentials or network timeouts.
+   - Inline error banners for invalid credentials, rate limits (`429`), or network timeouts.
 
 2. **`src/components/navbar.vue` Integration**:
    - Displays user identity status on the top right navigation bar.
    - Unauthenticated: Displays **"Sign In"** button.
-   - Authenticated: Displays user badge (`Logged in as: bob`) with role pills (`DevOps`) and a **"Sign Out"** button.
+   - Authenticated: Displays user badge (`bob`) with up to 2 role pills (`DevOps`) and a **"Sign Out"** button (local connector only).
 
 3. **`src/components/create.vue` Guard**:
-   - If `authRequired: true` and user is unauthenticated, secret creation form displays an inline lock screen overlay with a direct button to trigger the Login Modal.
-   - If a `POST /api/create` request encounters a `401 Unauthorized` response, automatically intercept and open `login-modal.vue`.
+   - Waits for `authState.checked` + `/api/isWritable` before rendering the form (avoiding lock/form flicker on initial load).
+   - If `authRequired: true` and `authProvider === "local"` while unauthenticated, displays an inline lock card (`#otsAuthLockCard`) with a direct button to trigger the Login Modal (or `#otsAuthForbiddenCard` on `403` RBAC denial).
+   - If a `POST /api/create/raw` request encounters `401 Unauthorized` (local auth) or `403 Forbidden`, wipes/locks cleanly and opens `login-modal.vue` (or displays the insufficient-permissions card on `403`).
 
 ---
 
@@ -186,8 +189,8 @@ Terminates active user session and clears authentication cookies.
 
 | Threat Vector | Risk Level | Mitigation Strategy |
 | :--- | :--- | :--- |
-| **Credential Brute-Forcing** | High | Rate-limit `POST /api/auth/login` by IP (maximum 5 failed attempts per 15 minutes). |
+| **Credential Brute-Forcing** | High | Dual sliding-window rate limiting on `POST /api/auth/login` (5 failed attempts/15m per account AND 15 failed attempts/15m per IP, returning HTTP `429` with `Retry-After` before Argon2id hashing). |
 | **Password Hash Re-Hashing** | High | Verifies passwords using OWASP-compliant **Argon2id** (`m=64MB, t=3, p=4`) with constant-time string comparison (`subtle.ConstantTimeCompare`). |
-| **Session Hijacking / XSS** | High | Session tokens stored in `HttpOnly`, `SameSite=Strict`, `Secure` HTTP cookies (inaccessible to JavaScript `document.cookie`). |
-| **CSRF Attacks** | Medium | `SameSite=Strict` cookie enforcement prevents cross-site request forgery. |
+| **Session Hijacking / XSS** | High | CSPRNG 256-bit opaque tokens stored hashed (SHA-256) in stateful `SessionStore` (Memory TTL or Redis `SET`), issued via `HttpOnly`, `SameSite=Lax`, dynamically `Secure` HTTP cookies (inaccessible to JavaScript `document.cookie`), and invalidated immediately if disabled/deleted. |
+| **CSRF Attacks** | Medium | `SameSite=Lax` cookie enforcement paired with Go stdlib `http.NewCrossOriginProtection()` (`Sec-Fetch-Site` / `Origin`) prevents cross-site request forgery. |
 | **Zero-Knowledge Compromise** | Critical | Server authentication strictly controls access to `POST /api/create`. Decryption keys (`#` fragment) remain client-side only and are never exposed to auth endpoints. |

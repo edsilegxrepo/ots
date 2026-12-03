@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
@@ -168,7 +169,7 @@ test.describe('OTS UI E2E Browser Testing', () => {
     await page.locator('button.btn-success').click();
     await expect(page.locator('.alert.alert-danger')).toBeVisible({ timeout: 10000 });
 
-    // 2. Simulated 401 Unauthorized on /api/isWritable disables creation UI cleanly
+    // 2. Simulated 401 Unauthorized on /api/isWritable locks creation UI with Sign In prompt
     await page.route('**/api/isWritable', (route) =>
       route.fulfill({
         body: JSON.stringify({ error: 'Authentication required' }),
@@ -178,6 +179,188 @@ test.describe('OTS UI E2E Browser Testing', () => {
     );
     await page.goto('/');
     await expect(page.locator('#createSecretData')).toBeHidden({ timeout: 5000 });
+    await expect(page.locator('#otsAuthLockCard')).toBeVisible();
+  });
+
+  test('local auth login modal unlocks creation form and supports sign-out', async ({ page }) => {
+    let signedIn = false;
+
+    await page.route('**/api/settings', (route) =>
+      route.fulfill({
+        body: JSON.stringify({
+          acceptedFileTypes: '',
+          appTitle: 'OTS',
+          authProvider: 'local',
+          authRequired: true,
+          disableFileAttachment: false,
+          maxAttachmentSizeTotal: 10485760,
+        }),
+        contentType: 'application/json',
+        status: 200,
+      }),
+    );
+    await page.route('**/api/auth/me', (route) =>
+      route.fulfill({
+        body: JSON.stringify(
+          signedIn
+            ? { authenticated: true, groups: ['OTS-Creators'], provider: 'local', username: 'bob' }
+            : { authenticated: false },
+        ),
+        contentType: 'application/json',
+        status: signedIn ? 200 : 401,
+      }),
+    );
+    await page.route('**/api/isWritable', (route) =>
+      route.fulfill({
+        status: signedIn ? 204 : 401,
+      }),
+    );
+    await page.route('**/api/auth/login', (route) => {
+      signedIn = true;
+      return route.fulfill({
+        body: JSON.stringify({
+          status: 'success',
+          user: { groups: ['OTS-Creators'], provider: 'local', username: 'bob' },
+        }),
+        contentType: 'application/json',
+        status: 200,
+      });
+    });
+    await page.route('**/api/auth/logout', (route) => {
+      signedIn = false;
+      return route.fulfill({
+        body: JSON.stringify({ status: 'success' }),
+        contentType: 'application/json',
+        status: 200,
+      });
+    });
+
+    await page.goto('/');
+    await expect(page.locator('#otsAuthLockCard')).toBeVisible({ timeout: 5000 });
+    await page.locator('#otsLockSignInBtn').click();
+    await expect(page.locator('#otsLoginModal')).toBeVisible();
+
+    await page.locator('#loginUsername').fill('bob');
+    await page.locator('#loginPassword').fill('ValidPass123!');
+    await page.locator('#otsLoginSubmitBtn').click();
+
+    await expect(page.locator('#otsLoginModal')).toBeHidden();
+    await expect(page.locator('#otsUserBadge')).toContainText('bob');
+    await expect(page.locator('#createSecretData')).toBeVisible({ timeout: 5000 });
+
+    await page.locator('#otsLogoutBtn').click();
+    await expect(page.locator('#otsAuthLockCard')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#otsLoginBtn')).toBeVisible();
+  });
+
+  test('live local-auth IAM server enforces login modal, real cookie creation, and sign-out in Chromium', async ({ page }) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ots-e2e-iam-'));
+    const binExt = process.platform === 'win32' ? '.exe' : '';
+    const binPath = path.join(tmpDir, `ots-e2e${binExt}`);
+    const usersFile = path.join(tmpDir, 'users.yaml');
+    const iamFile = path.join(tmpDir, 'iam.yaml');
+
+    const port = await new Promise<number>((resolve, reject) => {
+      const srv = net.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        srv.close(() => {
+          if (addr && typeof addr === 'object') {
+            resolve(addr.port);
+          } else {
+            reject(new Error('failed to allocate port'));
+          }
+        });
+      });
+      srv.on('error', reject);
+    });
+
+    execFileSync(
+      'go',
+      ['run', '.', 'user', 'add', '--username', 'alice', '--groups', 'OTS-Creators', '--users-file', usersFile, '--password-stdin'],
+      { cwd: cliDir, input: 'ValidPass123!\n', timeout: 60000 },
+    );
+    fs.writeFileSync(
+      iamFile,
+      [
+        'enabled: true',
+        'connector: "local"',
+        `usersFilePath: ${JSON.stringify(usersFile)}`,
+        'protectedEndpoints: ["/api/create", "/api/create/raw"]',
+        'policy:',
+        '  defaultPolicy: "deny"',
+        '  allowedGroups: ["OTS-Creators"]',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    execFileSync('go', ['build', '-o', binPath, '.'], { cwd: repoRoot, timeout: 120000 });
+
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(binPath, ['--listen', `127.0.0.1:${port}`, '--storage-type', 'mem', '--iam-config', iamFile], {
+      cwd: repoRoot,
+      stdio: 'ignore',
+    });
+
+    try {
+      await expect
+        .poll(
+          async () => {
+            try {
+              const res = await fetch(`${baseUrl}/api/healthz`);
+              return res.status;
+            } catch {
+              return 0;
+            }
+          },
+          { timeout: 15000 },
+        )
+        .toBe(200);
+
+      await page.goto(baseUrl);
+      await expect(page.locator('#otsAuthLockCard')).toBeVisible({ timeout: 10000 });
+      await expect(page.locator('#createSecretData')).toBeHidden();
+
+      await page.locator('#otsLockSignInBtn').click();
+      await expect(page.locator('#otsLoginModal')).toBeVisible();
+
+      // Wrong password renders inline error
+      await page.locator('#loginUsername').fill('alice');
+      await page.locator('#loginPassword').fill('WrongPassword!');
+      await page.locator('#otsLoginSubmitBtn').click();
+      await expect(page.locator('#otsLoginModal .alert-danger')).toBeVisible({ timeout: 10000 });
+
+      // Valid password unlocks form and allows real encrypted secret creation + anonymous redemption
+      await page.locator('#loginPassword').fill('ValidPass123!');
+      await page.locator('#otsLoginSubmitBtn').click();
+      await expect(page.locator('#otsLoginModal')).toBeHidden({ timeout: 10000 });
+      await expect(page.locator('#otsUserBadge')).toContainText('alice');
+      await expect(page.locator('#createSecretData')).toBeVisible();
+
+      await page.locator('#createSecretData').fill('Real-IAM-Cookie-Secret');
+      await page.locator('form button[type="submit"]').click();
+      const shareInput = page.locator('input[readonly]').first();
+      await expect(shareInput).toBeVisible({ timeout: 10000 });
+      const secretUrl = await shareInput.inputValue();
+
+      await page.locator('#otsLogoutBtn').click();
+      await expect(page.locator('#otsAuthLockCard')).toBeVisible({ timeout: 5000 });
+
+      // Anonymous recipient still reads and burns without signing in
+      await page.goto(secretUrl);
+      await page.locator('button.btn-success').click();
+      await expect(page.locator('textarea[readonly]').first()).toHaveValue('Real-IAM-Cookie-Secret', { timeout: 10000 });
+    } finally {
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.killed) {
+          resolve();
+          return;
+        }
+        child.once('exit', () => resolve());
+        child.kill();
+      });
+      fs.rmSync(tmpDir, { force: true, maxRetries: 5, recursive: true, retryDelay: 200 });
+    }
   });
 
   test('CLI and Browser cross-decryption interoperability', async ({ page }) => {

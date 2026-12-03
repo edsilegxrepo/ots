@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/client"
@@ -44,6 +47,12 @@ var (
 		Short: "Delete a user account from users.yaml",
 		RunE:  runUserDelete,
 	}
+
+	userHashPasswordCmd = &cobra.Command{
+		Use:   "hash-password",
+		Short: "Generate an OWASP Argon2id password hash",
+		RunE:  runUserHashPassword,
+	}
 )
 
 func init() {
@@ -53,6 +62,7 @@ func init() {
 	userCmd.AddCommand(userListCmd)
 	userCmd.AddCommand(userDisableCmd)
 	userCmd.AddCommand(userDeleteCmd)
+	userCmd.AddCommand(userHashPasswordCmd)
 
 	// User Add Flags
 	userAddCmd.Flags().String("username", "", "Username for the new account (required)")
@@ -78,6 +88,9 @@ func init() {
 	userDeleteCmd.Flags().String("username", "", "Username to delete (required)")
 	userDeleteCmd.Flags().String("users-file", "/etc/ots/users.yaml", "Path to users.yaml file")
 	_ = userDeleteCmd.MarkFlagRequired("username")
+
+	// User Hash-Password Flags
+	userHashPasswordCmd.Flags().Bool("password-stdin", false, "Read password non-interactively from STDIN")
 }
 
 func runUserAdd(cmd *cobra.Command, _ []string) error {
@@ -132,11 +145,9 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 		CreatedAt: time.Now(),
 	}
 
-	if err := la.AddUser(record); err != nil {
-		return fmt.Errorf("failed to add user: %w", err)
-	}
-
-	if err := la.SaveUsers(); err != nil {
+	if err := la.UpdateUsers(func(dir auth.UserDirectory) (auth.UserDirectory, error) {
+		return auth.UpsertUser(dir, record), nil
+	}); err != nil {
 		return fmt.Errorf("failed to save users file '%s': %w", usersFile, err)
 	}
 
@@ -163,7 +174,7 @@ func resolveUserCredentials(provider string, passwordReader io.Reader) (password
 		if err != nil {
 			return "", "", fmt.Errorf("failed to read password from stdin: %w", err)
 		}
-		password = strings.TrimSpace(string(inputBytes))
+		password = strings.TrimRight(string(inputBytes), "\r\n")
 		if password == "" {
 			return "", "", fmt.Errorf("password read from stdin was empty")
 		}
@@ -251,23 +262,16 @@ func runUserDisable(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to load user authenticator: %w", err)
 	}
 
-	users := la.ListUsers()
-	found := false
-	for _, u := range users {
-		if strings.EqualFold(u.Username, username) {
-			u.Disabled = true
-			_ = la.AddUser(u)
-			found = true
-			break
+	if err := la.UpdateUsers(func(dir auth.UserDirectory) (auth.UserDirectory, error) {
+		for i, u := range dir.Users {
+			if strings.EqualFold(u.Username, username) {
+				dir.Users[i].Disabled = true
+				return dir, nil
+			}
 		}
-	}
-
-	if !found {
-		return fmt.Errorf("user '%s' not found", username)
-	}
-
-	if err := la.SaveUsers(); err != nil {
-		return fmt.Errorf("failed to save users file: %w", err)
+		return dir, fmt.Errorf("user '%s' not found", username)
+	}); err != nil {
+		return fmt.Errorf("disabling user %q: %w", username, err)
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "User '%s' has been disabled.\n", username)
@@ -289,4 +293,59 @@ func runUserDelete(cmd *cobra.Command, _ []string) error {
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "User '%s' deleted successfully.\n", username)
 	return nil
+}
+
+func runUserHashPassword(cmd *cobra.Command, _ []string) error {
+	passwordStdin, _ := cmd.Flags().GetBool("password-stdin")
+	password, err := readPasswordForHashing(cmd, passwordStdin)
+	if err != nil {
+		return err
+	}
+
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return fmt.Errorf("failed to generate Argon2id hash: %w", err)
+	}
+
+	_, _ = fmt.Fprintln(cmd.OutOrStdout(), hash)
+	return nil
+}
+
+func readPasswordForHashing(cmd *cobra.Command, forceStdin bool) (string, error) {
+	fd := os.Stdin.Fd()
+	isTTY := !forceStdin && cmd.InOrStdin() == os.Stdin && fd <= math.MaxInt && term.IsTerminal(int(fd))
+	if !isTTY {
+		raw, err := io.ReadAll(cmd.InOrStdin())
+		if err != nil {
+			return "", fmt.Errorf("reading password from stdin: %w", err)
+		}
+		pw := strings.TrimRight(string(raw), "\r\n")
+		if pw == "" {
+			return "", fmt.Errorf("password input was empty")
+		}
+		return pw, nil
+	}
+
+	errOut := cmd.ErrOrStderr()
+	_, _ = fmt.Fprint(errOut, "Enter Password: ")
+	passBytes, err := term.ReadPassword(int(fd))
+	_, _ = fmt.Fprintln(errOut)
+	if err != nil {
+		return "", fmt.Errorf("reading interactive password: %w", err)
+	}
+
+	_, _ = fmt.Fprint(errOut, "Confirm Password: ")
+	confirmBytes, err := term.ReadPassword(int(fd))
+	_, _ = fmt.Fprintln(errOut)
+	if err != nil {
+		return "", fmt.Errorf("reading password confirmation: %w", err)
+	}
+
+	if !bytes.Equal(passBytes, confirmBytes) {
+		return "", fmt.Errorf("passwords do not match")
+	}
+	if len(passBytes) == 0 {
+		return "", fmt.Errorf("password cannot be empty")
+	}
+	return string(passBytes), nil
 }

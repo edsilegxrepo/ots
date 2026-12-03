@@ -1572,3 +1572,198 @@ func TestPhase7AuditBinaryFlagsAndGracefulDrainE2E(t *testing.T) {
 	assert.Contains(t, string(serverLog), "buffer_size=10000")
 	assert.Contains(t, string(serverLog), "fail_closed=true")
 }
+
+// TestPhase8LocalLoginSessionFlowE2E verifies login/me/logout endpoints, opaque HttpOnly cookies,
+// CSRF enforcement with cookies, dual rate limiting, /api/settings auth metadata, Basic Auth fallback,
+// and Redis-backed SessionStore via miniredis.
+func TestPhase8LocalLoginSessionFlowE2E(t *testing.T) {
+	tmpDir := t.TempDir()
+	iamFile := writeRegressionLocalIAMConfig(t, tmpDir)
+
+	prevIAM := cfg.IAMConfigFile
+	prevListen := cfg.Listen
+	cfg.IAMConfigFile = iamFile
+	cfg.Listen = "127.0.0.1:0"
+	defer func() {
+		cfg.IAMConfigFile = prevIAM
+		cfg.Listen = prevListen
+	}()
+
+	mr := miniredis.RunT(t)
+	store, err := factory.CreateStorageEngine("redis://" + mr.Addr())
+	require.NoError(t, err)
+	defer closeStoreIfNeeded(store)
+
+	collector := metrics.New()
+	api := NewAPI(store, collector)
+	defer func() { _ = api.Close() }()
+
+	hdl, exitCode, err := setupHTTPHandler(api)
+	require.NoError(t, err)
+	require.Equal(t, ExitSuccess, exitCode)
+
+	srv := httptest.NewServer(hdl)
+	defer srv.Close()
+
+	verifyPhase8LocalSessionEndpoints(t, srv.URL, mr)
+}
+
+func verifyPhase8LocalSessionEndpoints(t *testing.T, baseURL string, mr *miniredis.Miniredis) {
+	t.Helper()
+
+	// 1. /api/settings preserves existing config fields + adds authRequired/authProvider.
+	sResp := mustDoRequest(t, http.MethodGet, baseURL+"/api/settings", nil, nil)
+	var settings map[string]any
+	require.NoError(t, json.NewDecoder(sResp.Body).Decode(&settings))
+	_ = sResp.Body.Close()
+	assert.Equal(t, http.StatusOK, sResp.StatusCode)
+	assert.Equal(t, true, settings["authRequired"])
+	assert.Equal(t, "local", settings["authProvider"])
+	assert.Contains(t, settings, "acceptedFileTypes")
+
+	// 2. Unauthenticated /api/auth/me returns 401 JSON without Basic challenge header.
+	meUnauth := mustDoRequest(t, http.MethodGet, baseURL+"/api/auth/me", nil, nil)
+	_ = meUnauth.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, meUnauth.StatusCode)
+	assert.Empty(t, meUnauth.Header.Get("WWW-Authenticate"))
+
+	// 3. Valid login sets HttpOnly SameSite=Lax ots_session cookie and stores SHA-256 key in Redis.
+	loginResp := mustDoRequest(t, http.MethodPost, baseURL+"/api/auth/login",
+		map[string]string{"Content-Type": "application/json"},
+		strings.NewReader(`{"username":"alice","password":"ValidPass123!"}`))
+	_ = loginResp.Body.Close()
+	require.Equal(t, http.StatusOK, loginResp.StatusCode)
+	require.NotEmpty(t, loginResp.Cookies())
+	sessionCookie := loginResp.Cookies()[0]
+	assert.Equal(t, auth.SessionCookieName, sessionCookie.Name)
+	assert.True(t, sessionCookie.HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, sessionCookie.SameSite)
+	assert.False(t, sessionCookie.Secure)
+
+	hasRedisSession := false
+	for _, k := range mr.Keys() {
+		if strings.HasPrefix(k, "io.ots.session:") {
+			hasRedisSession = true
+			assert.NotContains(t, k, sessionCookie.Value)
+		}
+	}
+	assert.True(t, hasRedisSession, "RedisSessionStore must persist hashed session token in Redis")
+
+	// 4. Session cookie authorizes /api/auth/me, /api/create/raw, CSRF blocks cross-site, logout revokes, and Basic Auth fallback works.
+	verifyPhase8SessionActionsAndLogout(t, baseURL, sessionCookie)
+
+	// 5. Verify guest_u 403 RBAC, per-IP 429 on /api/auth/login without audit logger, and auth audit path sanitization.
+	verifyPhase8RBACAndLoginRateLimit(t, baseURL)
+}
+
+func verifyPhase8RBACAndLoginRateLimit(t *testing.T, baseURL string) {
+	t.Helper()
+
+	guestLogin := mustDoRequest(t, http.MethodPost, baseURL+"/api/auth/login",
+		map[string]string{"Content-Type": "application/json"},
+		strings.NewReader(`{"username":"guest_u","password":"ValidPass123!"}`))
+	_ = guestLogin.Body.Close()
+	require.Equal(t, http.StatusOK, guestLogin.StatusCode)
+	require.NotEmpty(t, guestLogin.Cookies())
+	guestCookie := guestLogin.Cookies()[0]
+
+	wReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/isWritable", nil)
+	require.NoError(t, err)
+	wReq.AddCookie(guestCookie)
+	wResp, err := http.DefaultClient.Do(wReq)
+	require.NoError(t, err)
+	_ = wResp.Body.Close()
+	assert.Equal(t, http.StatusForbidden, wResp.StatusCode)
+
+	// Trigger per-account/per-IP 429 via HTTP without audit logger attached (verifies WithClientIPResolver).
+	for range 5 {
+		badResp := mustDoRequest(t, http.MethodPost, baseURL+"/api/auth/login",
+			map[string]string{"Content-Type": "application/json"},
+			strings.NewReader(`{"username":"guest_u","password":"WrongPassword!"}`))
+		_ = badResp.Body.Close()
+		assert.Equal(t, http.StatusUnauthorized, badResp.StatusCode)
+	}
+	rateResp := mustDoRequest(t, http.MethodPost, baseURL+"/api/auth/login",
+		map[string]string{"Content-Type": "application/json"},
+		strings.NewReader(`{"username":"guest_u","password":"ValidPass123!"}`))
+	_ = rateResp.Body.Close()
+	assert.Equal(t, http.StatusTooManyRequests, rateResp.StatusCode)
+	assert.NotEmpty(t, rateResp.Header.Get("Retry-After"))
+
+	assert.Equal(t, "/api/auth/login", audit.SanitizeAuditPath("/auth/login"))
+	assert.Equal(t, "/api/auth/logout", audit.SanitizeAuditPath("/auth/logout"))
+}
+
+func verifyPhase8SessionActionsAndLogout(t *testing.T, baseURL string, sessionCookie *http.Cookie) {
+	t.Helper()
+
+	meReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/auth/me", nil)
+	require.NoError(t, err)
+	meReq.AddCookie(sessionCookie)
+	meResp, err := http.DefaultClient.Do(meReq)
+	require.NoError(t, err)
+	var meBody map[string]any
+	require.NoError(t, json.NewDecoder(meResp.Body).Decode(&meBody))
+	_ = meResp.Body.Close()
+	assert.Equal(t, http.StatusOK, meResp.StatusCode)
+	assert.Equal(t, true, meBody["authenticated"])
+	assert.Equal(t, "alice", meBody["username"])
+
+	createReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/create/raw", strings.NewReader("phase8-session-secret"))
+	require.NoError(t, err)
+	createReq.Header.Set("Content-Type", "application/octet-stream")
+	createReq.AddCookie(sessionCookie)
+	cResp, err := http.DefaultClient.Do(createReq)
+	require.NoError(t, err)
+	var created apiResponse
+	require.NoError(t, json.NewDecoder(cResp.Body).Decode(&created))
+	_ = cResp.Body.Close()
+	require.Equal(t, http.StatusCreated, cResp.StatusCode)
+	require.NotEmpty(t, created.SecretID)
+
+	// Cross-origin CSRF with valid session cookie is rejected with 403 Forbidden.
+	csrfReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/create/raw", strings.NewReader("csrf-blocked"))
+	require.NoError(t, err)
+	csrfReq.Header.Set("Content-Type", "application/octet-stream")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfReq.AddCookie(sessionCookie)
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	require.NoError(t, err)
+	_ = csrfResp.Body.Close()
+	assert.Equal(t, http.StatusForbidden, csrfResp.StatusCode)
+
+	// Recipient can redeem anonymously.
+	rGet := mustDoRequest(t, http.MethodGet, baseURL+"/api/get/"+created.SecretID, map[string]string{"Accept": "application/octet-stream"}, nil)
+	rawGot, err := io.ReadAll(rGet.Body)
+	require.NoError(t, err)
+	_ = rGet.Body.Close()
+	assert.Equal(t, http.StatusOK, rGet.StatusCode)
+	assert.Equal(t, "phase8-session-secret", string(rawGot))
+
+	// 5. Logout revokes session cookie cleanly.
+	outReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/auth/logout", nil)
+	require.NoError(t, err)
+	outReq.AddCookie(sessionCookie)
+	outResp, err := http.DefaultClient.Do(outReq)
+	require.NoError(t, err)
+	_ = outResp.Body.Close()
+	assert.Equal(t, http.StatusOK, outResp.StatusCode)
+
+	meAfterReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/auth/me", nil)
+	require.NoError(t, err)
+	meAfterReq.AddCookie(sessionCookie)
+	meAfterResp, err := http.DefaultClient.Do(meAfterReq)
+	require.NoError(t, err)
+	_ = meAfterResp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, meAfterResp.StatusCode)
+
+	// 6. Basic Auth continues working for CLI/API automation.
+	basicReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/create/raw", strings.NewReader("cli-basic-ok"))
+	require.NoError(t, err)
+	basicReq.Header.Set("Content-Type", "application/octet-stream")
+	basicReq.SetBasicAuth("alice", "ValidPass123!")
+	basicResp, err := http.DefaultClient.Do(basicReq)
+	require.NoError(t, err)
+	_ = basicResp.Body.Close()
+	assert.Equal(t, http.StatusCreated, basicResp.StatusCode)
+}

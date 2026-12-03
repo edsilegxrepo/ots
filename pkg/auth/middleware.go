@@ -2,9 +2,14 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,22 +19,53 @@ import (
 // UserIdentityContextKey is the request context key used to retrieve authenticated UserIdentity.
 const UserIdentityContextKey = contextKey("user_identity")
 
-const auditMicrosPerMillis = 1000.0
+const (
+	auditMicrosPerMillis = 1000.0
+	maxLoginBodyBytes    = 4096
+)
 
-type contextKey string
+type (
+	contextKey string
 
-// AuthMiddleware wraps HTTP handlers to enforce ForwardAuth / Local Basic authentication and RBAC policies.
-//
-//nolint:revive // AuthMiddleware is explicit and descriptive for callers
-type AuthMiddleware struct {
-	config      IAMConfig
-	forwardAuth *ForwardAuthAuthenticator
-	localAuth   *LocalAuthenticator
-	logger      *slog.Logger
-	rbac        *RBACEvaluator
-	audit       *audit.Logger
-	clientIP    func(*http.Request) string
-}
+	// AuthMiddleware wraps HTTP handlers to enforce ForwardAuth / Local Basic & Session authentication and RBAC policies.
+	//
+	//nolint:revive // AuthMiddleware is explicit and descriptive for callers
+	AuthMiddleware struct {
+		config            IAMConfig
+		forwardAuth       *ForwardAuthAuthenticator
+		localAuth         *LocalAuthenticator
+		sessionStore      SessionStore
+		loginLimiter      *loginRateLimiter
+		logger            *slog.Logger
+		rbac              *RBACEvaluator
+		audit             *audit.Logger
+		clientIP          func(*http.Request) string
+		tlsEnabled        bool
+		trustedProxyCheck func(*http.Request) bool
+	}
+
+	loginRequest struct {
+		Username string `json:"username"`
+		Password string `json:"password"` //#nosec:G117 // Login request payload password field
+	}
+
+	userIdentityJSON struct {
+		Username string          `json:"username"`
+		Email    string          `json:"email,omitempty"`
+		Groups   json.RawMessage `json:"groups"`
+		Provider string          `json:"provider"`
+	}
+
+	authResolution struct {
+		identity      *UserIdentity
+		providerLabel string
+		retryAfter    time.Duration
+		authErr       error
+	}
+)
+
+// ErrTooManyAttempts is returned when login or Basic Auth brute-force backoff limits trigger.
+var ErrTooManyAttempts = errors.New("too many authentication attempts")
 
 // NewAuthMiddleware initializes authentication middleware based on IAMConfig using a discard logger.
 func NewAuthMiddleware(cfg IAMConfig, localAuth *LocalAuthenticator) (*AuthMiddleware, error) {
@@ -81,49 +117,142 @@ func NewAuthMiddlewareWithLogger(cfg IAMConfig, localAuth *LocalAuthenticator, l
 		return nil, fmt.Errorf("unsupported IAM connector %q", cfg.Connector)
 	}
 
+	if am.localAuth != nil {
+		am.sessionStore = NewMemorySessionStore(DefaultSessionTTL)
+		am.loginLimiter = newLoginRateLimiter(defaultLoginIPLimit, defaultLoginAccountLimit, defaultLoginWindow)
+	}
+
 	return am, nil
 }
 
-// Handler returns HTTP middleware handler.
+// ActiveConnector returns the resolved runtime authentication connector ("local", "forwardauth", or "").
+func (am *AuthMiddleware) ActiveConnector() string {
+	if am == nil || !am.config.Enabled {
+		return ""
+	}
+	if am.forwardAuth != nil {
+		return "forwardauth"
+	}
+	if am.localAuth != nil {
+		return "local"
+	}
+	return strings.ToLower(strings.TrimSpace(am.config.Connector))
+}
+
+// Close releases session store and login rate-limiter background resources.
+func (am *AuthMiddleware) Close() error {
+	if am == nil {
+		return nil
+	}
+	if am.loginLimiter != nil {
+		am.loginLimiter.Close()
+	}
+	if am.sessionStore != nil {
+		if err := am.sessionStore.Close(); err != nil {
+			return fmt.Errorf("closing auth session store: %w", err)
+		}
+	}
+	return nil
+}
+
+// Enabled reports whether IAM authentication enforcement is active.
+func (am *AuthMiddleware) Enabled() bool {
+	return am != nil && am.config.Enabled
+}
+
+// HandleLogin validates local credentials, applies dual IP+account backoff, and issues an HttpOnly opaque cookie.
+func (am *AuthMiddleware) HandleLogin(w http.ResponseWriter, r *http.Request) {
+	if !am.Enabled() || am.ActiveConnector() != "local" || am.localAuth == nil || am.sessionStore == nil {
+		am.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Local authentication is not enabled"})
+		return
+	}
+
+	start := time.Now()
+	req, clientIP, ok := am.decodeLoginRequest(w, r, start)
+	if !ok {
+		return
+	}
+
+	if blocked, retryAfter := am.loginLimiter.IsBlocked(clientIP, req.Username); blocked {
+		am.respondTooManyAttempts(w, r, req.Username, "local", "login", retryAfter, start)
+		return
+	}
+
+	identity, authErr := am.localAuth.AuthenticateCredentials(req.Username, req.Password)
+	if authErr != nil || identity == nil {
+		am.handleLoginFailure(w, r, req.Username, clientIP, authErr, start)
+		return
+	}
+
+	am.issueLoginSession(w, r, identity, req.Username, start)
+}
+
+// HandleLogout revokes any server-side session token and clears the session cookie cleanly.
+func (am *AuthMiddleware) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	if am != nil && am.sessionStore != nil {
+		if cookie, err := r.Cookie(SessionCookieName); err == nil && cookie.Value != "" {
+			if ident, getErr := am.sessionStore.Get(cookie.Value); getErr == nil && ident != nil {
+				if !am.emitLogoutAudit(w, r, audit.Actor{
+					User:         ident.Username,
+					Groups:       ident.Groups,
+					AuthProvider: ident.Provider,
+				}, http.StatusOK, start) {
+					return
+				}
+			}
+			if delErr := am.sessionStore.Delete(cookie.Value); delErr != nil {
+				ensureLogger(am.logger).Warn("revoking session token on logout", "error", delErr)
+			}
+		}
+	}
+	am.setSessionCookie(w, r, "", -1, time.Unix(0, 0).UTC())
+	am.writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "success",
+		"message": "Logged out successfully",
+	})
+}
+
+// HandleMe reports current authentication status and active identity claims without triggering Basic Auth popups.
+func (am *AuthMiddleware) HandleMe(w http.ResponseWriter, r *http.Request) {
+	identity := am.resolveRequestIdentity(r)
+	if identity == nil {
+		am.writeJSON(w, http.StatusUnauthorized, map[string]any{"authenticated": false})
+		return
+	}
+
+	wire := toIdentityJSON(identity)
+	am.writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"username":      wire.Username,
+		"email":         wire.Email,
+		"groups":        wire.Groups,
+		"provider":      wire.Provider,
+	})
+}
+
+// Handler returns the HTTP middleware handler enforcing authentication and RBAC on protected endpoints.
 func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !am.config.Enabled {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		if !am.rbac.IsProtectedEndpoint(r.URL.Path) {
+		if !am.config.Enabled || isAuthSessionRoute(r.URL.Path) || !am.rbac.IsProtectedEndpoint(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
 		start := time.Now()
-		var identity *UserIdentity
-		var authErr error
+		res := am.resolveProtectedIdentity(r)
 
-		connector := strings.ToLower(strings.TrimSpace(am.config.Connector))
-		providerLabel := connector
-		switch {
-		case (connector == "forwardauth" || connector == "") && am.forwardAuth != nil:
-			providerLabel = "forwardauth"
-			identity, authErr = am.forwardAuth.Authenticate(r)
-		case (connector == "local" || connector == "") && am.localAuth != nil:
-			providerLabel = "local"
-			identity, authErr = am.localAuth.AuthenticateBasic(r)
-		}
-		if providerLabel == "" {
-			providerLabel = "unknown"
-		}
-
-		logger := am.logger
-		if logger == nil {
-			logger = slog.New(slog.DiscardHandler)
-		}
-
-		if identity == nil {
-			am.handleUnauthenticated(w, r, logger, providerLabel, authErr, start)
+		logger := ensureLogger(am.logger)
+		if errors.Is(res.authErr, ErrTooManyAttempts) {
+			userAttempt, _, _ := r.BasicAuth()
+			am.respondTooManyAttempts(w, r, userAttempt, res.providerLabel, "auth_check", res.retryAfter, start)
 			return
 		}
+		if res.identity == nil {
+			am.handleUnauthenticated(w, r, logger, res.providerLabel, res.authErr, start)
+			return
+		}
+		identity := res.identity
 
 		// Evaluate RBAC authorization policy
 		if !am.rbac.IsAuthorized(identity) {
@@ -162,14 +291,117 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 // WithAuditLogger attaches an optional async NDJSON audit logger and client IP resolver.
 func (am *AuthMiddleware) WithAuditLogger(l *audit.Logger, clientIPFn func(*http.Request) string) *AuthMiddleware {
 	am.audit = l
+	if clientIPFn != nil {
+		am.clientIP = clientIPFn
+	}
+	return am
+}
+
+// WithClientIPResolver configures the trusted-proxy-aware client IP resolver for rate limiting and cookies.
+func (am *AuthMiddleware) WithClientIPResolver(clientIPFn func(*http.Request) string) *AuthMiddleware {
 	am.clientIP = clientIPFn
 	return am
 }
 
-func (am *AuthMiddleware) emitAuthAudit(
+// WithCookieSecurity configures TLS and trusted-proxy detection for gating the Secure cookie flag.
+func (am *AuthMiddleware) WithCookieSecurity(tlsEnabled bool, trustedProxyFn func(*http.Request) bool) *AuthMiddleware {
+	am.tlsEnabled = tlsEnabled
+	am.trustedProxyCheck = trustedProxyFn
+	return am
+}
+
+// WithSessionStore replaces the session store (closing any previously auto-initialized store cleanly).
+func (am *AuthMiddleware) WithSessionStore(store SessionStore) *AuthMiddleware {
+	if am.sessionStore != nil && am.sessionStore != store {
+		_ = am.sessionStore.Close()
+	}
+	am.sessionStore = store
+	return am
+}
+
+func (am *AuthMiddleware) authenticateLocal(r *http.Request) (*UserIdentity, time.Duration, error) {
+	if identity := am.authenticateSessionCookie(r); identity != nil {
+		return identity, 0, nil
+	}
+	username, password, ok := r.BasicAuth()
+	if !ok || username == "" {
+		return nil, 0, ErrInvalidCredentials
+	}
+
+	clientIP := am.resolveClientIP(r)
+	if blocked, retryAfter := am.loginLimiter.IsBlocked(clientIP, username); blocked {
+		return nil, retryAfter, ErrTooManyAttempts
+	}
+
+	identity, err := am.localAuth.AuthenticateCredentials(username, password)
+	if err != nil {
+		if isExpectedAuthFailure(err) {
+			am.loginLimiter.RecordFailure(clientIP, username)
+		}
+		return nil, 0, err
+	}
+
+	am.loginLimiter.ClearAccount(username)
+	return identity, 0, nil
+}
+
+func (am *AuthMiddleware) authenticateSessionCookie(r *http.Request) *UserIdentity {
+	if am.sessionStore == nil || am.localAuth == nil {
+		return nil
+	}
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return nil
+	}
+	identity, err := am.sessionStore.Get(cookie.Value)
+	if err != nil || identity == nil {
+		if err != nil && !errors.Is(err, ErrSessionNotFound) {
+			ensureLogger(am.logger).Warn("session store lookup failed", "error", err)
+		}
+		return nil
+	}
+	// Re-verify live account status and current RBAC groups on disk so disabled/deleted accounts lose access immediately.
+	resolved, err := am.localAuth.ResolveActiveIdentity(identity.Username)
+	if err != nil {
+		if isExpectedAuthFailure(err) {
+			_ = am.sessionStore.Delete(cookie.Value)
+		} else {
+			ensureLogger(am.logger).Warn("resolving active user identity for session", "username", identity.Username, "error", err)
+		}
+		return nil
+	}
+	return resolved
+}
+
+func (am *AuthMiddleware) decodeLoginRequest(w http.ResponseWriter, r *http.Request, start time.Time) (loginRequest, string, bool) {
+	var req loginRequest
+	decErr := json.NewDecoder(io.LimitReader(r.Body, maxLoginBodyBytes)).Decode(&req)
+	req.Username = strings.TrimSpace(req.Username)
+	clientIP := am.resolveClientIP(r)
+
+	if decErr == nil && req.Username != "" && req.Password != "" {
+		return req, clientIP, true
+	}
+
+	userLabel := req.Username
+	if userLabel == "" {
+		userLabel = "unknown"
+	}
+	if !am.emitLoginAudit(w, r, audit.EventAuthFailure, audit.Actor{
+		User:         userLabel,
+		AuthProvider: "local",
+	}, http.StatusUnauthorized, start) {
+		return req, clientIP, false
+	}
+	am.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid username or password"})
+	return req, clientIP, false
+}
+
+func (am *AuthMiddleware) emitAuditRecord(
 	w http.ResponseWriter,
 	r *http.Request,
 	evType string,
+	accessType string,
 	actor audit.Actor,
 	status int,
 	start time.Time,
@@ -177,17 +409,13 @@ func (am *AuthMiddleware) emitAuthAudit(
 	if am.audit == nil {
 		return true
 	}
-	clientIP := r.RemoteAddr
-	if am.clientIP != nil {
-		clientIP = am.clientIP(r)
-	}
-	actor.IP = clientIP
+	actor.IP = am.resolveClientIP(r)
 	actor.UserAgent = r.UserAgent()
 	err := am.audit.Emit(audit.Event{
 		EventType: evType,
 		Actor:     actor,
 		Access: audit.Access{
-			Type:       "auth_check",
+			Type:       accessType,
 			HTTPMethod: r.Method,
 			Path:       audit.SanitizeAuditPath(r.URL.Path),
 			StatusCode: status,
@@ -201,6 +429,35 @@ func (am *AuthMiddleware) emitAuthAudit(
 		return false
 	}
 	return true
+}
+
+func (am *AuthMiddleware) emitAuthAudit(w http.ResponseWriter, r *http.Request, evType string, actor audit.Actor, status int, start time.Time) bool {
+	return am.emitAuditRecord(w, r, evType, "auth_check", actor, status, start)
+}
+
+func (am *AuthMiddleware) emitLoginAudit(w http.ResponseWriter, r *http.Request, evType string, actor audit.Actor, status int, start time.Time) bool {
+	return am.emitAuditRecord(w, r, evType, "login", actor, status, start)
+}
+
+func (am *AuthMiddleware) emitLogoutAudit(w http.ResponseWriter, r *http.Request, actor audit.Actor, status int, start time.Time) bool {
+	return am.emitAuditRecord(w, r, audit.EventAuthSuccess, "logout", actor, status, start)
+}
+
+func (am *AuthMiddleware) handleLoginFailure(w http.ResponseWriter, r *http.Request, username, clientIP string, authErr error, start time.Time) {
+	if isExpectedAuthFailure(authErr) {
+		am.loginLimiter.RecordFailure(clientIP, username)
+		if !am.emitLoginAudit(w, r, audit.EventAuthFailure, audit.Actor{
+			User:         username,
+			AuthProvider: "local",
+		}, http.StatusUnauthorized, start) {
+			return
+		}
+		am.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid username or password"})
+		return
+	}
+
+	ensureLogger(am.logger).Error("authenticating local user credentials", "username", username, "error", authErr)
+	am.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Authentication service temporarily unavailable"})
 }
 
 func (am *AuthMiddleware) handleUnauthenticated(
@@ -233,10 +490,182 @@ func (am *AuthMiddleware) handleUnauthenticated(
 	_, _ = w.Write([]byte(`{"error":"Authentication required"}`))
 }
 
+func (am *AuthMiddleware) isSecureRequest(r *http.Request) bool {
+	if am != nil && am.tlsEnabled {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if am != nil && am.trustedProxyCheck != nil && am.trustedProxyCheck(r) {
+		proto := firstCommaToken(r.Header.Get("X-Forwarded-Proto"))
+		return strings.EqualFold(proto, "https")
+	}
+	return false
+}
+
+func (am *AuthMiddleware) issueLoginSession(w http.ResponseWriter, r *http.Request, identity *UserIdentity, rawUsername string, start time.Time) {
+	if prev, cookieErr := r.Cookie(SessionCookieName); cookieErr == nil && prev.Value != "" {
+		_ = am.sessionStore.Delete(prev.Value)
+	}
+
+	token, err := am.sessionStore.Create(identity)
+	if err != nil {
+		ensureLogger(am.logger).Error("creating auth session token", "error", err)
+		am.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not create session"})
+		return
+	}
+
+	if !am.emitLoginAudit(w, r, audit.EventAuthSuccess, audit.Actor{
+		User:         identity.Username,
+		Groups:       identity.Groups,
+		AuthProvider: identity.Provider,
+	}, http.StatusOK, start) {
+		_ = am.sessionStore.Delete(token)
+		return
+	}
+
+	am.loginLimiter.ClearAccount(rawUsername)
+	am.setSessionCookie(w, r, token, int(DefaultSessionTTL.Seconds()), time.Time{})
+	am.writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "success",
+		"message": "Authenticated successfully",
+		"user":    toIdentityJSON(identity),
+	})
+}
+
+func (am *AuthMiddleware) resolveClientIP(r *http.Request) string {
+	if am != nil && am.clientIP != nil {
+		return am.clientIP(r)
+	}
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func (am *AuthMiddleware) resolveProtectedIdentity(r *http.Request) authResolution {
+	connector := strings.ToLower(strings.TrimSpace(am.config.Connector))
+	res := authResolution{providerLabel: connector}
+	switch {
+	case (connector == "forwardauth" || connector == "") && am.forwardAuth != nil:
+		res.providerLabel = "forwardauth"
+		res.identity, res.authErr = am.forwardAuth.Authenticate(r)
+	case (connector == "local" || connector == "") && am.localAuth != nil:
+		res.providerLabel = "local"
+		res.identity, res.retryAfter, res.authErr = am.authenticateLocal(r)
+	}
+	if res.providerLabel == "" {
+		res.providerLabel = "unknown"
+	}
+	return res
+}
+
+func (am *AuthMiddleware) resolveRequestIdentity(r *http.Request) *UserIdentity {
+	if am == nil || !am.Enabled() {
+		return nil
+	}
+	return am.resolveProtectedIdentity(r).identity
+}
+
+func (am *AuthMiddleware) respondTooManyAttempts(w http.ResponseWriter, r *http.Request, username, providerLabel, accessType string, retryAfter time.Duration, start time.Time) {
+	if username == "" {
+		username = "unknown"
+	}
+	if !am.emitAuditRecord(w, r, audit.EventAuthFailure, accessType, audit.Actor{
+		User:         username,
+		AuthProvider: providerLabel,
+	}, http.StatusTooManyRequests, start) {
+		return
+	}
+	seconds := max(1, int(retryAfter.Seconds()))
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	am.writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too many login attempts; please try again later"})
+}
+
+func (am *AuthMiddleware) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int, expires time.Time) {
+	c := &http.Cookie{ //#nosec:G124 -- Secure gated dynamically on TLS / trusted X-Forwarded-Proto for HTTP localhost compatibility
+		Name:     SessionCookieName,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   am.isSecureRequest(r),
+		MaxAge:   maxAge,
+	}
+	if !expires.IsZero() {
+		c.Expires = expires
+	}
+	http.SetCookie(w, c)
+}
+
+func (am *AuthMiddleware) writeJSON(w http.ResponseWriter, status int, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		ensureLogger(am.logger).Error("encoding auth JSON payload", "error", err)
+		http.Error(w, `{"error":"internal serialization error"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, max-age=0")
+	w.WriteHeader(status)
+	if _, err := w.Write(raw); err != nil {
+		ensureLogger(am.logger).Error("writing auth JSON response", "error", err)
+	}
+}
+
 // GetUserIdentity retrieves authenticated UserIdentity from request context.
 func GetUserIdentity(r *http.Request) *UserIdentity {
 	if identity, ok := r.Context().Value(UserIdentityContextKey).(*UserIdentity); ok {
 		return identity
 	}
 	return nil
+}
+
+func ensureLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
+func firstCommaToken(v string) string {
+	token, _, _ := strings.Cut(v, ",")
+	return strings.TrimSpace(token)
+}
+
+func isAuthSessionRoute(path string) bool {
+	switch path {
+	case "/api/auth/login", "/api/auth/logout", "/api/auth/me",
+		"/auth/login", "/auth/logout", "/auth/me":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExpectedAuthFailure(err error) bool {
+	return errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUserDisabled) || errors.Is(err, ErrUserNotFound)
+}
+
+func toIdentityJSON(ident *UserIdentity) userIdentityJSON {
+	groupsJSON := json.RawMessage("[]")
+	if len(ident.Groups) > 0 {
+		if encoded, err := json.Marshal(ident.Groups); err == nil {
+			groupsJSON = encoded
+		}
+	}
+	return userIdentityJSON{
+		Username: ident.Username,
+		Email:    ident.Email,
+		Groups:   groupsJSON,
+		Provider: ident.Provider,
+	}
 }

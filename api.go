@@ -34,6 +34,7 @@ import (
 
 	"github.com/edsilegxrepo/ots/pkg/audit"
 	"github.com/edsilegxrepo/ots/pkg/auth"
+	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
@@ -55,6 +56,7 @@ const (
 // APIServer encapsulates storage backends, rate limiting engines, atomic storage tracking, and Prometheus metrics.
 type APIServer struct {
 	audit        *audit.Logger
+	authMW       *auth.AuthMiddleware
 	byteSyncMu   sync.RWMutex
 	collector    *metrics.Collector
 	logger       *slog.Logger
@@ -80,6 +82,12 @@ type apiRequest struct {
 	Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
 }
 
+type settingsResponse struct {
+	customization.Customize
+	AuthRequired bool   `json:"authRequired"`
+	AuthProvider string `json:"authProvider,omitempty"`
+}
+
 // errStorageLimitReached is returned internally when instance storage quota is exceeded.
 var errStorageLimitReached = errors.New("total instance attachment storage limit reached")
 
@@ -100,10 +108,13 @@ func NewAPIWithLogger(s storage.Storage, c *metrics.Collector, logger *slog.Logg
 	return a
 }
 
-// Close releases background API server resources such as the IP rate limiter ticker.
+// Close releases background API server resources such as rate limiter and auth session cleanup tickers.
 func (a *APIServer) Close() error {
 	if a.rateLimiter != nil {
 		a.rateLimiter.Close()
+	}
+	if a.authMW != nil {
+		return a.authMW.Close() //nolint:wrapcheck // Already wrapped by AuthMiddleware.Close
 	}
 	return nil
 }
@@ -115,12 +126,15 @@ func (a *APIServer) MountAPI(r *http.ServeMux) {
 	r.Handle("/api/", http.StripPrefix("/api", sub))
 }
 
-// Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /settings, /isWritable, /healthz) to r.
+// Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /auth/*, /settings, /isWritable, /healthz) to r.
 func (a *APIServer) Register(r *http.ServeMux) {
 	r.HandleFunc("/create", a.handleCreate)
 	r.HandleFunc("POST /create/raw", a.handleCreateRaw)
 	r.HandleFunc("GET /get/{id}", a.handleRead)
 	r.HandleFunc("POST /burn/{id}", a.handleBurn)
+	r.HandleFunc("POST /auth/login", a.handleAuthLogin)
+	r.HandleFunc("GET /auth/me", a.handleAuthMe)
+	r.HandleFunc("POST /auth/logout", a.handleAuthLogout)
 	r.HandleFunc("/isWritable", a.handleIsWritable)
 	r.HandleFunc("GET /settings", a.handleSettings)
 	r.HandleFunc("/healthz", a.handleHealthz)
@@ -129,6 +143,14 @@ func (a *APIServer) Register(r *http.ServeMux) {
 // SetAuditLogger attaches an optional async NDJSON audit logger to the API server.
 func (a *APIServer) SetAuditLogger(l *audit.Logger) {
 	a.audit = l
+}
+
+// SetAuthMiddleware attaches optional IAM session and authentication handlers to the API server.
+func (a *APIServer) SetAuthMiddleware(am *auth.AuthMiddleware) {
+	if a.authMW != nil && a.authMW != am {
+		_ = a.authMW.Close()
+	}
+	a.authMW = am
 }
 
 func (a *APIServer) checkAuditReady(res http.ResponseWriter) bool {
@@ -304,6 +326,33 @@ func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error
 	a.jsonResponse(res, status, apiResponse{
 		Error: errID,
 	})
+}
+
+func (a *APIServer) handleAuthLogin(res http.ResponseWriter, r *http.Request) {
+	if a.authMW == nil {
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "local authentication is not enabled"})
+		return
+	}
+	a.authMW.HandleLogin(res, r)
+}
+
+func (a *APIServer) handleAuthLogout(res http.ResponseWriter, r *http.Request) {
+	if a.authMW == nil {
+		a.jsonResponse(res, http.StatusOK, map[string]string{
+			"status":  "success",
+			"message": "Logged out successfully",
+		})
+		return
+	}
+	a.authMW.HandleLogout(res, r)
+}
+
+func (a *APIServer) handleAuthMe(res http.ResponseWriter, r *http.Request) {
+	if a.authMW == nil {
+		a.jsonResponse(res, http.StatusUnauthorized, map[string]any{"authenticated": false})
+		return
+	}
+	a.authMW.HandleMe(res, r)
 }
 
 // handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
@@ -535,9 +584,16 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	a.jsonResponse(res, http.StatusOK, resp)
 }
 
-// handleSettings serves instance customization parameters to frontend and CLI clients.
+// handleSettings serves instance customization parameters and additive IAM auth metadata to clients.
 func (a *APIServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
-	a.jsonResponse(w, http.StatusOK, cust)
+	resp := settingsResponse{
+		Customize: cust,
+	}
+	if a.authMW != nil && a.authMW.Enabled() {
+		resp.AuthRequired = true
+		resp.AuthProvider = a.authMW.ActiveConnector()
+	}
+	a.jsonResponse(w, http.StatusOK, resp)
 }
 
 // jsonResponse helper writes JSON encoded responses with no-store cache headers.

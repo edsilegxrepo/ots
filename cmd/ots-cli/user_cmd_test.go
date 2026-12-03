@@ -2,12 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -138,4 +144,80 @@ func TestUserAddWithOTSLinkSuppressesPlaintext(t *testing.T) {
 	assert.Contains(t, output, "Single-Use OTS Secret Link Generated")
 	assert.NotContains(t, output, "Generated Password:")
 	assert.NotContains(t, output, "Password:")
+}
+
+func TestUserHashPasswordAndConcurrentUpdateLock(t *testing.T) {
+	t.Run("hash-password via stdin preserves spaces and produces valid Argon2id hash", func(t *testing.T) {
+		var out bytes.Buffer
+		cmd := userHashPasswordCmd
+		const pw = "  SuperSecretPass 42!  "
+		cmd.SetIn(strings.NewReader(pw + "\r\n"))
+		cmd.SetOut(&out)
+		require.NoError(t, cmd.Flags().Set("password-stdin", "true"))
+		t.Cleanup(func() {
+			cmd.SetIn(nil)
+			cmd.SetOut(nil)
+			_ = cmd.Flags().Set("password-stdin", "false")
+		})
+
+		require.NoError(t, runUserHashPassword(cmd, nil))
+		hash := strings.TrimSpace(out.String())
+		assert.True(t, strings.HasPrefix(hash, "$argon2id$v=19$"))
+		assert.True(t, auth.VerifyPassword(pw, hash))
+	})
+
+	t.Run("compiled ots-cli user hash-password rejects empty stdin", func(t *testing.T) {
+		binName := "ots-cli-hash-test"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		binPath := filepath.Join(t.TempDir(), binName)
+		buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", binPath, ".") //#nosec:G204 // Controlled test build into t.TempDir()
+		buildOut, buildErr := buildCmd.CombinedOutput()
+		require.NoError(t, buildErr, "go build failed: %s", string(buildOut))
+
+		okCmd := exec.CommandContext(context.Background(), binPath, "user", "hash-password", "--password-stdin") //#nosec:G204 // Controlled compiled test binary
+		okCmd.Stdin = strings.NewReader("CliBinaryPass99!\n")
+		okOut, okErr := okCmd.Output()
+		require.NoError(t, okErr)
+		assert.True(t, auth.VerifyPassword("CliBinaryPass99!", strings.TrimSpace(string(okOut))))
+
+		emptyCmd := exec.CommandContext(context.Background(), binPath, "user", "hash-password", "--password-stdin") //#nosec:G204 // Controlled compiled test binary
+		emptyCmd.Stdin = strings.NewReader("\n")
+		_, emptyErr := emptyCmd.CombinedOutput()
+		require.Error(t, emptyErr)
+	})
+
+	t.Run("concurrent user additions under file lock preserve all accounts", func(t *testing.T) {
+		usersFile := filepath.Join(t.TempDir(), "concurrent-users.yaml")
+		const total = 6
+		var wg sync.WaitGroup
+		errs := make([]error, total)
+
+		for i := range total {
+			wg.Go(func() {
+				la, err := auth.NewLocalAuthenticator(usersFile)
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				errs[i] = la.UpdateUsers(func(dir auth.UserDirectory) (auth.UserDirectory, error) {
+					return auth.UpsertUser(dir, auth.UserRecord{
+						Username: fmt.Sprintf("user-%d", i),
+						Provider: "local",
+						Hash:     "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHR2YWx1ZQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+						Groups:   []string{"OTS-Creators"},
+					}), nil
+				})
+			})
+		}
+		wg.Wait()
+		for _, err := range errs {
+			require.NoError(t, err)
+		}
+
+		la, err := auth.NewLocalAuthenticator(usersFile)
+		require.NoError(t, err)
+		assert.Len(t, la.ListUsers(), total)
+	})
 }

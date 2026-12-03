@@ -1,8 +1,8 @@
 # OTS Authentication & Authorization Architecture Specification (AUTH.md)
 
-**Document Version:** 1.0.0  
+**Document Version:** 1.1.0  
 **Target Audience:** Senior Software Architects, Security Engineers, Enterprise Platform Administrators  
-**Status:** Partially Implemented Architecture Spec *(Implemented in v1.50.x: two-file `iam.yaml` + `users.yaml`, `ForwardAuth`, `LocalAuthenticator` with Argon2id, `RBACEvaluator`, `ots-cli user add/list/disable/delete`. Deferred/unimplemented: `LDAP`, `OIDC`, `fsnotify`, `user hash-password`; unimplemented `HTPasswd` stub removed in v1.50.4.)*  
+**Status:** Local & ForwardAuth Implemented (`v1.50.x+`: two-file `iam.yaml` + `users.yaml`, `ForwardAuth`, `LocalAuthenticator` with `mtime` reload & cross-process file locking in `SaveUsers`/`UpdateUsers`, Argon2id + `ots-cli user hash-password`, interactive `SessionStore` cookies alongside HTTP Basic Auth, `RBACEvaluator`, `ots-cli user add/list/disable/delete`. Deferred to Phase 9: `LDAP`, `OIDC`, `IsFeatureAllowed`, dual-tier per-user rate limit.)  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -16,7 +16,7 @@ The OTS Authentication Subsystem decouples **Identity Verification (Authenticati
 |                            DECOUPLING PRINCIPLE                                    |
 |                                                                                   |
 |  1. WHO IS CREATING THE SECRET?  ==>  Authentication & Authorization (AUTH.md)   |
-|     Verified via HTTP Basic (local users.yaml) or ForwardAuth Proxy              |
+|     Verified via Local UI Session / HTTP Basic (users.yaml) or ForwardAuth Proxy  |
 |     (Authelia, Authentik, OAuth2-Proxy, Pomerium, Okta).                         |
 |                                                                                   |
 |  2. WHAT IS INSIDE THE SECRET?   ==>  Zero-Knowledge Encryption (Client-Side)     |
@@ -25,9 +25,9 @@ The OTS Authentication Subsystem decouples **Identity Verification (Authenticati
 ```
 
 ### Core Security Guarantees
-1. **Zero-Knowledge Isolation:** Authentication verifies caller identity on `POST /api/create`. The backend server never receives, parses, or decrypts secret payloads or decryption keys.
-2. **Endpoint-Specific Authorization:** `POST /api/create` is protected by the Authentication Pipeline. Secret redemption endpoints (`GET /secret`, `GET /api/get/:id`) remain public and anonymous to preserve frictionless one-time secret burning.
-3. **Dual Client Parity:** Native support for both **headless CLI/API clients** (`ots-cli`, `curl`, automated CI scripts) via HTTP Basic or API headers, and **interactive web browsers** via ForwardAuth reverse proxies (Authelia, Authentik, Okta, Pomerium).
+1. **Zero-Knowledge Isolation:** Authentication verifies caller identity on protected endpoints (`POST /api/create`, `POST /api/create/raw`). The backend server never receives, parses, or decrypts secret payloads or decryption keys.
+2. **Endpoint-Specific Authorization:** Secret creation endpoints are protected by the Authentication Pipeline. Secret redemption endpoints (`GET /secret`, `GET /api/get/:id`) remain public and anonymous to preserve frictionless one-time secret burning.
+3. **Dual Client Parity:** Native support for both **headless CLI/API clients** (`ots-cli`, `curl`, automated CI scripts) via HTTP Basic or Proxy headers, and **interactive web browsers** via the Vue 3 Login Modal (`ots_session` opaque cookie) or ForwardAuth reverse proxies (Authelia, Authentik, Okta, Pomerium).
 
 ---
 
@@ -58,7 +58,7 @@ flowchart TD
         PublicAPI["GET /api/get/:id\n(Public Anonymous Endpoint)"]
     end
 
-    Browser -->|ForwardAuth Proxy Session| Middleware
+    Browser -->|ForwardAuth Proxy or ots_session Cookie| Middleware
     Headless -->|Header: Basic Auth or Proxy Header| Middleware
 
     Middleware --> Evaluator
@@ -104,6 +104,7 @@ iam:
   protectedEndpoints:
     - "/api/create"
     - "/api/create/raw"
+    - "/api/isWritable"
 
   # Path to User Directory File
   usersFilePath: "/etc/ots/users.yaml"
@@ -160,7 +161,7 @@ users:
     local:
       enabled: true
 
-    # 2. Authelia / ForwardAuth Proxy (Active in this example)
+    # 2. Authelia / ForwardAuth Proxy (Enabled when top-level connector is "forwardauth")
     forwardauth:
       enabled: true
       userHeader: "Remote-User"
@@ -229,7 +230,7 @@ type UserIdentity struct {
     Username  string            `json:"username"`
     Email     string            `json:"email,omitempty"`
     Groups    []string          `json:"groups"`   // Normalized authorization groups
-    Provider  string            `json:"provider"` // "local", "htpasswd", "ldap", "okta", "forwardauth"
+    Provider  string            `json:"provider"` // "local", "forwardauth" (Phase 9: "ldap", "oidc")
     AuthTime  time.Time         `json:"authTime"`
 }
 ```
@@ -238,10 +239,9 @@ type UserIdentity struct {
 
 | Authenticator | Native Credential / Token Source | Normalized `UserIdentity.Groups` |
 | :--- | :--- | :--- |
-| **Local (`iam.yaml`)** | `groups:` YAML field | `["DevOps", "OTS-Creators"]` |
-| **Apache `htpasswd`** | Static fallback mapping in `iam.yaml` | `["Legacy-Users"]` |
-| **LDAP / Active Directory** | LDAP `memberOf` attribute | `["OTS-Creators", "Security"]` |
-| **Okta OIDC** | JWT Claim (`"groups": [...]`) | `["OTS-Creators", "DevOps"]` |
+| **Local (`users.yaml`)** | `groups:` YAML field | `["DevOps", "OTS-Creators"]` |
+| **LDAP / Active Directory** | LDAP `memberOf` attribute *(Phase 9)* | `["OTS-Creators", "Security"]` |
+| **Okta OIDC** | JWT Claim (`"groups": [...]`) *(Phase 9)* | `["OTS-Creators", "DevOps"]` |
 | **Authelia (ForwardAuth)** | `Remote-Groups` HTTP header | `["devops", "security"]` |
 
 ---
@@ -272,8 +272,7 @@ ots-cli user add \
 #  Your OTS account has been created.
 #  Username: bob
 #  Password: k9X2mQ7vL4nP1rT8wY5zB3dF6hJ9kL2m
-#  Login URL: https://ots.example.com/
-#  -----------------------------------------------------------------------------------------
+# -----------------------------------------------------------------------------------------
 
 # Auto-Generate a One-Time Secret Link containing the onboarding message (--create-ots-link)
 # OTS encrypts the onboarding payload locally and prints the link to stdout.
@@ -313,9 +312,14 @@ ots-cli user add \
 
 #### 2. Standalone Argon2id Password Hashing (GitOps / Terraform)
 ```bash
+# Interactive TTY prompt (input masked)
 ots-cli user hash-password
-# Enter Password: ********
-# Hash: $argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$W2g+6J50/K...
+# Enter Password:
+# Confirm Password:
+# $argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$W2g+6J50/K...
+
+# Non-interactive STDIN (automation / pipelines)
+printf '%s\n' "$OTS_PASSWORD" | ots-cli user hash-password --password-stdin
 ```
 
 #### 3. List Provisioned Local Accounts
@@ -409,7 +413,7 @@ iam:
 | **Header Spoofing (`Remote-User`)** | High | `pkg/auth/forwardauth` rejects headers unless client IP matches `trustedProxies`. |
 | **Plaintext Password Leaks in CLI** | High | `ots-cli user add` reads passwords via `--password-stdin` or generates a CSPRNG password; never accepts passwords via CLI flags. |
 | **Password Hash Brute-Forcing** | High | Uses OWASP-recommended **Argon2id** (`m=64MB, t=3, p=4`). |
-| **Replay Attacks (OIDC/SAML)** | Medium | PKCE state verification, `nonce` check, and short-lived session cookies (`SameSite=Strict, Secure, HttpOnly`) *(Phase 8/9 roadmap)*. |
+| **Session Hijacking / CSRF** | High | CSPRNG opaque session cookies (`HttpOnly; SameSite=Lax`, `Secure` dynamically gated on TLS / trusted `X-Forwarded-Proto`) paired with Go stdlib `http.NewCrossOriginProtection()`. |
 | **Timing Attacks on Authentication** | Low | Uses constant-time string comparisons (`subtle.ConstantTimeCompare`) for Basic Auth and password checks. |
 
 ---
@@ -464,7 +468,7 @@ OTS supports two operational modes for secret creation (`POST /api/create` & `PO
   * `POST /api/create` / `POST /api/create/raw` accept anonymous HTTP requests.
   * Secondary defenses remain active: IP rate limiting (`ipRateLimiter`), client/server size limits, and CORS/CSRF policies.
 * **UI (Browser Web App) Perspective**:
-  * In local/anonymous deployments, `/api/isWritable` reports write availability cleanly (`204` or `401`).
+  * In local/anonymous deployments, `/api/isWritable` reports write availability cleanly (`204` or `503` on backend failure).
   * Visitor opens the web app, inputs secret data, and clicks **"Create Secret"** without login prompts when public.
 * **CLI / API Perspective**:
   * `ots-cli create` or `curl -X POST https://ots.example.com/api/create -d '...'` works directly without credentials.
@@ -478,8 +482,8 @@ OTS supports two operational modes for secret creation (`POST /api/create` & `PO
   * **Public Exemption**: Secret redemption endpoints (`GET /secret`, `GET /api/get/{id}`, `/api/healthz`, `/api/settings`) **remain 100% public & anonymous** so recipients can burn secrets without needing an account.
   * **Rejection**: Unauthenticated requests to protected endpoints receive `401 Unauthorized` (`WWW-Authenticate: Basic realm="..."`) and sanitized JSON error responses.
 * **UI (Browser Web App) Perspective**:
-  * **ForwardAuth / SSO Proxy**: Reverse proxy (Authelia, Authentik, Okta) redirects unauthenticated browser sessions to the SSO portal before accessing `/` or `/api/create/raw`.
-  * **Local Basic Auth / Future Login Modal (Phase 8)**: Browser challenges with Basic Auth on `/api/isWritable` (or Phase 8 login modal once implemented).
+  * **ForwardAuth / SSO Proxy**: Reverse proxy (Authelia, Authentik, Okta) authenticates browser sessions before proxying `/` or `/api/create/raw`, and `create.vue` displays an SSO notice if a proxy session lapses (`401`).
+  * **Local Auth Login Modal & Session (`LOGIN_FORM_LOCALAUTH.md`)**: `create.vue` presents the `#otsAuthLockCard` overlay and Vue 3 Login Modal (`POST /api/auth/login`), establishing an `ots_session` opaque cookie for secret creation while `/api/get/{id}` stays public.
 * **CLI / API Perspective**:
   * `ots-cli` accepts `-u / --user user:pass` (Basic Auth) and `-H / --header "Name: Value"` persistent flags across subcommands.
   * `curl -u "user:pass" -X POST https://ots.example.com/api/create ...` submits Basic Auth.
@@ -491,7 +495,7 @@ OTS supports two operational modes for secret creation (`POST /api/create` & `PO
 | :--- | :--- | :--- |
 | **Creation Endpoints (`/api/create`, `/api/create/raw`)** | Public (Rate-limited & sanitized) | Authenticated & Authorized (RBAC) |
 | **Redemption Endpoint (`GET /api/get/:id`)** | Public Anonymous | Public Anonymous (Preserves Burn) |
-| **UI Integration** | Immediate form access | ForwardAuth SSO Redirect or Basic Auth / Phase 8 Login UI |
+| **UI Integration** | Immediate form access | ForwardAuth SSO Redirect or Local Login Modal (`ots_session` cookie) |
 | **CLI Integration** | `ots-cli create` (no auth flags) | `ots-cli create -u user:pass ...` |
 | **HTTP Failure Response** | `429 Too Many Requests` (if rate-limited) | `401 Unauthorized` / `403 Forbidden` |
 
