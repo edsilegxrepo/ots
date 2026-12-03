@@ -3,6 +3,24 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.1] - 2026-11-29
+
+### Added
+- **Active-Active Redis Sentinel & Cluster HA (`pkg/storage/redis/options.go`, `pkg/storage/redis/redis.go`, `pkg/storage/factory/factory.go`):**
+  - Upgraded the Redis storage engine from `*redis.Client` to `redis.UniversalClient` supporting Sentinel (`redis+sentinel://`, `rediss+sentinel://`, `redis-sentinel://`, `rediss-sentinel://`), Cluster (`redis+cluster://`, `rediss+cluster://`, `redis-cluster://`, `rediss-cluster://`), multi-host `redis://` / `rediss://` URIs, `?addr=` parameters, anchored `tcp://` prefix normalization (`normalizeRedisSchemePrefix`), and bare storage-type env fallback (`isBareRedisType`, `REDIS_URL`, `REDIS_MASTER_NAME`, `REDIS_SENTINEL_ADDRS`, `REDIS_CLUSTER_ADDRS`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_SENTINEL_USERNAME`, `REDIS_SENTINEL_PASSWORD`, `REDIS_DB`, `REDIS_TLS`, `REDIS_TLS_SKIP_VERIFY`).
+  - Rejected `route_by_latency` and `route_randomly` options so session/secret reads remain strongly consistent on primary masters, added `ForEachMaster` `Count()` scanning and Cluster `Ping()` shard readiness validation across every primary, bounded Redis operations with explicit context timeouts (`redisPingTimeout`, `redisOpTimeout`, `redisCountTimeout`), and cached `REDIS_KEY` at initialization (`RedisKeyPrefix()`).
+- **Shared HA Auth State Across Clustered Nodes (`pkg/auth/session.go`, `pkg/auth/oidc.go`):**
+  - Upgraded `RedisSessionStore` and `redisOIDCTxStore` (`NewSessionStoreForStorage`, `NewOIDCTxStoreForStorage`) to accept `redis.UniversalClient` across Standalone, Sentinel, and Cluster topologies, adding `resolveAuthRedisPrefix` so non-default `REDIS_KEY` namespaces isolate keys as `<REDIS_KEY>.session:` and `<REDIS_KEY>.oidc_tx:` without matching secret `Count()` scans (`<prefix>:*`).
+
+### Changed
+- **Active-Standby RWO Volume Failover Hardening (`pkg/storage/sqlite/sqlite.go`, `pkg/storage/badger/badger.go`):**
+  - Enforced deterministic `PRAGMA wal_checkpoint(TRUNCATE);` verification inside SQLite `Close()` (`closeOnce.Do` + `checkpointWALTruncate`) for clean RWO volume handoff, and switched BadgerDB `Count()` (alongside `initCount()` and `startGCTicker()`) to live key-only (`PrefetchValues: false`) scans so native TTL expirations stay accurate across standbys (`s3://` intentionally omitted to preserve single-step atomic `ReadAndDestroy`).
+- **E2E Suite Reorganization, Documentation & Full Verification (`oidc_rbac_e2e_test.go`, `ha_failover_e2e_test.go`, `docs/`, `tools/ots.sysconfig`):**
+  - Renamed `phase9a_e2e_test.go` to [oidc_rbac_e2e_test.go](oidc_rbac_e2e_test.go) and added [ha_failover_e2e_test.go](ha_failover_e2e_test.go) (`TestPhase9BActiveActiveRedisClusterMultiNodeE2E` across independent Cluster-backed nodes and `TestPhase9BActiveStandbySQLiteAndBadgerFailoverE2E` verifying SQLite `-wal` truncation and BadgerDB RWO lock exclusivity), alongside expanded unit coverage in `pkg/storage/factory/factory_test.go`, `pkg/storage/redis/redis_test.go`, and `pkg/auth/oidc_test.go`.
+  - Synchronized [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md), [docs/REVIEW.md](docs/REVIEW.md), [docs/AUTH.md](docs/AUTH.md), [docs/k8s_example.yml](docs/k8s_example.yml), and [tools/ots.sysconfig](tools/ots.sysconfig); verified `golangci-lint` (`0 issues` across all 6 Go modules), `go test -race -tags=e2e -count=1 ./...` across all Go test suites, and `ci/translate` build cleanly.
+
+---
+
 ## [v1.60.0] - 2026-11-28
 
 ### Added

@@ -33,15 +33,22 @@ import (
 // CreateStorageEngine instantiates a storage.Storage provider based on a connection URI scheme
 func CreateStorageEngine(storageURL string) (storage.Storage, error) {
 	trimmed := strings.TrimSpace(storageURL)
-	if trimmed == "" || trimmed == "memory" || trimmed == "memory://" {
+	lower := strings.ToLower(trimmed)
+	if trimmed == "" || lower == "memory" || lower == "memory://" {
 		return memory.New(), nil
 	}
 
-	var scheme string
+	var (
+		scheme string
+		bare   bool
+	)
 	if s, _, ok := strings.Cut(trimmed, "://"); ok {
 		scheme = strings.ToLower(s)
 	} else if s, _, ok := strings.Cut(trimmed, ":"); ok {
 		scheme = strings.ToLower(s)
+	} else if isBareRedisType(lower) {
+		scheme = lower
+		bare = true
 	} else {
 		u, err := url.Parse(trimmed)
 		if err != nil {
@@ -57,8 +64,14 @@ func CreateStorageEngine(storageURL string) (storage.Storage, error) {
 	switch scheme {
 	case "memory":
 		return memory.New(), nil
-	case "redis", "rediss":
-		store, err = redis.New(trimmed)
+	case "redis", "rediss", "tcp",
+		"redis+sentinel", "rediss+sentinel", "redis-sentinel", "rediss-sentinel",
+		"redis+cluster", "rediss+cluster", "redis-cluster", "rediss-cluster":
+		if bare {
+			store, err = redis.New()
+		} else {
+			store, err = redis.New(trimmed)
+		}
 	case "memcached":
 		store, err = memcached.New(trimmed)
 	case "sqlite":
@@ -72,4 +85,15 @@ func CreateStorageEngine(storageURL string) (storage.Storage, error) {
 		return nil, fmt.Errorf("initializing %s storage: %w", scheme, err)
 	}
 	return store, nil
+}
+
+func isBareRedisType(s string) bool {
+	switch s {
+	case "redis", "rediss",
+		"redis+sentinel", "rediss+sentinel", "redis-sentinel", "rediss-sentinel",
+		"redis+cluster", "rediss+cluster", "redis-cluster", "rediss-cluster":
+		return true
+	default:
+		return false
+	}
 }

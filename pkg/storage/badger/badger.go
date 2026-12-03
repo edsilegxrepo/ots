@@ -74,7 +74,10 @@ func New(connStr string) (*Storage, error) {
 	}
 
 	if !inMemory {
-		s.initCount()
+		if err := s.initCount(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badger initial key count: %w", err)
+		}
 	}
 
 	// Start value log GC ticker
@@ -83,25 +86,44 @@ func New(connStr string) (*Storage, error) {
 	return s, nil
 }
 
-// Close closes the BadgerDB database and stops background tickers
+// Close closes the BadgerDB database and stops background tickers, syncing disk state cleanly for Active-Standby failover.
 func (s *Storage) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.stopChan)
 	})
 	s.wg.Wait()
+	if !s.db.Opts().InMemory && !s.db.IsClosed() {
+		if err := s.db.Sync(); err != nil {
+			_ = s.db.Close()
+			return fmt.Errorf("badger sync db: %w", err)
+		}
+	}
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("badger close db: %w", err)
 	}
 	return nil
 }
 
-// Count returns the estimated number of active secrets
+// Count returns the accurate number of live non-expired secrets in BadgerDB.
 func (s *Storage) Count() (int64, error) {
-	c := s.countTracker.Load()
-	if c < 0 {
-		return 0, nil
+	if s.db.IsClosed() {
+		return 0, errors.New("badger database is closed")
 	}
-	return c, nil
+	var count int64
+	opts := badgerdb.DefaultIteratorOptions
+	opts.PrefetchValues = false
+	if err := s.db.View(func(txn *badgerdb.Txn) error {
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			count++
+		}
+		return nil
+	}); err != nil {
+		return 0, fmt.Errorf("badger count scan: %w", err)
+	}
+	s.countTracker.Store(count)
+	return count, nil
 }
 
 // Create inserts a raw binary secret blob with native TTL expiration and total allowed reads
@@ -298,27 +320,9 @@ func (s *Storage) StorageBytes() (int64, error) {
 // Type returns the canonical storage backend identifier.
 func (*Storage) Type() string { return "badger" }
 
-func (s *Storage) initCount() {
-	now := time.Now()
-	var count int64
-	_ = s.db.View(func(txn *badgerdb.Txn) error {
-		it := txn.NewIterator(badgerdb.DefaultIteratorOptions)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			var entry badgerSecretEntry
-			if err := it.Item().Value(func(val []byte) error {
-				return json.Unmarshal(val, &entry)
-			}); err != nil {
-				continue
-			}
-			if !entry.ExpiresAt.IsZero() && !now.Before(entry.ExpiresAt) {
-				continue
-			}
-			count++
-		}
-		return nil
-	})
-	s.countTracker.Store(count)
+func (s *Storage) initCount() error {
+	_, err := s.Count()
+	return err
 }
 
 func (s *Storage) startGCTicker() {
@@ -335,6 +339,7 @@ func (s *Storage) startGCTicker() {
 					break
 				}
 			}
+			_, _ = s.Count()
 		}
 	}
 }

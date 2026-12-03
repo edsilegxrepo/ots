@@ -41,6 +41,7 @@ const (
 // Storage implements the storage.Storage interface backed by SQLite
 type Storage struct {
 	db        *sql.DB
+	inMemory  bool
 	closeOnce sync.Once
 	stopChan  chan struct{}
 	wg        sync.WaitGroup
@@ -100,6 +101,7 @@ func New(connStr string) (*Storage, error) {
 
 	s := &Storage{
 		db:       db,
+		inMemory: inMemory,
 		stopChan: make(chan struct{}),
 	}
 
@@ -109,16 +111,23 @@ func New(connStr string) (*Storage, error) {
 	return s, nil
 }
 
-// Close closes the SQLite database connection and stops the background ticker
+// Close closes the SQLite database connection cleanly (checkpointing WAL inside closeOnce for file-backed Active-Standby failover).
 func (s *Storage) Close() error {
+	var checkpointErr error
 	s.closeOnce.Do(func() {
 		close(s.stopChan)
+		s.wg.Wait()
+		if !s.inMemory {
+			checkpointErr = s.checkpointWALTruncate()
+		}
 	})
-	s.wg.Wait()
 	if err := s.db.Close(); err != nil {
+		if checkpointErr != nil {
+			return fmt.Errorf("sqlite close db (%w; %w)", checkpointErr, err)
+		}
 		return fmt.Errorf("sqlite close db: %w", err)
 	}
-	return nil
+	return checkpointErr
 }
 
 // Count returns the total number of unexpired secrets
@@ -272,6 +281,19 @@ func (s *Storage) StorageBytes() (int64, error) {
 
 // Type returns the canonical storage backend identifier.
 func (*Storage) Type() string { return "sqlite" }
+
+func (s *Storage) checkpointWALTruncate() error {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
+	defer cancel()
+	var busy, logFrames, checkpointed int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("sqlite wal checkpoint: %w", err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("sqlite wal checkpoint busy (busy=%d, log=%d, checkpointed=%d)", busy, logFrames, checkpointed)
+	}
+	return nil
+}
 
 func (s *Storage) startExpirationTicker() {
 	ticker := time.NewTicker(sqliteCleanupInterval)

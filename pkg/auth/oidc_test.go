@@ -12,11 +12,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	redissrv "github.com/alicebob/miniredis/v2/server"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,6 +47,14 @@ type mockOIDCServer struct {
 	nextAud           string
 	nextExpOffset     time.Duration
 }
+
+type universalStorageStub struct {
+	client goredis.UniversalClient
+	prefix string
+}
+
+func (u universalStorageStub) RedisClient() goredis.UniversalClient { return u.client }
+func (u universalStorageStub) RedisKeyPrefix() string               { return u.prefix }
 
 func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 	t.Helper()
@@ -693,4 +704,179 @@ func TestLoadIAMConfigDisabledPointer(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, cfg.Enabled)
 	assert.Equal(t, "oidc", cfg.Connector)
+}
+
+func TestAuthUniversalClientSessionAndOIDCTx(t *testing.T) {
+	mr := miniredis.RunT(t)
+	uClient := goredis.NewUniversalClient(&goredis.UniversalOptions{
+		Addrs: []string{mr.Addr()},
+	})
+	defer func() { _ = uClient.Close() }()
+
+	sessStore := NewSessionStoreForStorage(universalStorageStub{client: uClient}, time.Minute)
+	defer func() { _ = sessStore.Close() }()
+	_, isRedisSess := sessStore.(*RedisSessionStore)
+	assert.True(t, isRedisSess)
+
+	tok, err := sessStore.Create(&UserIdentity{Username: "ha-user", Provider: "oidc", Groups: []string{"OTS-Creators"}})
+	require.NoError(t, err)
+	ident, err := sessStore.Get(tok)
+	require.NoError(t, err)
+	assert.Equal(t, "ha-user", ident.Username)
+
+	txStore := NewOIDCTxStoreForStorage(universalStorageStub{client: uClient})
+	defer func() { _ = txStore.Close() }()
+	_, isRedisTx := txStore.(*redisOIDCTxStore)
+	assert.True(t, isRedisTx)
+
+	require.NoError(t, txStore.Save("tx-ha-1", oidcTransaction{
+		State:       "st-1",
+		Nonce:       "nc-1",
+		Verifier:    "vf-1",
+		RedirectURL: "https://ots.example.com/api/auth/oidc/callback",
+		ExpiresAt:   time.Now().UTC().Add(time.Minute),
+	}, time.Minute))
+	gotTx, ok, err := txStore.Consume("tx-ha-1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "st-1", gotTx.State)
+}
+
+func attachTestClusterSlotsHook(mr1, mr2 *miniredis.Miniredis) {
+	p1, _ := strconv.Atoi(mr1.Port())
+	p2, _ := strconv.Atoi(mr2.Port())
+	slotHook := func(c *redissrv.Peer, cmd string, args ...string) bool {
+		switch strings.ToUpper(cmd) {
+		case "CLUSTER":
+			if len(args) > 0 && strings.EqualFold(args[0], "SLOTS") {
+				c.WriteLen(2)
+				c.WriteLen(3)
+				c.WriteInt(0)
+				c.WriteInt(8191)
+				c.WriteLen(2)
+				c.WriteBulk("127.0.0.1")
+				c.WriteInt(p1)
+				c.WriteLen(3)
+				c.WriteInt(8192)
+				c.WriteInt(16383)
+				c.WriteLen(2)
+				c.WriteBulk("127.0.0.1")
+				c.WriteInt(p2)
+				return true
+			}
+			c.WriteOK()
+			return true
+		case "READONLY":
+			c.WriteOK()
+			return true
+		default:
+			return false
+		}
+	}
+	mr1.Server().SetPreHook(slotHook)
+	mr2.Server().SetPreHook(slotHook)
+}
+
+func TestAuthClusterClientAndPrefixIsolation(t *testing.T) {
+	mr1 := miniredis.RunT(t)
+	mr2 := miniredis.RunT(t)
+	attachTestClusterSlotsHook(mr1, mr2)
+
+	cc := goredis.NewClusterClient(&goredis.ClusterOptions{Addrs: []string{mr1.Addr()}})
+	defer func() { _ = cc.Close() }()
+
+	stub := universalStorageStub{client: cc, prefix: "tenant.ots"}
+	cs := NewSessionStoreForStorage(stub, time.Minute)
+	defer func() { _ = cs.Close() }()
+	ct := NewOIDCTxStoreForStorage(stub)
+	defer func() { _ = ct.Close() }()
+
+	for i := range 6 {
+		tokCluster, createErr := cs.Create(&UserIdentity{Username: "cluster-u", Provider: "oidc"})
+		require.NoError(t, createErr)
+		gotIdent, getErr := cs.Get(tokCluster)
+		require.NoError(t, getErr)
+		assert.Equal(t, "cluster-u", gotIdent.Username)
+		if i == 0 {
+			require.NoError(t, cs.Delete(tokCluster))
+			_, delErr := cs.Get(tokCluster)
+			require.ErrorIs(t, delErr, ErrSessionNotFound)
+		}
+
+		txID := "cluster-tx-" + strconv.Itoa(i)
+		require.NoError(t, ct.Save(txID, oidcTransaction{State: "st-" + strconv.Itoa(i), ExpiresAt: time.Now().UTC().Add(time.Minute)}, time.Minute))
+	}
+
+	allKeys := append(mr1.Keys(), mr2.Keys()...)
+	var hasSessionPrefix, hasTxPrefix bool
+	for _, k := range allKeys {
+		assert.False(t, strings.HasPrefix(k, "tenant.ots:"), "auth key %q must not match secret Count() prefix tenant.ots:*", k)
+		if strings.HasPrefix(k, "tenant.ots.session:") {
+			hasSessionPrefix = true
+		}
+		if strings.HasPrefix(k, "tenant.ots.oidc_tx:") {
+			hasTxPrefix = true
+		}
+	}
+	assert.True(t, hasSessionPrefix)
+	assert.True(t, hasTxPrefix)
+
+	txGot, okConsume, consumeErr := ct.Consume("cluster-tx-1")
+	require.NoError(t, consumeErr)
+	require.True(t, okConsume)
+	assert.Equal(t, "st-1", txGot.State)
+	_, okReplay, replayErr := ct.Consume("cluster-tx-1")
+	require.NoError(t, replayErr)
+	assert.False(t, okReplay)
+}
+
+func TestAuthFailoverClientSessionAndOIDCTx(t *testing.T) {
+	mrSent := miniredis.RunT(t)
+	mrMaster := miniredis.RunT(t)
+	mrMaster.Server().SetPreHook(func(c *redissrv.Peer, cmd string, _ ...string) bool {
+		if strings.EqualFold(cmd, "ROLE") {
+			c.WriteLen(3)
+			c.WriteBulk("master")
+			c.WriteInt(0)
+			c.WriteLen(0)
+			return true
+		}
+		return false
+	})
+	mrSent.Server().SetPreHook(func(c *redissrv.Peer, cmd string, args ...string) bool {
+		if !strings.EqualFold(cmd, "SENTINEL") || len(args) == 0 {
+			return false
+		}
+		if strings.EqualFold(args[0], "GET-MASTER-ADDR-BY-NAME") {
+			c.WriteLen(2)
+			c.WriteBulk("127.0.0.1")
+			c.WriteBulk(mrMaster.Port())
+			return true
+		}
+		c.WriteLen(0)
+		return true
+	})
+
+	fc := goredis.NewFailoverClient(&goredis.FailoverOptions{
+		MasterName:    "auth-master",
+		SentinelAddrs: []string{mrSent.Addr()},
+	})
+	defer func() { _ = fc.Close() }()
+
+	fs := NewSessionStoreForStorage(universalStorageStub{client: fc}, time.Minute)
+	defer func() { _ = fs.Close() }()
+	ft := NewOIDCTxStoreForStorage(universalStorageStub{client: fc})
+	defer func() { _ = ft.Close() }()
+
+	fTok, err := fs.Create(&UserIdentity{Username: "sent-u", Provider: "oidc"})
+	require.NoError(t, err)
+	fIdent, err := fs.Get(fTok)
+	require.NoError(t, err)
+	assert.Equal(t, "sent-u", fIdent.Username)
+
+	require.NoError(t, ft.Save("sent-tx-1", oidcTransaction{State: "sent-st", ExpiresAt: time.Now().UTC().Add(time.Minute)}, time.Minute))
+	fTx, ok, err := ft.Consume("sent-tx-1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "sent-st", fTx.State)
 }

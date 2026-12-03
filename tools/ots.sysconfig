@@ -16,14 +16,27 @@ ENABLE_TLS="false"
 # --- Storage Backend ---
 # Storage type or URI scheme:
 #   mem                          - In-memory (ephemeral, single instance)
-#   sqlite:///var/lib/ots/ots.db - Embedded SQLite WAL database
-#   badger:///var/lib/ots/badger - Embedded BadgerDB key-value store
-#   redis://...                  - Redis / Valkey (reads REDIS_URL when storage-type is "redis")
+#   sqlite:///var/lib/ots/ots.db - Embedded SQLite WAL database (single node or Active-Standby RWO PV)
+#   badger:///var/lib/ots/badger - Embedded BadgerDB key-value store (single node or Active-Standby RWO PV)
+#   redis                        - Redis / Valkey (reads REDIS_URL or REDIS_MASTER_NAME / REDIS_SENTINEL_ADDRS / REDIS_CLUSTER_ADDRS)
+#   redis+sentinel://...         - Redis Sentinel failover (also supports rediss+sentinel://)
+#   redis+cluster://...          - Redis Cluster active-active (also supports rediss+cluster://)
 #   memcached                    - Memcached (uses MEMCACHED_SERVERS or memcached://host1:11211,host2:11211)
 STORAGE_TYPE="mem"
-# Redis connection string (redis://USER:PWD@HOST:PORT/DB or rediss://...)
+# Redis connection string (Standalone: redis://..., Sentinel: rediss+sentinel://s1:26379,s2:26379/0?master=mymaster, Cluster: rediss+cluster://n1:6379,n2:6379)
 # REDIS_URL="redis://default:__PASSWORD__@127.0.0.1:6379/0"
-# Redis key prefix for stored secrets (default "io.ots.secret")
+# Alternative Sentinel / Cluster env-var configuration when STORAGE_TYPE="redis" and REDIS_URL is unset:
+# REDIS_MASTER_NAME="mymaster"
+# REDIS_SENTINEL_ADDRS="sentinel1:26379,sentinel2:26379"
+# REDIS_CLUSTER_ADDRS="redis-node1:6379,redis-node2:6379"
+# REDIS_USERNAME=""
+# REDIS_PASSWORD=""
+# REDIS_SENTINEL_USERNAME=""
+# REDIS_SENTINEL_PASSWORD=""
+# REDIS_DB="0"
+# REDIS_TLS="false"
+# REDIS_TLS_SKIP_VERIFY="false"
+# Redis key prefix for stored secrets (also isolates session & OIDC keys as <REDIS_KEY>.session / <REDIS_KEY>.oidc_tx)
 # REDIS_KEY="com.__ENTITY__.ots"
 # Comma-separated Memcached servers when STORAGE_TYPE="memcached"
 # MEMCACHED_SERVERS="127.0.0.1:11211"

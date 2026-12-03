@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,12 +55,17 @@ type (
 
 	// RedisSessionStore provides a Redis-backed shared SessionStore (SETEX) for HA multi-node setups.
 	RedisSessionStore struct {
-		client *redis.Client
+		client redis.UniversalClient
+		prefix string
 		ttl    time.Duration
 	}
 
 	redisClientProvider interface {
-		RedisClient() *redis.Client
+		RedisClient() redis.UniversalClient
+	}
+
+	redisKeyPrefixProvider interface {
+		RedisKeyPrefix() string
 	}
 
 	sessionEntry struct {
@@ -95,8 +102,8 @@ func NewMemorySessionStore(ttl time.Duration) *MemorySessionStore {
 	return s
 }
 
-// NewRedisSessionStore initializes a Redis-backed SessionStore sharing an existing pooled Redis client.
-func NewRedisSessionStore(client *redis.Client, ttl time.Duration) (*RedisSessionStore, error) {
+// NewRedisSessionStore initializes a Redis-backed SessionStore sharing an existing pooled Redis UniversalClient.
+func NewRedisSessionStore(client redis.UniversalClient, ttl time.Duration) (*RedisSessionStore, error) {
 	if client == nil {
 		return nil, errors.New("redis client cannot be nil")
 	}
@@ -105,18 +112,42 @@ func NewRedisSessionStore(client *redis.Client, ttl time.Duration) (*RedisSessio
 	}
 	return &RedisSessionStore{
 		client: client,
+		prefix: redisSessionPrefix,
 		ttl:    ttl,
 	}, nil
 }
 
 // NewSessionStoreForStorage returns a RedisSessionStore when storage exposes Redis, otherwise an in-memory store.
 func NewSessionStoreForStorage(store any, ttl time.Duration) SessionStore {
+	prefix := resolveAuthRedisPrefix(store, redisSessionPrefix, "session")
+	if c, ok := store.(redis.UniversalClient); ok && c != nil {
+		if rs, err := NewRedisSessionStore(c, ttl); err == nil {
+			rs.prefix = prefix
+			return rs
+		}
+	}
 	if rp, ok := store.(redisClientProvider); ok && rp.RedisClient() != nil {
 		if rs, err := NewRedisSessionStore(rp.RedisClient(), ttl); err == nil {
+			rs.prefix = prefix
 			return rs
 		}
 	}
 	return NewMemorySessionStore(ttl)
+}
+
+func resolveAuthRedisPrefix(store any, defaultPrefix, suffix string) string {
+	var raw string
+	if pp, ok := store.(redisKeyPrefixProvider); ok {
+		raw = pp.RedisKeyPrefix()
+	}
+	if raw == "" {
+		raw = os.Getenv("REDIS_KEY")
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "io.ots.secret" {
+		return defaultPrefix
+	}
+	return strings.TrimRight(raw, ":.") + "." + suffix + ":"
 }
 
 // Close stops background session expiration cleanup cleanly.
@@ -241,7 +272,7 @@ func (r *RedisSessionStore) CreateWithTTL(identity *UserIdentity, ttl time.Durat
 
 	ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimout)
 	defer cancel()
-	if err := r.client.Set(ctx, redisSessionPrefix+tokenHash, payload, ttl).Err(); err != nil {
+	if err := r.client.Set(ctx, r.keyPrefix()+tokenHash, payload, ttl).Err(); err != nil {
 		return "", fmt.Errorf("persisting redis session: %w", err)
 	}
 	return rawToken, nil
@@ -256,7 +287,7 @@ func (r *RedisSessionStore) Delete(rawToken string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimout)
 	defer cancel()
-	if err := r.client.Del(ctx, redisSessionPrefix+tokenHash).Err(); err != nil {
+	if err := r.client.Del(ctx, r.keyPrefix()+tokenHash).Err(); err != nil {
 		return fmt.Errorf("deleting redis session: %w", err)
 	}
 	return nil
@@ -271,7 +302,7 @@ func (r *RedisSessionStore) Get(rawToken string) (*UserIdentity, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimout)
 	defer cancel()
-	raw, err := r.client.Get(ctx, redisSessionPrefix+tokenHash).Bytes()
+	raw, err := r.client.Get(ctx, r.keyPrefix()+tokenHash).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, ErrSessionNotFound
@@ -289,6 +320,13 @@ func (r *RedisSessionStore) Get(rawToken string) (*UserIdentity, error) {
 
 	ident := cloneUserIdentity(&entry.Identity)
 	return &ident, nil
+}
+
+func (r *RedisSessionStore) keyPrefix() string {
+	if r.prefix != "" {
+		return r.prefix
+	}
+	return redisSessionPrefix
 }
 
 func cloneUserIdentity(src *UserIdentity) UserIdentity {

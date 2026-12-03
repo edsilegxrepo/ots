@@ -65,7 +65,8 @@ type (
 	}
 
 	redisOIDCTxStore struct {
-		client *redis.Client
+		client redis.UniversalClient
+		prefix string
 	}
 
 	oidcTransaction struct {
@@ -151,11 +152,12 @@ func NewOIDCAuthenticator(ctx context.Context, cfg OIDCConfig) (*OIDCAuthenticat
 
 // NewOIDCTxStoreForStorage returns a Redis-backed OIDC transaction store when storage exposes Redis, else in-memory.
 func NewOIDCTxStoreForStorage(store any) OIDCTxStore {
-	if c, ok := store.(*redis.Client); ok && c != nil {
-		return &redisOIDCTxStore{client: c}
+	prefix := resolveAuthRedisPrefix(store, oidcRedisTxPrefix, "oidc_tx")
+	if c, ok := store.(redis.UniversalClient); ok && c != nil {
+		return &redisOIDCTxStore{client: c, prefix: prefix}
 	}
 	if rp, ok := store.(redisClientProvider); ok && rp.RedisClient() != nil {
-		return &redisOIDCTxStore{client: rp.RedisClient()}
+		return &redisOIDCTxStore{client: rp.RedisClient(), prefix: prefix}
 	}
 	return newMemoryOIDCTxStore()
 }
@@ -489,7 +491,7 @@ func (r *redisOIDCTxStore) Consume(txID string) (oidcTransaction, bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimout)
 	defer cancel()
-	raw, err := r.client.GetDel(ctx, oidcRedisTxPrefix+keyHash).Bytes()
+	raw, err := r.client.GetDel(ctx, r.keyPrefix()+keyHash).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return oidcTransaction{}, false, nil
@@ -517,10 +519,17 @@ func (r *redisOIDCTxStore) Save(txID string, tx oidcTransaction, ttl time.Durati
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimout)
 	defer cancel()
-	if err := r.client.Set(ctx, oidcRedisTxPrefix+keyHash, raw, ttl).Err(); err != nil {
+	if err := r.client.Set(ctx, r.keyPrefix()+keyHash, raw, ttl).Err(); err != nil {
 		return fmt.Errorf("saving redis OIDC transaction: %w", err)
 	}
 	return nil
+}
+
+func (r *redisOIDCTxStore) keyPrefix() string {
+	if r.prefix != "" {
+		return r.prefix
+	}
+	return oidcRedisTxPrefix
 }
 
 func claimBool(raw any) bool {

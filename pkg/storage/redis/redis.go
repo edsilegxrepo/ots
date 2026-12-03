@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	redis "github.com/redis/go-redis/v9"
@@ -16,12 +17,15 @@ import (
 
 const (
 	redisDefaultPrefix = "io.ots.secret"
-	redisScanCount     = 10
+	redisScanCount     = 100
 	redisPingTimeout   = 5 * time.Second
+	redisOpTimeout     = 10 * time.Second
+	redisCountTimeout  = 15 * time.Second
 )
 
 type storageRedis struct {
-	conn *redis.Client
+	conn      redis.UniversalClient
+	keyPrefix string
 }
 
 //nolint:dupword // Lua nested if blocks end with matching "end" terminators
@@ -72,35 +76,29 @@ redis.call("DEL", key)
 return data
 `)
 
-// New returns a new Redis backed storage using storageURL when provided or REDIS_URL fallback.
+// New returns a new Redis backed storage using storageURL when provided or REDIS_URL/env fallback.
+// Supports Standalone (redis://, rediss://), Sentinel (redis+sentinel://), and Cluster (redis+cluster://).
 func New(storageURL ...string) (storage.Storage, error) {
 	rawURL := ""
 	if len(storageURL) > 0 {
 		rawURL = strings.TrimSpace(storageURL[0])
 	}
-	if rawURL == "" {
-		rawURL = strings.TrimSpace(os.Getenv("REDIS_URL"))
-	}
-	if rawURL == "" {
-		return nil, fmt.Errorf("REDIS_URL environment variable not set")
-	}
 
-	opt, err := redis.ParseURL(strings.Replace(rawURL, "tcp://", "redis://", 1))
+	conn, err := newUniversalRedisClient(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("parsing REDIS_URL: %w", err)
+		return nil, err
 	}
 
-	conn := redis.NewClient(opt)
-	ctx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
-	defer cancel()
-	if err := conn.Ping(ctx).Err(); err != nil {
+	s := &storageRedis{
+		conn:      conn,
+		keyPrefix: resolveRedisKeyPrefix(),
+	}
+	if err := s.Ping(); err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("pinging redis server: %w", err)
+		return nil, err
 	}
 
-	return &storageRedis{
-		conn: conn,
-	}, nil
+	return s, nil
 }
 
 // Close closes the underlying Redis client connection pool.
@@ -112,22 +110,40 @@ func (s storageRedis) Close() error {
 }
 
 func (s storageRedis) Count() (n int64, err error) {
-	var cursor uint64
+	pattern := s.redisKey("*")
+	ctx, cancel := context.WithTimeout(context.Background(), redisCountTimeout)
+	defer cancel()
+	if cc, ok := s.conn.(*redis.ClusterClient); ok {
+		var total atomic.Int64
+		err = cc.ForEachMaster(ctx, func(mCtx context.Context, shard *redis.Client) error {
+			shardCount, scanErr := countKeysOnClient(mCtx, shard, pattern)
+			if scanErr != nil {
+				return scanErr
+			}
+			total.Add(shardCount)
+			return nil
+		})
+		if err != nil {
+			return 0, fmt.Errorf("scanning cluster shards: %w", err)
+		}
+		return total.Load(), nil
+	}
+	return countKeysOnClient(ctx, s.conn, pattern)
+}
 
+func countKeysOnClient(ctx context.Context, client redis.Cmdable, pattern string) (n int64, err error) {
+	var cursor uint64
 	for {
 		var keys []string
-
-		keys, cursor, err = s.conn.Scan(context.Background(), cursor, s.redisKey("*"), redisScanCount).Result()
+		keys, cursor, err = client.Scan(ctx, cursor, pattern, redisScanCount).Result()
 		if err != nil {
 			return n, fmt.Errorf("scanning stored keys: %w", err)
 		}
-
 		n += int64(len(keys))
 		if cursor == 0 {
 			break
 		}
 	}
-
 	return n, nil
 }
 
@@ -135,17 +151,35 @@ func (s storageRedis) Create(payload []byte, expireIn time.Duration, reads int) 
 	id := storage.GenerateUUID()
 	data := storage.EncodeBinaryEntry(reads, payload)
 
-	if err := s.conn.Set(context.Background(), s.redisKey(id), data, expireIn).Err(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), redisOpTimeout)
+	defer cancel()
+	if err := s.conn.Set(ctx, s.redisKey(id), data, expireIn).Err(); err != nil {
 		return "", fmt.Errorf("writing redis key: %w", err)
 	}
 
 	return id, nil
 }
 
-// Ping verifies live Redis connectivity for readiness/health checks.
+// Ping verifies live Redis connectivity for readiness/health checks (including every master shard in Cluster mode).
 func (s storageRedis) Ping() error {
 	ctx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
 	defer cancel()
+	if cc, ok := s.conn.(*redis.ClusterClient); ok {
+		var masterCount atomic.Int64
+		if err := cc.ForEachMaster(ctx, func(mCtx context.Context, shard *redis.Client) error {
+			masterCount.Add(1)
+			if pingErr := shard.Ping(mCtx).Err(); pingErr != nil {
+				return fmt.Errorf("pinging redis cluster master: %w", pingErr)
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("pinging redis cluster: %w", err)
+		}
+		if masterCount.Load() == 0 {
+			return errors.New("pinging redis cluster: no active master shards available")
+		}
+		return nil
+	}
 	if err := s.conn.Ping(ctx).Err(); err != nil {
 		return fmt.Errorf("pinging redis server: %w", err)
 	}
@@ -154,7 +188,9 @@ func (s storageRedis) Ping() error {
 
 // Purge immediately and atomically destroys a stored secret entry in Redis.
 func (s storageRedis) Purge(id string) ([]byte, error) {
-	val, err := luaPurge.Run(context.Background(), s.conn, []string{s.redisKey(id)}).Result()
+	ctx, cancel := context.WithTimeout(context.Background(), redisOpTimeout)
+	defer cancel()
+	val, err := luaPurge.Run(ctx, s.conn, []string{s.redisKey(id)}).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, storage.ErrSecretNotFound
@@ -174,7 +210,9 @@ func (s storageRedis) Purge(id string) ([]byte, error) {
 }
 
 func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
-	res, err := luaReadAndDestroy.Run(context.Background(), s.conn, []string{s.redisKey(id)}).Result()
+	ctx, cancel := context.WithTimeout(context.Background(), redisOpTimeout)
+	defer cancel()
+	res, err := luaReadAndDestroy.Run(ctx, s.conn, []string{s.redisKey(id)}).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, 0, storage.ErrSecretNotFound
@@ -196,19 +234,29 @@ func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {
 	return rawSecret, int(readsRem), nil
 }
 
-// RedisClient exposes the pooled Redis client so auxiliary subsystems (such as session storage) can share it.
-func (s storageRedis) RedisClient() *redis.Client { return s.conn }
+// RedisClient exposes the pooled Redis UniversalClient (Standalone/Sentinel/Cluster) so auxiliary subsystems can share it.
+func (s storageRedis) RedisClient() redis.UniversalClient { return s.conn }
+
+// RedisKeyPrefix returns the configured Redis key prefix resolved during engine initialization.
+func (s storageRedis) RedisKeyPrefix() string {
+	if s.keyPrefix != "" {
+		return s.keyPrefix
+	}
+	return resolveRedisKeyPrefix()
+}
 
 // Type returns the canonical storage backend identifier.
 func (storageRedis) Type() string { return "redis" }
 
-func (storageRedis) redisKey(id string) string {
-	prefix := redisDefaultPrefix
-	if prfx := os.Getenv("REDIS_KEY"); prfx != "" {
-		prefix = prfx
-	}
+func (s storageRedis) redisKey(id string) string {
+	return strings.Join([]string{s.RedisKeyPrefix(), id}, ":")
+}
 
-	return strings.Join([]string{prefix, id}, ":")
+func resolveRedisKeyPrefix() string {
+	if prfx := strings.TrimSpace(os.Getenv("REDIS_KEY")); prfx != "" {
+		return prfx
+	}
+	return redisDefaultPrefix
 }
 
 func decodeLuaBytes(v any) []byte {

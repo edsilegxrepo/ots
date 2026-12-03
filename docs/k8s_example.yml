@@ -99,6 +99,9 @@ kind: Deployment
 metadata:
   name: ots
 spec:
+  # For Active-Active HA with Redis Sentinel/Cluster, increase replicas (>= 2).
+  # If adapting for Active-Standby SQLite/Badger with a ReadWriteOnce PVC, keep replicas: 1
+  # and set strategy: { type: Recreate } so the primary detaches its RWO lock before standby starts.
   replicas: 1
   selector:
     matchLabels:
@@ -133,6 +136,9 @@ spec:
             - --customize
             - /custom/customize.yml
           env:
+            # For Active-Active multi-replica HA (replicas >= 2), point REDIS_URL at Redis/Valkey Sentinel or Cluster:
+            #   Sentinel: rediss+sentinel://ots-s1:26379,ots-s2:26379/0?master=mymaster
+            #   Cluster:  rediss+cluster://ots-redis-cluster:6379
             - name: REDIS_URL
               value: tcp://ots-redis:6379
             - name: REDIS_KEY
@@ -156,7 +162,7 @@ spec:
             initialDelaySeconds: 5
           readinessProbe:
             httpGet:
-              path: /api/healthz
+              path: /api/isWritable
               port: 3000
             initialDelaySeconds: 5
 ---

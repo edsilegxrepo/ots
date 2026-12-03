@@ -2,7 +2,7 @@
 
 This document outlines the selected GitHub issues and repository improvements planned for implementation in **OTS**.
 
-> **Implementation Status (v1.50.x):** Phases 1–3 core capabilities (file groups, `robots.txt`, rate limiting, storage cap, dual-channel delivery, `trustedProxies`, exit codes, `mailto:` Tier A delivery) are implemented; **Phase 4** (server-side SMTP reminders, Read Receipts, Webhooks, S3, `/admin` UI/API) and **Phase 5** (Multi-Node HA) remain unimplemented architectural roadmap items.
+> **Implementation Status (v1.60.x+):** Phases 1–3 core capabilities (file groups, `robots.txt`, rate limiting, storage cap, dual-channel delivery, `trustedProxies`, exit codes, `--with-authelia`), OIDC/feature-policy/dual-tier rate limits, and **Multi-Node HA (Redis Sentinel & Cluster + Active-Standby RWO SQLite/Badger)** are implemented; **Phase 4 / 9C** (server-side Dual-Channel email/reminders, Read Receipts, Webhooks, `/admin` UI/API) remain pending (`s3://` intentionally omitted).
 
 ---
 
@@ -19,7 +19,7 @@ This document outlines the selected GitHub issues and repository improvements pl
 | **Phase 2** | **Security** | Issue #208 (Dual-Channel Delivery)| Split secret URL and decryption key for separate channel transmission |
 | **Phase 3** | **Auth / Testing**| **Authelia ForwardAuth Live Suite** | Live test integration of Authelia daemon on port 9091 via `--with-authelia [<path>]` |
 | **Phase 4** | **UX / Delivery / Expiry**| **Direct Secret Delivery & Expiration Management** *(Priority)* | Direct recipient email delivery (Full & Dual-Channel split links), background pre-expiration reminder worker, Read Receipts, and 4-role RBAC |
-| **Phase 5** | **Architecture / HA**| **Multi-Node Resilient Model** *(Final Phase)* | Stateless compute nodes behind load balancer, Redis Cluster/Sentinel distributed state, Redlock leader election, & cluster rate limiting |
+| **Phase 5** | **Architecture / HA** | **Multi-Node Resilient Model** *(Implemented — Phase 9B)* | Stateless compute nodes, Redis Sentinel/Cluster distributed secrets/sessions/OIDC state, and Active-Standby RWO SQLite/Badger verification (`s3://` omitted) |
 
 
 
@@ -195,8 +195,8 @@ This document outlines the selected GitHub issues and repository improvements pl
 | :--- | :--- | :--- |
 | **1. Read Receipts** | UX / Alerts | **High**: Sender gets an optional email (authenticated OIDC) or webhook/status token ping when the recipient reveals/burns the secret. |
 | **2. Outbound Event Webhooks** | SIEM / Incident Alerting | **High**: Pushes real-time JSON event payloads (`secret.created`, `secret.accessed`, `secret.expired`) to Slack/Teams channels or SIEM endpoints. |
-| **3. AWS S3 Storage Backend (`s3://`)** | Infrastructure | **Medium**: Adds an `s3://` blob storage driver in `pkg/storage` to host large binary attachments in AWS S3 or MinIO. |
-| **4. Redis Sentinel & Cluster Support** | High Availability | **Medium**: Extends `pkg/storage/redis` to support `redis-sentinel://` and `redis-cluster://` DSNs for enterprise multi-node Redis clusters. |
+| **3. AWS S3 Storage Backend (`s3://`)** | Infrastructure | **Omitted (Phase 9B Decision)**: S3 lacks atomic read-and-burn (`ReadAndDestroy`) without Redis coordination and introduces second-level expiration/residual-blob compliance risk. |
+| **4. Redis Sentinel & Cluster Support** | High Availability | **Implemented (Phase 9B)**: Extends `pkg/storage/redis`, `RedisSessionStore`, and `redisOIDCTxStore` via `redis.UniversalClient` (`redis+sentinel://`, `redis+cluster://`, `rediss+...://`). |
 | **5. Recipient Email & Reminders** | UX / Lifecycle | **High**: Automated initial secret email delivery and pre-expiration reminder worker using built-in message templates. |
 | **6. 4-Role Enterprise RBAC & Autopopulation** | Security / Auth | **High**: Introduces `sender-only`, `recipient-only`, `sender-recipient`, and `admin` roles with recipient directory autocomplete. |
 | **7. Strict Admin Subsystem** | Management / Ops | **High**: Embedded `/admin` Web UI dashboard, `/api/admin/*` REST API, and `ots-cli admin` commands under strict Admin RBAC. |
@@ -312,63 +312,31 @@ Phase 5 defines the final architectural evolution of OTS into a horizontally sca
 - **Stateless HTTP Nodes:** OTS Go binary instances run in stateless mode behind an HTTPS load balancer (Nginx, Traefik, Caddy, or AWS ALB) performing round-robin or least-connections traffic distribution.
 - **Health Check Integration:** Load balancers monitor `/api/healthz` (service health) and `/api/isWritable` (storage backend write availability) for automatic failover and zero-downtime rolling upgrades.
 
-#### B. Distributed Storage Tier (Redis Cluster / Sentinel & S3 Blob Store)
-- **High-Availability Key-Value Store:** Stored secret metadata and encrypted payloads use Redis Cluster (`redis-cluster://`) or Redis Sentinel (`redis-sentinel://`) with Lua script atomic $O(1)$ read-and-destroy execution.
-- **S3 Attachment Offloading:** Large binary file attachments are offloaded to S3-compatible object storage (`s3://` / MinIO) with atomic presigned URL generation, keeping memory and local disk usage minimal.
+#### B. Distributed Storage Tier (Redis Sentinel / Redis Cluster) *(Implemented — Phase 9B)*
+- **High-Availability Key-Value Store:** Stored secrets, UI sessions (`ots_session`), and OIDC PKCE state (`ots_oidc_tx`) use Redis Sentinel (`redis+sentinel://` / `rediss+sentinel://`) or Redis Cluster (`redis+cluster://` / `rediss+cluster://`) via `redis.UniversalClient`, with atomic single-key Lua script read-and-destroy execution and shard-aware `Count()` (`ForEachMaster`).
+- **S3 Intentionally Omitted:** Object storage (`s3://`) is omitted to preserve single-step atomic burn (`ReadAndDestroy`), exact second-level TTL eviction, and zero-residual-data guarantees without split failure domains.
 
-#### C. Distributed Leader Election & Worker Synchronization (Redlock Algorithm)
-- **Leader Election for Background Tasks:** Background expiration tickers and pre-expiration reminder workers use Redis distributed locks (Redlock algorithm / `SET key node_id NX PX 30000`) so that exactly **one** cluster node executes ticker routines at any given interval.
-- **Failover Worker Takeover:** If the leader node terminates or drops offline, the Redis lock expires automatically and a standby node assumes worker leadership without double-sending notifications or missing expiration cycles.
+#### C. Distributed Rate Limiting & Audit Streaming
+- **Per-Node + Shared Identity State:** Sharded in-memory IP/user creation limiters guard each node (`ipRateLimiter` + `userRateLimiter`), while sessions (`ots_session`) and OIDC transactions (`ots_oidc_tx`) share Redis Sentinel/Cluster state across active-active nodes.
+- **Centralized NDJSON Audit Log Streaming:** System audit events from all compute nodes stream via stdout/sidecars to a central SIEM platform (Splunk / Elastic) adhering to [AUDIT.md](AUDIT.md).
 
-#### D. Distributed Cluster Rate Limiting & Audit Streaming
-- **Shared IP Rate Limiting:** Token-bucket IP rate limiting evaluates across the Redis cluster using Redis atomic increment keys (`ratelimit:<client_ip>`), enforcing instance creation limits uniformly across all parallel compute nodes.
-- **Centralized NDJSON Audit Log Streaming:** System audit events from all compute nodes stream via syslog or vector sidecars to a central SIEM platform (Splunk / Elastic) adhering to [AUDIT.md](AUDIT.md).
+#### D. One-Writer / Active-Standby vs. Active-Active Routing Dynamics
+- **The One-Time Secret Paradigm:** Secret retrieval (`GET /api/get/{id}`) executes an **Atomic State Mutation (Read & Destroy)** to purge the secret from storage immediately upon initial access.
+- **Redis Primary/Shard Routing:** Redis Sentinel routes mutations to the active Primary Master; Redis Cluster routes single-key Lua deletes deterministically to the owning hash-slot shard, enabling stateless active-active OTS pods.
+- **Embedded Storage (`sqlite://` & `badger://`):** Best suited for single-node deployments or **Active-Standby HA** (1 active pod + replicated ReadWriteOnce block volume). On shutdown, `sqlite.Close()` checkpoints the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and `badger.Close()` calls `db.Sync()` so the standby pod recovers intact secrets cleanly.
 
-#### E. One-Writer / Multi-Reader (Primary / Replica) Routing Dynamics
-- **The One-Time Secret Paradigm:** In traditional databases, `GET` queries are read-only. In OTS, secret retrieval (`GET /api/get/{id}`) executes an **Atomic State Mutation (Read & Destroy)** to purge the secret from storage immediately upon initial access.
-- **Primary-Writer Routing:** Both secret creation (`POST /api/create`) and secret destruction (`GET /api/get/{id}`) route to the Primary Writer instance (or Primary Redis Shard) to prevent replication lag race conditions or double-read vulnerabilities.
-- **Replica Offloading:** Secondary Read Replicas safely handle non-mutating queries (`GET /api/settings`, `GET /metrics`, `GET /api/admin/stats`, `/healthz`, `/isWritable`).
-- **Database Engine HA Compatibility Matrix:**
-  - **Redis (`redis://`):** Primary/Replica with Sentinel failover or Redis Cluster shard routing.
-  - **SQLite (`sqlite://`):** Single-writer WAL mode locally, or LiteFS/rqlite primary-replica streaming replication.
-  - **BadgerDB (`badger://`):** Primary writer node with active-standby failover.
-  - **Memcached (`memcached://`):** Distributed consistent hashing cluster.
+#### E. Network Shared Storage (NFS/SMB) Advisory for Embedded Storage
+- **SQLite / BadgerDB over NFS/SMB (HIGH RISK OF CORRUPTION / LOCK FAILURE):** Both SQLite WAL (`-shm` mmap + `fcntl`) and BadgerDB (`LOCK` file + mmap SSTables) require local or RWO block storage (`NVMe` / `EBS` / replicated block PV), never multi-writer NFS/SMB mounts.
 
-#### F. Network Shared Storage (NFS/SMB) Advisory for Embedded Storage
-- **SQLite over NFS/SMB (HIGH RISK OF CORRUPTION):**
-  - Official SQLite documentation strongly advises against placing SQLite database files on NFS or SMB network shares for concurrent multi-node access.
-  - **Why?** SQLite WAL (Write-Ahead Logging) mode relies on shared memory (`mmap` on `-shm` files) and POSIX byte-range file locking (`fcntl`), which do NOT sync reliably over NFS/SMB network protocols. Running SQLite over NFS under parallel node access leads to **database corruption (`database disk image is malformed`)**.
-  - **Correct Multi-Node SQLite HA:** Host SQLite on local NVMe/SSD block storage on each node and use replication tools like **LiteFS** or **rqlite** (Raft consensus) to stream write transactions over gRPC/HTTP rather than mounting raw database files over NFS.
-- **BadgerDB over NFS/SMB (HIGH RISK OF LOCK/MMAP FAILURE):**
-  - BadgerDB is an LSM key-value store requiring exclusive directory locks (`LOCK` file) and memory-mapped SSTable I/O (`mmap`).
-  - Running BadgerDB on NFS/SMB causes severe I/O latency, lock contention failures, and potential database corruption.
-  - **Correct Multi-Node BadgerDB HA:** Keep BadgerDB on local block storage (NVMe / EBS) on the Primary instance with active-standby failover.
+#### F. Designated DB HA Mechanism Matrix
 
-#### G. Co-located Binary High-Availability Architecture (Local Storage + Node Replication)
-- **The Co-location Principle:** Both SQLite (`sqlite://`) and BadgerDB (`badger://`) achieve high availability by staying **co-located on local NVMe/SSD storage** alongside the `ots` Go server binary on each compute node.
-- **Co-located SQLite HA (LiteFS / rqlite / dqlite):**
-  - **Local Disk Performance:** Each `ots` binary instance reads/writes directly to local disk (`/var/lib/ots/ots.db`), eliminating network storage latency.
-  - **Network Transaction Streaming:** Co-located replication daemons (LiteFS FUSE background process or embedded Raft consensus in rqlite/dqlite) stream Write-Ahead Log (WAL) frame diffs over gRPC to standby OTS nodes.
-  - **Automatic Primary Promotion:** If Primary Node 1 fails, Raft consensus promotes Standby Node 2 to Primary in milliseconds.
-- **Co-located BadgerDB HA (Local SSTables + Active/Standby Sync):**
-  - Each node hosts BadgerDB on local block storage (`/var/lib/ots/badger`).
-  - Primary OTS node accepts write mutations and streams state updates to standby nodes.
-
-#### H. Master DB HA Mechanism Specification Matrix
-
-The exact, designated database HA mechanism for each supported storage backend in OTS is defined as follows:
-
-| Storage Backend | Precise Designated DB HA Mechanism | Replication Protocol | Primary / Replica Routing | Failover RTO |
-| :--- | :--- | :--- | :--- | :--- |
-| **Redis (`redis://`)** | **Redis Sentinel Failover / Redis Cluster Shards** | Async master-replica replication | `go-redis/v9.NewFailoverClient` routes writes & atomic Lua deletes to Primary Master. | < 2 seconds |
-| **SQLite (`sqlite://`)** | **LiteFS / rqlite / dqlite** | gRPC / Raft consensus streaming of WAL page diffs | Co-located local disk I/O on Primary with gRPC WAL sync to standby nodes. | < 1 second |
-| **BadgerDB (`badger://`)** | **Active-Standby WAL Sync with Redlock Primary Lease** | HTTP/2 gRPC WAL entry streaming | Primary node holds Redlock lease (`badger:primary:lease`); Standby nodes pull WAL stream. | < 3 seconds |
-| **Memcached (`memcached://`)** | **Consistent Hashing Ring with CAS Atomic Lock** | Ketama consistent hashing | Multi-host DSN (`memcached://h1:11211,h2:11211`); keys partitioned across nodes. | N/A (Node Eviction) |
-| **Memory (`memory://`)** | **Single-Node Ephemeral (Auto-upgrades to Redis HA)** | Single-process memory | Single node; multi-node deployment requires upgrading to `redis://`. | N/A |
-
-#### I. SQLite / BadgerDB vs. Redis Cluster HA Notes
-- **Embedded SQLite in This Repository:** OTS uses pure-Go `modernc.org/sqlite` (zero CGO) rather than `mattn/go-sqlite3`. Solutions such as **LiteFS** rely on a Linux FUSE daemon (`/dev/fuse`), which is incompatible with Windows hosts and unprivileged `FROM scratch` containers without FUSE privileges.
-- **Recommended Multi-Node HA Backend:** For multi-node OTS clusters, use **Redis / Valkey** (or **Memcached**) rather than attempting custom BadgerDB WAL replication across nodes.
+| Storage Backend | Designated HA Topology | Shared Auth State (`ots_session` / `ots_oidc_tx`) | Notes |
+| :--- | :--- | :--- | :--- |
+| **Redis (`redis+sentinel://`, `redis+cluster://`)** | **Active-Active Multi-Node HA** (`redis.UniversalClient`) | **Shared Redis Sentinel / Cluster** | Single-key Lua `ReadAndDestroy`/`Purge`; `ForEachMaster` shard `Count()`. |
+| **Memcached (`memcached://`)** | **Consistent Hashing Ring** | Single-node in-memory *(or external session affinity)* | Ephemeral key partitioning across nodes (`memcached://h1:11211,h2:11211`). |
+| **SQLite (`sqlite://`)** | **Single-Node or Active-Standby HA (RWO Block PV)** | Single active writer | WAL checkpoint on `Close()`; avoids Linux-only FUSE daemons (`LiteFS`). |
+| **BadgerDB (`badger://`)** | **Single-Node or Active-Standby HA (RWO Block PV)** | Single active writer | `db.Sync()` + lock release on `Close()`; avoids custom WAL streaming. |
+| **Memory (`memory://`)** | **Single-Node Ephemeral** | In-memory | Multi-node deployments should use Redis Sentinel or Cluster. |
 
 ---
 

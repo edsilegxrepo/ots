@@ -467,7 +467,8 @@ iam:
 
 ### D. Dual-Tier Per-User + Per-IP Rate Limiting *(Implemented — Phase 9A)*
 * **Audit Finding:** How does rate limiting currently apply?
-* **Verdict: GUARDED (DUAL-TIER ENFORCED).** Secret creation (`/api/create` and `/api/create/raw`) enforces both authenticated per-user quotas keyed by `provider + username` (`policy.userRateLimit` / `--user-rate-limit`) and client-IP sliding-window quotas (`ipRateLimiter` via `RATE_LIMIT_CREATE`), returning `429 Too Many Requests` with `Retry-After`. Evaluating the user quota before the IP quota ensures throttled authenticated callers do not exhaust shared NAT IP budgets for colleagues.
+* **Verdict: GUARDED (NODE-LOCAL DUAL-TIER ENFORCED).** Secret creation (`/api/create` and `/api/create/raw`) enforces both authenticated per-user quotas keyed by `provider + username` (`policy.userRateLimit` / `--user-rate-limit`) and client-IP sliding-window quotas (`ipRateLimiter` via `RATE_LIMIT_CREATE`), returning `429 Too Many Requests` with `Retry-After`. Evaluating the user quota before the IP quota ensures throttled authenticated callers do not exhaust shared NAT IP budgets for colleagues.
+* **Multi-Node HA Note:** Interactive sessions (`RedisSessionStore`) and OIDC PKCE state (`redisOIDCTxStore`) automatically share Redis Standalone, Sentinel, or Cluster storage (`redis.UniversalClient`) across active-active nodes (honoring `REDIS_KEY` tenant isolation), whereas `ipRateLimiter`, `userRateLimiter`, and `loginLimiter` enforce sliding-window limits independently per server instance.
 
 ### E. CLI `--create-ots-link` Authentication
 * **Audit Finding:** How does `ots-cli user add --create-ots-link` authenticate to an auth-protected `/api/create/raw`?

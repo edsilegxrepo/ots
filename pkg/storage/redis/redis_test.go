@@ -3,9 +3,11 @@ package redis
 
 import (
 	"bufio"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,8 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	redissrv "github.com/alicebob/miniredis/v2/server"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -403,4 +407,377 @@ func TestRedisRealLuaWithMiniredis(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, int32(1), winners.Load())
 	assert.Equal(t, int32(15), misses.Load())
+}
+
+func clearRedisTestEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"REDIS_URL",
+		"REDIS_MASTER_NAME",
+		"REDIS_SENTINEL_ADDRS",
+		"REDIS_CLUSTER_ADDRS",
+		"REDIS_PASSWORD",
+		"REDIS_USERNAME",
+		"REDIS_SENTINEL_PASSWORD",
+		"REDIS_SENTINEL_USERNAME",
+		"REDIS_TLS",
+		"REDIS_TLS_SKIP_VERIFY",
+		"REDIS_DB",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestParseRedisUniversalConfig(t *testing.T) {
+	clearRedisTestEnv(t)
+
+	t.Run("sentinel URI and TLS config", func(t *testing.T) {
+		cfg, _, err := resolveRedisConfig("rediss+sentinel://otsuser:p%40ss%23word@s1:26379,s2/2?master=ots-primary&sentinel_username=sentu&sentinel_password=sentp")
+		require.NoError(t, err)
+		assert.Equal(t, redisModeSentinel, cfg.mode)
+		assert.Equal(t, "ots-primary", cfg.masterName)
+		assert.Equal(t, []string{"s1:26379", "s2:26379"}, cfg.addrs)
+		assert.Equal(t, "otsuser", cfg.username)
+		assert.Equal(t, "p@ss#word", cfg.password)
+		assert.Equal(t, "sentu", cfg.sentinelUsername)
+		assert.Equal(t, "sentp", cfg.sentinelPassword)
+		assert.Equal(t, 2, cfg.db)
+		require.NotNil(t, cfg.tlsConfig)
+		assert.Equal(t, uint16(tls.VersionTLS12), cfg.tlsConfig.MinVersion)
+	})
+
+	t.Run("cluster URI and multi-host redis://", func(t *testing.T) {
+		cfg, _, err := resolveRedisConfig("redis+cluster://node1,node2:6380?max_redirects=5&pool_size=20&dial_timeout=2s&read_timeout=3s&write_timeout=4s&max_retries=4")
+		require.NoError(t, err)
+		assert.Equal(t, redisModeCluster, cfg.mode)
+		assert.Equal(t, []string{"node1:6379", "node2:6380"}, cfg.addrs)
+		assert.Equal(t, 5, cfg.maxRedirects)
+		assert.Equal(t, 20, cfg.poolSize)
+		assert.Equal(t, 2*time.Second, cfg.dialTimeout)
+		assert.Equal(t, 3*time.Second, cfg.readTimeout)
+		assert.Equal(t, 4*time.Second, cfg.writeTimeout)
+		assert.Equal(t, 4, cfg.maxRetries)
+
+		cfgAuto, _, err := resolveRedisConfig("redis://n1:6379,n2:6379")
+		require.NoError(t, err)
+		assert.Equal(t, redisModeCluster, cfgAuto.mode)
+		assert.Equal(t, []string{"n1:6379", "n2:6379"}, cfgAuto.addrs)
+
+		_, _, err = resolveRedisConfig("redis+cluster://node1:6379?route_by_latency=true")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "strongly consistent")
+
+		_, _, err = resolveRedisConfig("redis+cluster://node1:6379?route_randomly=true")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "strongly consistent")
+
+		_, _, err = resolveRedisConfig("redis+cluster://node1:6379/1")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "logical DB 0")
+
+		_, _, err = resolveRedisConfig("redis+sentinel://s1:26379/0")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "master")
+	})
+}
+
+func TestParseRedisUniversalConfigEdgeCases(t *testing.T) {
+	clearRedisTestEnv(t)
+
+	t.Run("IPv6, fragments, anchored scheme, env overrides, and query validation", func(t *testing.T) {
+		cfgV6, _, err := resolveRedisConfig("redis+cluster://[::1]:6379,[2001:db8::1]")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"[::1]:6379", "[2001:db8::1]:6379"}, cfgV6.addrs)
+
+		cfgV6Sent, _, err := resolveRedisConfig("redis+sentinel://[::1],2001:db8::1?master=mym&sentinel_password=%20keep%20")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"[::1]:26379", "[2001:db8::1]:26379"}, cfgV6Sent.addrs)
+		assert.Equal(t, " keep ", cfgV6Sent.sentinelPassword)
+
+		for _, badURI := range []string{
+			"redis+cluster://[::1",
+			"redis+cluster://:6379",
+			"redis+cluster://[::1]:",
+			"redis+cluster://node1,node2?unknown_opt=1",
+			"redis://s1,s2?cluster=true&master=mymaster",
+			"redis+sentinel://s1?master=mymaster&max_redirects=3",
+		} {
+			_, _, badErr := resolveRedisConfig(badURI)
+			require.Error(t, badErr, badURI)
+		}
+
+		cfgFrag, _, err := resolveRedisConfig("redis+cluster://node1:6379,node2#ignored-frag")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"node1:6379", "node2:6379"}, cfgFrag.addrs)
+
+		_, optPass, err := resolveRedisConfig("TCP://user:my_tcp%3A%2F%2Fpass@127.0.0.1:6379/1")
+		require.NoError(t, err)
+		require.NotNil(t, optPass)
+		assert.Equal(t, "127.0.0.1:6379", optPass.Addr)
+		assert.Equal(t, "user", optPass.Username)
+		assert.Equal(t, "my_tcp://pass", optPass.Password)
+		assert.Equal(t, 1, optPass.DB)
+
+		cfgSentTCP, _, err := resolveRedisConfig("redis+sentinel://s1:26379?master=m&sentinel_password=my_tcp://pass")
+		require.NoError(t, err)
+		assert.Equal(t, "my_tcp://pass", cfgSentTCP.sentinelPassword)
+
+		cfgSkip, _, err := resolveRedisConfig("rediss+cluster://node1:6379?skip_verify=true")
+		require.NoError(t, err)
+		assert.True(t, cfgSkip.tlsSkipVerify)
+		require.NotNil(t, cfgSkip.tlsConfig)
+		assert.True(t, cfgSkip.tlsConfig.InsecureSkipVerify)
+
+		t.Setenv("REDIS_USERNAME", "env-u")
+		t.Setenv("REDIS_PASSWORD", "env-p")
+		t.Setenv("REDIS_DB", "4")
+		_, optEnv, err := resolveRedisConfig("redis://127.0.0.1:6379")
+		require.NoError(t, err)
+		require.NotNil(t, optEnv)
+		assert.Equal(t, "env-u", optEnv.Username)
+		assert.Equal(t, "env-p", optEnv.Password)
+		assert.Equal(t, 4, optEnv.DB)
+
+		t.Setenv("REDIS_MASTER_NAME", "env-master")
+		cfgAddr, _, err := resolveRedisConfig("redis://s1,s2?addr=s3:26380")
+		require.NoError(t, err)
+		assert.Equal(t, redisModeSentinel, cfgAddr.mode)
+		assert.Equal(t, "env-master", cfgAddr.masterName)
+		assert.Equal(t, []string{"s1:26379", "s2:26379", "s3:26380"}, cfgAddr.addrs)
+	})
+
+	t.Run("env var fallback for Sentinel and Cluster", func(t *testing.T) {
+		t.Setenv("REDIS_MASTER_NAME", "env-master")
+		t.Setenv("REDIS_SENTINEL_ADDRS", "10.0.0.1,10.0.0.2:26380")
+		t.Setenv("REDIS_DB", "3")
+		t.Setenv("REDIS_TLS", "true")
+		cfgSent, _, err := resolveRedisConfig("")
+		require.NoError(t, err)
+		assert.Equal(t, redisModeSentinel, cfgSent.mode)
+		assert.Equal(t, "env-master", cfgSent.masterName)
+		assert.Equal(t, []string{"10.0.0.1:26379", "10.0.0.2:26380"}, cfgSent.addrs)
+		assert.Equal(t, 3, cfgSent.db)
+		require.NotNil(t, cfgSent.tlsConfig)
+
+		t.Setenv("REDIS_MASTER_NAME", "")
+		t.Setenv("REDIS_SENTINEL_ADDRS", "")
+		t.Setenv("REDIS_CLUSTER_ADDRS", "10.0.1.1,10.0.1.2:6381")
+		cfgClust, _, err := resolveRedisConfig("")
+		require.NoError(t, err)
+		assert.Equal(t, redisModeCluster, cfgClust.mode)
+		assert.Equal(t, []string{"10.0.1.1:6379", "10.0.1.2:6381"}, cfgClust.addrs)
+	})
+}
+
+func attachClusterSlotsHook(mr1, mr2 *miniredis.Miniredis) {
+	port1, _ := strconv.Atoi(mr1.Port())
+	port2, _ := strconv.Atoi(mr2.Port())
+	hook := func(c *redissrv.Peer, cmd string, args ...string) bool {
+		switch strings.ToUpper(cmd) {
+		case "CLUSTER":
+			if len(args) > 0 && strings.EqualFold(args[0], "SLOTS") {
+				c.WriteLen(2)
+				c.WriteLen(3)
+				c.WriteInt(0)
+				c.WriteInt(8191)
+				c.WriteLen(2)
+				c.WriteBulk("127.0.0.1")
+				c.WriteInt(port1)
+				c.WriteLen(3)
+				c.WriteInt(8192)
+				c.WriteInt(16383)
+				c.WriteLen(2)
+				c.WriteBulk("127.0.0.1")
+				c.WriteInt(port2)
+				return true
+			}
+			c.WriteOK()
+			return true
+		case "READONLY":
+			c.WriteOK()
+			return true
+		default:
+			return false
+		}
+	}
+	mr1.Server().SetPreHook(hook)
+	mr2.Server().SetPreHook(hook)
+}
+
+func TestRedisClusterMultiMasterHAAndCount(t *testing.T) {
+	mr1 := miniredis.RunT(t)
+	mr2 := miniredis.RunT(t)
+	attachClusterSlotsHook(mr1, mr2)
+
+	// Single seed URI exercises explicit NewClusterClient even with 1 seed host.
+	store, err := New("redis+cluster://" + mr1.Addr())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if cl, ok := store.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
+
+	provider, ok := store.(interface {
+		RedisClient() goredis.UniversalClient
+	})
+	require.True(t, ok)
+	assert.NotNil(t, provider.RedisClient())
+	_, isCluster := provider.RedisClient().(*goredis.ClusterClient)
+	assert.True(t, isCluster)
+
+	const totalSecrets = 16
+	ids := make([]string, 0, totalSecrets)
+	for i := range totalSecrets {
+		id, createErr := store.Create(fmt.Appendf(nil, "cluster-payload-%d", i), time.Minute, 1)
+		require.NoError(t, createErr)
+		ids = append(ids, id)
+	}
+
+	// Keys span both shards and Count() aggregates across both masters via ForEachMaster.
+	assert.NotEmpty(t, mr1.Keys())
+	assert.NotEmpty(t, mr2.Keys())
+	count, err := store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(totalSecrets), count)
+
+	for i, id := range ids {
+		if i == 0 {
+			purged, purgeErr := store.Purge(id)
+			require.NoError(t, purgeErr)
+			assert.Equal(t, "cluster-payload-0", string(purged))
+			continue
+		}
+		got, rem, readErr := store.ReadAndDestroy(id)
+		require.NoError(t, readErr)
+		assert.Equal(t, fmt.Sprintf("cluster-payload-%d", i), string(got))
+		assert.Equal(t, 0, rem)
+	}
+	countAfter, err := store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), countAfter)
+
+	pc, ok := store.(storage.PingChecker)
+	require.True(t, ok)
+	require.NoError(t, pc.Ping())
+
+	// Partial master outage must fail Cluster Ping() rather than silently succeeding.
+	mr2.Close()
+	require.Error(t, pc.Ping())
+}
+
+func TestRedisKeyPrefixCachedAtInit(t *testing.T) {
+	mr := miniredis.RunT(t)
+	t.Setenv("REDIS_KEY", "tenant.ots")
+
+	store, err := New("redis://" + mr.Addr() + "/0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if cl, ok := store.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
+
+	kp, ok := store.(interface{ RedisKeyPrefix() string })
+	require.True(t, ok)
+	assert.Equal(t, "tenant.ots", kp.RedisKeyPrefix())
+
+	// Mutating REDIS_KEY after initialization does not alter cached key prefix.
+	t.Setenv("REDIS_KEY", "mutated.ots")
+	assert.Equal(t, "tenant.ots", kp.RedisKeyPrefix())
+
+	id, err := store.Create([]byte("scoped"), time.Minute, 1)
+	require.NoError(t, err)
+	assert.True(t, mr.Exists("tenant.ots:"+id))
+	n, err := store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+}
+
+func TestRedisSentinelFailoverHA(t *testing.T) {
+	mrSentinel := miniredis.RunT(t)
+	mrPrimary1 := miniredis.RunT(t)
+	mrPrimary2 := miniredis.RunT(t)
+
+	roleHook := func(c *redissrv.Peer, cmd string, _ ...string) bool {
+		if strings.EqualFold(cmd, "ROLE") {
+			c.WriteLen(3)
+			c.WriteBulk("master")
+			c.WriteInt(0)
+			c.WriteLen(0)
+			return true
+		}
+		return false
+	}
+	mrPrimary1.Server().SetPreHook(roleHook)
+	mrPrimary2.Server().SetPreHook(roleHook)
+
+	var mu sync.Mutex
+	activeHost, activePort := "127.0.0.1", mrPrimary1.Port()
+	mrSentinel.Server().SetPreHook(func(c *redissrv.Peer, cmd string, args ...string) bool {
+		if !strings.EqualFold(cmd, "SENTINEL") || len(args) == 0 {
+			return false
+		}
+		switch strings.ToUpper(args[0]) {
+		case "GET-MASTER-ADDR-BY-NAME":
+			mu.Lock()
+			h, p := activeHost, activePort
+			mu.Unlock()
+			c.WriteLen(2)
+			c.WriteBulk(h)
+			c.WriteBulk(p)
+			return true
+		case "MASTERS", "SENTINELS", "REPLICAS":
+			c.WriteLen(0)
+			return true
+		default:
+			c.WriteOK()
+			return true
+		}
+	})
+
+	store, err := New("redis+sentinel://" + mrSentinel.Addr() + "/0?master=ots-master")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if cl, ok := store.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
+
+	id1, err := store.Create([]byte("sentinel-primary-1"), time.Minute, 1)
+	require.NoError(t, err)
+	got1, _, err := store.ReadAndDestroy(id1)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("sentinel-primary-1"), got1)
+
+	// Simulate Sentinel master promotion to mrPrimary2.
+	mu.Lock()
+	activePort = mrPrimary2.Port()
+	mu.Unlock()
+	mrPrimary1.Close()
+
+	require.Eventually(t, func() bool {
+		id2, createErr := store.Create([]byte("sentinel-primary-2"), time.Minute, 1)
+		if createErr != nil {
+			return false
+		}
+		got2, _, readErr := store.ReadAndDestroy(id2)
+		return readErr == nil && string(got2) == "sentinel-primary-2"
+	}, 5*time.Second, 50*time.Millisecond)
+
+	if pc, ok := store.(storage.PingChecker); ok {
+		require.NoError(t, pc.Ping())
+	}
+	idPurge, err := store.Create([]byte("sentinel-purge"), time.Minute, 1)
+	require.NoError(t, err)
+	nBefore, err := store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), nBefore)
+
+	purged, err := store.Purge(idPurge)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("sentinel-purge"), purged)
+	nAfter, err := store.Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), nAfter)
 }
