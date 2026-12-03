@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -20,20 +21,23 @@ import (
 const UserIdentityContextKey = contextKey("user_identity")
 
 const (
-	auditMicrosPerMillis = 1000.0
-	maxLoginBodyBytes    = 4096
+	auditMicrosPerMillis   = 1000.0
+	defaultOIDCStartLimit  = 30
+	defaultOIDCStartWindow = time.Minute
+	maxLoginBodyBytes      = 4096
 )
 
 type (
 	contextKey string
 
-	// AuthMiddleware wraps HTTP handlers to enforce ForwardAuth / Local Basic & Session authentication and RBAC policies.
+	// AuthMiddleware wraps HTTP handlers to enforce ForwardAuth / Local / OIDC authentication and RBAC policies.
 	//
 	//nolint:revive // AuthMiddleware is explicit and descriptive for callers
 	AuthMiddleware struct {
 		config            IAMConfig
 		forwardAuth       *ForwardAuthAuthenticator
 		localAuth         *LocalAuthenticator
+		oidcAuth          *OIDCAuthenticator
 		sessionStore      SessionStore
 		loginLimiter      *loginRateLimiter
 		logger            *slog.Logger
@@ -47,6 +51,10 @@ type (
 	loginRequest struct {
 		Username string `json:"username"`
 		Password string `json:"password"` //#nosec:G117 // Login request payload password field
+	}
+
+	ttlSessionStore interface {
+		CreateWithTTL(identity *UserIdentity, ttl time.Duration) (string, error)
 	}
 
 	userIdentityJSON struct {
@@ -84,48 +92,27 @@ func NewAuthMiddlewareWithLogger(cfg IAMConfig, localAuth *LocalAuthenticator, l
 		rbac:      NewRBACEvaluator(cfg.Policy, cfg.ProtectedEndpoints),
 	}
 
-	connector := strings.ToLower(strings.TrimSpace(cfg.Connector))
+	if err := am.initConnector(cfg); err != nil {
+		return nil, err
+	}
 	if !cfg.Enabled {
-		if cfg.Connectors.ForwardAuth.Enabled || connector == "forwardauth" {
-			fa, err := NewForwardAuthAuthenticator(cfg.Connectors.ForwardAuth)
-			if err != nil {
-				return nil, err
-			}
-			am.forwardAuth = fa
-		}
 		return am, nil
 	}
 
-	switch connector {
-	case "", "forwardauth":
-		if cfg.Connectors.ForwardAuth.Enabled || connector == "forwardauth" {
-			fa, err := NewForwardAuthAuthenticator(cfg.Connectors.ForwardAuth)
-			if err != nil {
-				return nil, err
-			}
-			am.forwardAuth = fa
-			am.localAuth = nil // Strict provider matching: never fall back across connectors
-		} else if am.localAuth == nil {
-			return nil, fmt.Errorf("IAM enabled without an active forwardauth or local authenticator")
-		}
-	case "local":
-		if am.localAuth == nil {
-			return nil, fmt.Errorf("IAM connector 'local' requires a configured LocalAuthenticator")
-		}
-		am.forwardAuth = nil
-	default:
-		return nil, fmt.Errorf("unsupported IAM connector %q", cfg.Connector)
-	}
-
-	if am.localAuth != nil {
+	if am.localAuth != nil || am.oidcAuth != nil {
 		am.sessionStore = NewMemorySessionStore(DefaultSessionTTL)
+	}
+	switch {
+	case am.localAuth != nil:
 		am.loginLimiter = newLoginRateLimiter(defaultLoginIPLimit, defaultLoginAccountLimit, defaultLoginWindow)
+	case am.oidcAuth != nil:
+		am.loginLimiter = newLoginRateLimiter(defaultOIDCStartLimit, defaultLoginAccountLimit, defaultOIDCStartWindow)
 	}
 
 	return am, nil
 }
 
-// ActiveConnector returns the resolved runtime authentication connector ("local", "forwardauth", or "").
+// ActiveConnector returns the resolved runtime authentication connector ("local", "forwardauth", "oidc", or "").
 func (am *AuthMiddleware) ActiveConnector() string {
 	if am == nil || !am.config.Enabled {
 		return ""
@@ -133,19 +120,27 @@ func (am *AuthMiddleware) ActiveConnector() string {
 	if am.forwardAuth != nil {
 		return "forwardauth"
 	}
+	if am.oidcAuth != nil {
+		return "oidc"
+	}
 	if am.localAuth != nil {
 		return "local"
 	}
 	return strings.ToLower(strings.TrimSpace(am.config.Connector))
 }
 
-// Close releases session store and login rate-limiter background resources.
+// Close releases session store, OIDC transactions, and login rate-limiter background resources.
 func (am *AuthMiddleware) Close() error {
 	if am == nil {
 		return nil
 	}
 	if am.loginLimiter != nil {
 		am.loginLimiter.Close()
+	}
+	if am.oidcAuth != nil {
+		if err := am.oidcAuth.Close(); err != nil {
+			return fmt.Errorf("closing OIDC authenticator: %w", err)
+		}
 	}
 	if am.sessionStore != nil {
 		if err := am.sessionStore.Close(); err != nil {
@@ -215,20 +210,139 @@ func (am *AuthMiddleware) HandleLogout(w http.ResponseWriter, r *http.Request) {
 
 // HandleMe reports current authentication status and active identity claims without triggering Basic Auth popups.
 func (am *AuthMiddleware) HandleMe(w http.ResponseWriter, r *http.Request) {
-	identity := am.resolveRequestIdentity(r)
-	if identity == nil {
+	if am == nil || !am.Enabled() {
 		am.writeJSON(w, http.StatusUnauthorized, map[string]any{"authenticated": false})
 		return
 	}
 
-	wire := toIdentityJSON(identity)
+	start := time.Now()
+	res := am.resolveProtectedIdentity(r)
+	if errors.Is(res.authErr, ErrTooManyAttempts) {
+		userAttempt, _, _ := r.BasicAuth()
+		am.respondTooManyAttempts(w, r, userAttempt, res.providerLabel, "auth_me", res.retryAfter, start)
+		return
+	}
+	if res.identity == nil {
+		am.writeJSON(w, http.StatusUnauthorized, map[string]any{"authenticated": false})
+		return
+	}
+
+	wire := toIdentityJSON(res.identity)
 	am.writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
+		"authorized":    am.rbac.IsAuthorized(res.identity),
 		"username":      wire.Username,
 		"email":         wire.Email,
 		"groups":        wire.Groups,
 		"provider":      wire.Provider,
 	})
+}
+
+// HandleOIDCCallback completes OIDC PKCE exchange, validates ID token + nonce, issues an opaque session cookie, and redirects to /.
+func (am *AuthMiddleware) HandleOIDCCallback(w http.ResponseWriter, r *http.Request) {
+	if !am.Enabled() || am.ActiveConnector() != "oidc" || am.oidcAuth == nil || am.sessionStore == nil {
+		am.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OIDC authentication is not enabled"})
+		return
+	}
+
+	start := time.Now()
+	txVal := ""
+	if c, err := r.Cookie(oidcTxCookieName); err == nil {
+		txVal = c.Value
+	}
+	http.SetCookie(w, &http.Cookie{ //#nosec:G124 -- Secure gated dynamically on TLS / trusted X-Forwarded-Proto
+		Name:     oidcTxCookieName,
+		Value:    "",
+		Path:     "/api/auth/oidc",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   am.isSecureRequest(r),
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+	})
+
+	identity, tokenTTL, err := am.oidcAuth.CompleteCallbackWithTTL(r, txVal)
+	if err != nil || identity == nil {
+		ensureLogger(am.logger).Warn("OIDC callback authentication failed", "error", err)
+		if !am.emitAuditRecord(w, r, audit.EventAuthFailure, "oidc_login", audit.Actor{
+			User:         "unknown",
+			AuthProvider: "oidc",
+		}, http.StatusUnauthorized, start) {
+			return
+		}
+		am.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "OIDC authentication failed"})
+		return
+	}
+
+	if prev, cookieErr := r.Cookie(SessionCookieName); cookieErr == nil && prev.Value != "" {
+		_ = am.sessionStore.Delete(prev.Value)
+	}
+
+	sessionTTL := DefaultSessionTTL
+	if tokenTTL > 0 && tokenTTL < sessionTTL {
+		sessionTTL = tokenTTL
+	}
+	token, err := am.createSessionToken(identity, sessionTTL)
+	if err != nil {
+		ensureLogger(am.logger).Error("creating OIDC auth session token", "error", err)
+		am.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not create session"})
+		return
+	}
+
+	if !am.emitAuditRecord(w, r, audit.EventAuthSuccess, "oidc_login", audit.Actor{
+		User:         identity.Username,
+		Groups:       identity.Groups,
+		AuthProvider: identity.Provider,
+	}, http.StatusFound, start) {
+		_ = am.sessionStore.Delete(token)
+		return
+	}
+
+	am.setSessionCookie(w, r, token, max(1, int(sessionTTL.Seconds())), time.Time{})
+	w.Header().Set("Cache-Control", "no-store, max-age=0")
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+// HandleOIDCLogin initiates an OAuth2 Authorization Code + PKCE redirect to the configured OIDC provider.
+func (am *AuthMiddleware) HandleOIDCLogin(w http.ResponseWriter, r *http.Request) {
+	if !am.Enabled() || am.ActiveConnector() != "oidc" || am.oidcAuth == nil || am.sessionStore == nil {
+		am.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OIDC authentication is not enabled"})
+		return
+	}
+
+	start := time.Now()
+	clientIP := am.resolveClientIP(r)
+	if blocked, retryAfter := am.loginLimiter.IsBlocked(clientIP, ""); blocked {
+		am.respondTooManyAttempts(w, r, "unknown", "oidc", "oidc_login", retryAfter, start)
+		return
+	}
+	am.loginLimiter.RecordFailure(clientIP, "")
+
+	txID, authURL, err := am.oidcAuth.BeginAuth(am.resolveOIDCRedirectURL(r))
+	if err != nil {
+		switch {
+		case errors.Is(err, errOIDCRedirectURL):
+			am.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Could not safely resolve OIDC callback redirect URL"})
+		case errors.Is(err, ErrTooManyAttempts):
+			am.respondTooManyAttempts(w, r, "unknown", "oidc", "oidc_login", time.Minute, start)
+		default:
+			ensureLogger(am.logger).Error("starting OIDC PKCE transaction", "error", err)
+			am.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not initiate OIDC login"})
+		}
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{ //#nosec:G124 -- Secure gated dynamically on TLS / trusted X-Forwarded-Proto
+		Name:     oidcTxCookieName,
+		Value:    txID,
+		Path:     "/api/auth/oidc",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   am.isSecureRequest(r),
+		MaxAge:   int(oidcTxTTL.Seconds()),
+	})
+	w.Header().Set("Cache-Control", "no-store, max-age=0")
+	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
 // Handler returns the HTTP middleware handler enforcing authentication and RBAC on protected endpoints.
@@ -288,6 +402,14 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 	})
 }
 
+// RBAC returns the middleware's RBACEvaluator (nil-safe when IAM is unconfigured).
+func (am *AuthMiddleware) RBAC() *RBACEvaluator {
+	if am == nil {
+		return nil
+	}
+	return am.rbac
+}
+
 // WithAuditLogger attaches an optional async NDJSON audit logger and client IP resolver.
 func (am *AuthMiddleware) WithAuditLogger(l *audit.Logger, clientIPFn func(*http.Request) string) *AuthMiddleware {
 	am.audit = l
@@ -307,6 +429,14 @@ func (am *AuthMiddleware) WithClientIPResolver(clientIPFn func(*http.Request) st
 func (am *AuthMiddleware) WithCookieSecurity(tlsEnabled bool, trustedProxyFn func(*http.Request) bool) *AuthMiddleware {
 	am.tlsEnabled = tlsEnabled
 	am.trustedProxyCheck = trustedProxyFn
+	return am
+}
+
+// WithOIDCTxStore replaces the OIDC transaction store (used for multi-node HA Redis sharing).
+func (am *AuthMiddleware) WithOIDCTxStore(store OIDCTxStore) *AuthMiddleware {
+	if am != nil && am.oidcAuth != nil && store != nil {
+		am.oidcAuth.SetTxStore(store)
+	}
 	return am
 }
 
@@ -345,6 +475,34 @@ func (am *AuthMiddleware) authenticateLocal(r *http.Request) (*UserIdentity, tim
 	return identity, 0, nil
 }
 
+func (am *AuthMiddleware) authenticateOIDC(r *http.Request) (*UserIdentity, error) {
+	if identity := am.authenticateOIDCSessionCookie(r); identity != nil {
+		return identity, nil
+	}
+	return am.oidcAuth.AuthenticateBearer(r)
+}
+
+func (am *AuthMiddleware) authenticateOIDCSessionCookie(r *http.Request) *UserIdentity {
+	if am.sessionStore == nil || am.oidcAuth == nil {
+		return nil
+	}
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return nil
+	}
+	identity, err := am.sessionStore.Get(cookie.Value)
+	if err != nil || identity == nil {
+		if err != nil && !errors.Is(err, ErrSessionNotFound) {
+			ensureLogger(am.logger).Warn("session store lookup failed", "error", err)
+		}
+		return nil
+	}
+	if !strings.EqualFold(identity.Provider, "oidc") {
+		return nil
+	}
+	return identity
+}
+
 func (am *AuthMiddleware) authenticateSessionCookie(r *http.Request) *UserIdentity {
 	if am.sessionStore == nil || am.localAuth == nil {
 		return nil
@@ -371,6 +529,21 @@ func (am *AuthMiddleware) authenticateSessionCookie(r *http.Request) *UserIdenti
 		return nil
 	}
 	return resolved
+}
+
+func (am *AuthMiddleware) createSessionToken(identity *UserIdentity, ttl time.Duration) (string, error) {
+	if ttlStore, ok := am.sessionStore.(ttlSessionStore); ok {
+		token, err := ttlStore.CreateWithTTL(identity, ttl)
+		if err != nil {
+			return "", fmt.Errorf("creating timed session token: %w", err)
+		}
+		return token, nil
+	}
+	token, err := am.sessionStore.Create(identity)
+	if err != nil {
+		return "", fmt.Errorf("creating session token: %w", err)
+	}
+	return token, nil
 }
 
 func (am *AuthMiddleware) decodeLoginRequest(w http.ResponseWriter, r *http.Request, start time.Time) (loginRequest, string, bool) {
@@ -485,9 +658,65 @@ func (am *AuthMiddleware) handleUnauthenticated(
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("WWW-Authenticate", `Basic realm="OTS Authentication Required"`)
+	if providerLabel == "oidc" {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="OTS Authentication Required"`)
+	} else {
+		w.Header().Set("WWW-Authenticate", `Basic realm="OTS Authentication Required"`)
+	}
 	w.WriteHeader(http.StatusUnauthorized)
 	_, _ = w.Write([]byte(`{"error":"Authentication required"}`))
+}
+
+func (am *AuthMiddleware) initConnector(cfg IAMConfig) error {
+	connector := strings.ToLower(strings.TrimSpace(cfg.Connector))
+	if !cfg.Enabled {
+		if cfg.Connectors.ForwardAuth.Enabled || connector == "forwardauth" {
+			fa, err := NewForwardAuthAuthenticator(cfg.Connectors.ForwardAuth)
+			if err != nil {
+				return err
+			}
+			am.forwardAuth = fa
+		}
+		return nil
+	}
+
+	switch connector {
+	case "", "forwardauth":
+		switch {
+		case cfg.Connectors.ForwardAuth.Enabled || connector == "forwardauth":
+			fa, err := NewForwardAuthAuthenticator(cfg.Connectors.ForwardAuth)
+			if err != nil {
+				return err
+			}
+			am.forwardAuth = fa
+			am.localAuth = nil // Strict provider matching: never fall back across connectors
+		case connector == "" && cfg.Connectors.OIDC.Enabled:
+			return am.initOIDCConnector(cfg.Connectors.OIDC)
+		case am.localAuth == nil:
+			return fmt.Errorf("IAM enabled without an active forwardauth, oidc, or local authenticator")
+		}
+	case "local":
+		if am.localAuth == nil {
+			return fmt.Errorf("IAM connector 'local' requires a configured LocalAuthenticator")
+		}
+		am.forwardAuth = nil
+	case "oidc":
+		return am.initOIDCConnector(cfg.Connectors.OIDC)
+	default:
+		return fmt.Errorf("unsupported IAM connector %q", cfg.Connector)
+	}
+	return nil
+}
+
+func (am *AuthMiddleware) initOIDCConnector(cfg OIDCConfig) error {
+	oa, err := NewOIDCAuthenticator(context.Background(), cfg)
+	if err != nil {
+		return err
+	}
+	am.oidcAuth = oa
+	am.forwardAuth = nil
+	am.localAuth = nil
+	return nil
 }
 
 func (am *AuthMiddleware) isSecureRequest(r *http.Request) bool {
@@ -551,6 +780,26 @@ func (am *AuthMiddleware) resolveClientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+func (am *AuthMiddleware) resolveOIDCRedirectURL(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host := r.Host
+	if am != nil && am.trustedProxyCheck != nil && am.trustedProxyCheck(r) {
+		if xfHost := firstCommaToken(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
+			host = xfHost
+		}
+	}
+	if !isValidRedirectHost(host) {
+		return ""
+	}
+	scheme := "http"
+	if am.isSecureRequest(r) {
+		scheme = "https"
+	}
+	return scheme + "://" + host + "/api/auth/oidc/callback"
+}
+
 func (am *AuthMiddleware) resolveProtectedIdentity(r *http.Request) authResolution {
 	connector := strings.ToLower(strings.TrimSpace(am.config.Connector))
 	res := authResolution{providerLabel: connector}
@@ -558,6 +807,9 @@ func (am *AuthMiddleware) resolveProtectedIdentity(r *http.Request) authResoluti
 	case (connector == "forwardauth" || connector == "") && am.forwardAuth != nil:
 		res.providerLabel = "forwardauth"
 		res.identity, res.authErr = am.forwardAuth.Authenticate(r)
+	case (connector == "oidc" || connector == "") && am.oidcAuth != nil:
+		res.providerLabel = "oidc"
+		res.identity, res.authErr = am.authenticateOIDC(r)
 	case (connector == "local" || connector == "") && am.localAuth != nil:
 		res.providerLabel = "local"
 		res.identity, res.retryAfter, res.authErr = am.authenticateLocal(r)
@@ -566,13 +818,6 @@ func (am *AuthMiddleware) resolveProtectedIdentity(r *http.Request) authResoluti
 		res.providerLabel = "unknown"
 	}
 	return res
-}
-
-func (am *AuthMiddleware) resolveRequestIdentity(r *http.Request) *UserIdentity {
-	if am == nil || !am.Enabled() {
-		return nil
-	}
-	return am.resolveProtectedIdentity(r).identity
 }
 
 func (am *AuthMiddleware) respondTooManyAttempts(w http.ResponseWriter, r *http.Request, username, providerLabel, accessType string, retryAfter time.Duration, start time.Time) {
@@ -644,7 +889,9 @@ func firstCommaToken(v string) string {
 func isAuthSessionRoute(path string) bool {
 	switch path {
 	case "/api/auth/login", "/api/auth/logout", "/api/auth/me",
-		"/auth/login", "/auth/logout", "/auth/me":
+		"/api/auth/oidc/login", "/api/auth/oidc/callback",
+		"/auth/login", "/auth/logout", "/auth/me",
+		"/auth/oidc/login", "/auth/oidc/callback":
 		return true
 	default:
 		return false
@@ -653,6 +900,14 @@ func isAuthSessionRoute(path string) bool {
 
 func isExpectedAuthFailure(err error) bool {
 	return errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUserDisabled) || errors.Is(err, ErrUserNotFound)
+}
+
+func isValidRedirectHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, " \t\r\n/@\\?#") {
+		return false
+	}
+	u, err := url.Parse("http://" + host)
+	return err == nil && u.User == nil && u.Path == "" && u.Host == host
 }
 
 func toIdentityJSON(ident *UserIdentity) userIdentityJSON {

@@ -127,7 +127,7 @@ export default defineComponent({
 
   computed: {
     isSecureEnvironment(): boolean {
-      return Boolean(window.crypto.subtle)
+      return Boolean(window.crypto?.subtle)
     },
 
     safeError(): string {

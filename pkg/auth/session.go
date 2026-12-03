@@ -133,8 +133,16 @@ func (m *MemorySessionStore) Close() error {
 
 // Create generates a CSPRNG opaque token, stores its SHA-256 digest with identity metadata, and returns the raw token.
 func (m *MemorySessionStore) Create(identity *UserIdentity) (string, error) {
+	return m.CreateWithTTL(identity, m.ttl)
+}
+
+// CreateWithTTL generates a CSPRNG opaque token using custom ttl (clamped cleanly to the store default).
+func (m *MemorySessionStore) CreateWithTTL(identity *UserIdentity, ttl time.Duration) (string, error) {
 	if identity == nil {
 		return "", errors.New("identity cannot be nil")
+	}
+	if ttl <= 0 || ttl > m.ttl {
+		ttl = m.ttl
 	}
 	rawToken, tokenHash, err := generateSessionToken()
 	if err != nil {
@@ -145,7 +153,7 @@ func (m *MemorySessionStore) Create(identity *UserIdentity) (string, error) {
 	m.mu.Lock()
 	m.sessions[tokenHash] = sessionEntry{
 		Identity:  cloned,
-		ExpiresAt: time.Now().UTC().Add(m.ttl),
+		ExpiresAt: time.Now().UTC().Add(ttl),
 	}
 	m.mu.Unlock()
 	return rawToken, nil
@@ -206,8 +214,16 @@ func (*RedisSessionStore) Close() error { return nil }
 
 // Create generates a CSPRNG opaque token, persists its SHA-256 digest in Redis with SETEX TTL, and returns the raw token.
 func (r *RedisSessionStore) Create(identity *UserIdentity) (string, error) {
+	return r.CreateWithTTL(identity, r.ttl)
+}
+
+// CreateWithTTL generates a CSPRNG opaque token persisted in Redis using custom ttl (clamped cleanly to the store default).
+func (r *RedisSessionStore) CreateWithTTL(identity *UserIdentity, ttl time.Duration) (string, error) {
 	if identity == nil {
 		return "", errors.New("identity cannot be nil")
+	}
+	if ttl <= 0 || ttl > r.ttl {
+		ttl = r.ttl
 	}
 	rawToken, tokenHash, err := generateSessionToken()
 	if err != nil {
@@ -216,7 +232,7 @@ func (r *RedisSessionStore) Create(identity *UserIdentity) (string, error) {
 
 	entry := sessionEntry{
 		Identity:  cloneUserIdentity(identity),
-		ExpiresAt: time.Now().UTC().Add(r.ttl),
+		ExpiresAt: time.Now().UTC().Add(ttl),
 	}
 	payload, err := json.Marshal(entry)
 	if err != nil {
@@ -225,7 +241,7 @@ func (r *RedisSessionStore) Create(identity *UserIdentity) (string, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), redisSessionOpTimout)
 	defer cancel()
-	if err := r.client.Set(ctx, redisSessionPrefix+tokenHash, payload, r.ttl).Err(); err != nil {
+	if err := r.client.Set(ctx, redisSessionPrefix+tokenHash, payload, ttl).Err(); err != nil {
 		return "", fmt.Errorf("persisting redis session: %w", err)
 	}
 	return rawToken, nil

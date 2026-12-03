@@ -7,6 +7,7 @@ import { authState, resetAuthState } from "../../../src/auth";
 import AppCreate from "../../../src/components/create.vue";
 import AppDisplayURL from "../../../src/components/display-url.vue";
 import AppLoginModal from "../../../src/components/login-modal.vue";
+import AppNavbar from "../../../src/components/navbar.vue";
 import AppSecretDisplay from "../../../src/components/secret-display.vue";
 import GrowArea from "../../../src/components/growarea.vue";
 
@@ -276,24 +277,29 @@ describe("AppCreate component", () => {
       },
     });
 
-    await flushPromises();
-    const banner = wrapper.find(".alert.alert-info");
-    expect(banner.exists()).toBe(true);
-    expect(banner.html()).toContain("<b>Notice</b>");
-    expect(banner.html()).not.toContain("<script");
-    expect(banner.html()).not.toContain("onerror");
+    try {
+      await flushPromises();
+      const banner = wrapper.find(".alert.alert-info");
+      expect(banner.exists()).toBe(true);
+      expect(banner.html()).toContain("<b>Notice</b>");
+      expect(banner.html()).not.toContain("<script");
+      expect(banner.html()).not.toContain("onerror");
 
-    await wrapper.find("textarea").setValue("my create.vue unit test secret");
-    await wrapper.find("form").trigger("submit.prevent");
-    await vi.waitFor(() => {
-      expect(wrapper.emitted("navigate")).toBeTruthy();
-    }, { timeout: 5000 });
+      await wrapper.find("textarea").setValue("my create.vue unit test secret");
+      await wrapper.find("form").trigger("submit.prevent");
+      await vi.waitFor(() => {
+        expect(wrapper.emitted("navigate")).toBeTruthy();
+      }, { timeout: 5000 });
 
-    const navEvents = wrapper.emitted("navigate");
-    expect(navEvents).toBeDefined();
-    expect((navEvents![0][0] as { path: string }).path).toBe("/display-secret-url");
-    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith("/api/create/raw"))).toBe(true);
-    wrapper.unmount();
+      const navEvents = wrapper.emitted("navigate");
+      expect(navEvents).toBeDefined();
+      expect((navEvents![0][0] as { path: string }).path).toBe("/display-secret-url");
+      expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith("/api/create/raw"))).toBe(true);
+    } finally {
+      wrapper.unmount();
+      delete win.OTSCustomize;
+      delete win.maxSecretExpire;
+    }
   });
 
   it("renders segmented expiry pills when expiryChoices <= 5 and updates selection", async () => {
@@ -324,20 +330,23 @@ describe("AppCreate component", () => {
       },
     });
 
-    await flushPromises();
-    expect(wrapper.find("select#createSecretExpiry").exists()).toBe(false);
-    const pillGroup = wrapper.find("#createSecretExpiry");
-    expect(pillGroup.exists()).toBe(true);
-    const pills = pillGroup.findAll("button");
-    expect(pills).toHaveLength(3); // default + 2 choices
+    try {
+      await flushPromises();
+      expect(wrapper.find("select#createSecretExpiry").exists()).toBe(false);
+      const pillGroup = wrapper.find("#createSecretExpiry");
+      expect(pillGroup.exists()).toBe(true);
+      const pills = pillGroup.findAll("button");
+      expect(pills).toHaveLength(3); // default + 2 choices
 
-    await pills[1].trigger("click");
-    expect((wrapper.vm.$data as { selectedExpiry: string | null }).selectedExpiry).toBe("300");
-    await pills[2].trigger("click");
-    expect((wrapper.vm.$data as { selectedExpiry: string | null }).selectedExpiry).toBe("3600");
-    wrapper.unmount();
-    delete win.OTSCustomize;
-    delete win.maxSecretExpire;
+      await pills[1].trigger("click");
+      expect((wrapper.vm.$data as { selectedExpiry: string | null }).selectedExpiry).toBe("300");
+      await pills[2].trigger("click");
+      expect((wrapper.vm.$data as { selectedExpiry: string | null }).selectedExpiry).toBe("3600");
+    } finally {
+      wrapper.unmount();
+      delete win.OTSCustomize;
+      delete win.maxSecretExpire;
+    }
   });
 
   it("renders lock overlay when local auth is required and unlocks after login modal submission", async () => {
@@ -480,5 +489,221 @@ describe("AppCreate component", () => {
 
     createWrapper.unmount();
     resetAuthState();
+  });
+
+  it("renders OIDC SSO lock card and navbar sign-in/sign-out controls", async () => {
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") {
+        return Promise.resolve({
+          json: () => Promise.resolve({ authProvider: "oidc", authRequired: true }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url === "/api/auth/me") {
+        return Promise.resolve({ ok: false, status: 401 });
+      }
+      if (url === "/api/isWritable") {
+        return Promise.resolve({
+          ok: authState.authenticated,
+          status: authState.authenticated ? 204 : 401,
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const navWrapper = mount(AppNavbar, {
+      global: { mocks: { $i18n: { availableLocales: ["en"], locale: "en" }, $t: (k: string) => k } },
+      props: { customize: { appTitle: "OTS", disableThemeSwitcher: true }, theme: "auto" },
+    });
+    const createWrapper = mount(AppCreate, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: { FilesDisplay: true, GrowArea: true },
+      },
+    });
+
+    await flushPromises();
+    expect(createWrapper.find("#otsAuthOIDCCard").exists()).toBe(true);
+    expect(createWrapper.find("#otsOIDCSignInBtn").attributes("href")).toBe("/api/auth/oidc/login");
+    expect(createWrapper.find("#otsAuthForwardCard").exists()).toBe(false);
+    expect(navWrapper.find("#otsOIDCLoginBtn").attributes("href")).toBe("/api/auth/oidc/login");
+
+    authState.authenticated = true;
+    authState.user = { email: "oidc@example.com", groups: ["OTS-Creators"], provider: "oidc", username: "oidc-user" };
+    await flushPromises();
+    expect(navWrapper.find("#otsLogoutBtn").exists()).toBe(true);
+
+    navWrapper.unmount();
+    createWrapper.unmount();
+    resetAuthState();
+  });
+
+  it("hides navbar auth controls until authState.checked and collapses mobile drawer on click", async () => {
+    resetAuthState();
+    authState.checked = false;
+    authState.authRequired = true;
+    authState.authProvider = "local";
+    authState.authenticated = false;
+
+    const navWrapper = mount(AppNavbar, {
+      global: { mocks: { $i18n: { availableLocales: ["en"], locale: "en" }, $t: (k: string) => k } },
+      props: { customize: { appTitle: "OTS", disableThemeSwitcher: true }, theme: "auto" },
+    });
+
+    try {
+      // Suppresses uninitialized auth button flash before /api/settings finishes.
+      expect(navWrapper.find("#otsLoginBtn").exists()).toBe(false);
+      expect(navWrapper.find("#otsOIDCLoginBtn").exists()).toBe(false);
+      expect(navWrapper.find("#otsLogoutBtn").exists()).toBe(false);
+
+      authState.checked = true;
+      await flushPromises();
+      expect(navWrapper.find("#otsLoginBtn").exists()).toBe(true);
+
+      // Expand mobile menu and verify clicking Sign In collapses drawer.
+      await navWrapper.find("button.navbar-toggler").trigger("click");
+      expect(navWrapper.find("#navbarSupportedContent").classes()).toContain("show");
+      await navWrapper.find("#otsLoginBtn").trigger("click");
+      expect(navWrapper.find("#navbarSupportedContent").classes()).not.toContain("show");
+
+      // Expand mobile menu under OIDC and verify clicking OIDC Login collapses drawer.
+      authState.authProvider = "oidc";
+      await flushPromises();
+      await navWrapper.find("button.navbar-toggler").trigger("click");
+      expect(navWrapper.find("#navbarSupportedContent").classes()).toContain("show");
+      await navWrapper.find("#otsOIDCLoginBtn").trigger("click");
+      expect(navWrapper.find("#navbarSupportedContent").classes()).not.toContain("show");
+    } finally {
+      navWrapper.unmount();
+      resetAuthState();
+    }
+  });
+
+  it("handles opaqueredirect and 401 expiry for ForwardAuth/OIDC plus #otsForbiddenRetryBtn recovery", async () => {
+    let isWritableMode: "401" | "403" | "204" | "opaqueredirect" = "opaqueredirect";
+    let settingsProvider: "forwardauth" | "oidc" = "forwardauth";
+
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") {
+        return Promise.resolve({
+          json: () => Promise.resolve({ authProvider: settingsProvider, authRequired: true }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url === "/api/auth/me") {
+        return Promise.resolve({
+          json: () => Promise.resolve({
+            authenticated: true,
+            authorized: true,
+            email: "sso@example.com",
+            groups: ["OTS-Creators"],
+            provider: settingsProvider,
+            username: "sso-user",
+          }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url === "/api/isWritable") {
+        if (isWritableMode === "opaqueredirect") {
+          return Promise.resolve({ ok: false, status: 0, type: "opaqueredirect" });
+        }
+        return Promise.resolve({
+          ok: isWritableMode === "204",
+          status: Number(isWritableMode),
+        });
+      }
+      if (url.startsWith("/api/create")) {
+        return Promise.resolve({ ok: false, status: 401 });
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const forwardWrapper = mount(AppCreate, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          FilesDisplay: true,
+          GrowArea: {
+            emits: ["update:modelValue"],
+            props: ["modelValue"],
+            template: '<textarea :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+          },
+        },
+      },
+    });
+
+    try {
+      await flushPromises();
+      // Opaque proxy 302 redirect on /api/isWritable clears stale authenticated state cleanly -> #otsAuthForwardCard (not writeAccessError).
+      expect(authState.authenticated).toBe(false);
+      expect(authState.user).toBeNull();
+      expect(forwardWrapper.find("#otsAuthForwardCard").exists()).toBe(true);
+
+      // Simulate valid session then 401 on /api/create/raw while /api/isWritable stays 204 (ForwardAuth edge case):
+      // watcher must NOT wipe writeDeniedStatus=401 back to form.
+      isWritableMode = "204";
+      authState.authenticated = true;
+      await flushPromises();
+      expect(forwardWrapper.find("#createSecretData").exists()).toBe(true);
+      (forwardWrapper.vm.$data as { secret: string }).secret = "forwardauth-expired-submit";
+      await forwardWrapper.find("form").trigger("submit.prevent");
+      await vi.waitFor(() => {
+        expect(forwardWrapper.find("#otsAuthForwardCard").exists()).toBe(true);
+      }, { timeout: 5000 });
+      expect(authState.authenticated).toBe(false);
+      expect(forwardWrapper.emitted("error")?.[0]?.[0]).toContain("single sign-on session expired");
+
+      // #otsForbiddenRetryBtn retries checkWriteAccess() and unlocks form when 403 -> 204.
+      isWritableMode = "403";
+      await (forwardWrapper.vm as unknown as { checkWriteAccess: () => Promise<void> }).checkWriteAccess();
+      await flushPromises();
+      expect(forwardWrapper.find("#otsAuthForbiddenCard").exists()).toBe(true);
+      expect(forwardWrapper.find("#otsForbiddenRetryBtn").exists()).toBe(true);
+      isWritableMode = "204";
+      await forwardWrapper.find("#otsForbiddenRetryBtn").trigger("click");
+      await flushPromises();
+      expect(forwardWrapper.find("#createSecretData").exists()).toBe(true);
+    } finally {
+      forwardWrapper.unmount();
+      resetAuthState();
+    }
+
+    // Verify OIDC 401 expiry during createSecret() shows #otsAuthOIDCCard and emits OIDC-specific message.
+    settingsProvider = "oidc";
+    isWritableMode = "204";
+    const oidcWrapper = mount(AppCreate, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          FilesDisplay: true,
+          GrowArea: {
+            emits: ["update:modelValue"],
+            props: ["modelValue"],
+            template: '<textarea :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+          },
+        },
+      },
+    });
+
+    try {
+      await flushPromises();
+      expect(oidcWrapper.find("#createSecretData").exists()).toBe(true);
+      (oidcWrapper.vm.$data as { secret: string }).secret = "oidc-expired-submit";
+      await oidcWrapper.find("form").trigger("submit.prevent");
+      await vi.waitFor(() => {
+        expect(oidcWrapper.find("#otsAuthOIDCCard").exists()).toBe(true);
+      }, { timeout: 5000 });
+      expect(oidcWrapper.emitted("error")?.[0]?.[0]).toBe("Your SSO session expired. Please sign in again via SSO.");
+    } finally {
+      oidcWrapper.unmount();
+      resetAuthState();
+    }
   });
 });

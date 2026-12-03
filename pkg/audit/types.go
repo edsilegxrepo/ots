@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path"
 	"strings"
 )
 
@@ -115,16 +116,21 @@ func PrefixSecretID(secretID string) string {
 }
 
 // SanitizeAuditPath strips raw secret IDs and normalizes http.StripPrefix("/api") routes for SIEM consistency.
-func SanitizeAuditPath(path string) string {
+func SanitizeAuditPath(reqPath string) string {
+	trimmed := strings.TrimSpace(reqPath)
+	if trimmed == "" {
+		return ""
+	}
+	clean := path.Clean(trimmed)
 	switch {
-	case strings.HasPrefix(path, "/api/get/"), strings.HasPrefix(path, "/get/"):
+	case strings.HasPrefix(clean, "/api/get/"), strings.HasPrefix(clean, "/get/"):
 		return "/api/get/{id}"
-	case strings.HasPrefix(path, "/api/burn/"), strings.HasPrefix(path, "/burn/"):
+	case strings.HasPrefix(clean, "/api/burn/"), strings.HasPrefix(clean, "/burn/"):
 		return "/api/burn/{id}"
-	case path == "/create", path == "/create/raw", path == "/isWritable", path == "/settings", path == "/healthz",
-		path == "/auth/login", path == "/auth/logout", path == "/auth/me":
-		return "/api" + path
+	case clean == "/create", clean == "/create/raw", clean == "/isWritable", clean == "/settings", clean == "/healthz",
+		clean == "/auth/login", clean == "/auth/logout", clean == "/auth/me", clean == "/auth/oidc/login", clean == "/auth/oidc/callback":
+		return "/api" + clean
 	default:
-		return path
+		return clean
 	}
 }

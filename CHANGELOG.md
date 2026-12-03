@@ -3,6 +3,26 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.0] - 2026-11-28
+
+### Added
+- **Enterprise OIDC Federation (`pkg/auth/oidc.go`, `pkg/auth/middleware.go`, `pkg/auth/session.go`, `pkg/auth/identity.go`, `main.go`):**
+  - Implemented OAuth2 Authorization Code + PKCE (`S256`) and `nonce` browser authentication (`GET /api/auth/oidc/login`, `GET /api/auth/oidc/callback`, `CompleteCallbackWithTTL`) alongside headless `Authorization: Bearer <jwt>` JWKS verification (`AuthenticateBearer`, `WWW-Authenticate: Bearer`) using `github.com/coreos/go-oidc/v3` and `golang.org/x/oauth2`.
+  - Added single-use `OIDCTxStore` (`memoryOIDCTxStore` bounded at `oidcMaxPendingTx = 10000` and HA Redis `redisOIDCTxStore` via `NewOIDCTxStoreForStorage`), `email_verified` gating for both `email` claims and `username` fallback, `redirectUrl` host validation (`resolveOIDCRedirectURL`, `errOIDCRedirectURL`), `?error=...` transaction consumption, redirect-blocked outbound HTTP client, and session TTL clamping via `CreateWithTTL`.
+  - Extended `/api/auth/me` with `authorized` and `429` rate-limit responses, and updated frontend auth controls (`src/components/create.vue`, `src/components/navbar.vue`, `src/app.vue`) with `#otsAuthOIDCCard`, `redirect: 'manual'` opaque-redirect `401` recovery, `#otsForbiddenRetryBtn`, OIDC session-expiry feedback, and `authState.checked` navbar flash suppression.
+- **Granular RBAC `FeaturePolicy` & Dual-Tier Per-User Rate Limiting (`pkg/auth/rbac.go`, `api.go`, `ratelimit.go`, `main.go`):**
+  - Wired `RBACEvaluator.EvaluateFeature`, `IsFeatureAllowed`, and `HasFeaturePolicy` into secret creation (`POST /api/create`, `POST /api/create/raw`) supporting `create`, `create_raw`, and `attachments` policies, `create_raw` inheritance from `create`, and pre-read `r.ContentLength` rejection.
+  - Enforced authenticated per-user sliding-window creation quotas (`policy.userRateLimit`, `policy.userRateWindowSeconds`, `--user-rate-limit`, `ConfigureUserRateLimiter`) keyed by `provider + username` prior to `ipRateLimiter` (preserving shared NAT IP budgets), with bounded shard keys (`defaultMaxLimiterKeysPerShard = 512`) and dynamic `Retry-After` responses (`AllowWithRetryAfter`).
+- **Live Authelia ForwardAuth Validation (`tools/ots_builder.sh`):**
+  - Added `--with-authelia [<path>]` live ForwardAuth validation with ephemeral Argon2 credential generation, Windows `cygpath -m` normalization, unified `EXIT` cleanup (`cleanup_validation`), `curl -fsS` readiness polling, and case-insensitive `awk` header validation.
+
+### Changed
+- **Hardening, Documentation & Full Verification (`pkg/audit/types.go`, `docs/`, `pkg/auth/oidc_test.go`, `phase9a_e2e_test.go`, `tests/ui/`):**
+  - Hardened `SanitizeAuditPath` with `path.Clean` (`/api//burn/{id}` redaction) and updated `IAMConfigFileWrapper` (`IAM *IAMConfig` pointer) so `iam.enabled: false` overrides cleanly.
+  - Synchronized [docs/AUTH.md](docs/AUTH.md), [docs/openapi.yaml](docs/openapi.yaml) (`frontend/api.html`), and [docs/REVIEW.md](docs/REVIEW.md); verified `eslint src --max-warnings 0`, `npx tsc --noEmit`, Vitest (`23 passed`), Vite build (`node ci/build.mjs`), sequential `golangci-lint` (`0 issues` across all 6 Go modules), `go test -race -tags=e2e -count=1 ./...` across all Go test suites, `bash -n tools/ots_builder.sh`, and Playwright Chromium E2E (`7 passed`).
+
+---
+
 ## [v1.50.9] - 2026-11-27
 
 ### Added

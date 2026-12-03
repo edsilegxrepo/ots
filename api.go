@@ -55,14 +55,16 @@ const (
 
 // APIServer encapsulates storage backends, rate limiting engines, atomic storage tracking, and Prometheus metrics.
 type APIServer struct {
-	audit        *audit.Logger
-	authMW       *auth.AuthMiddleware
-	byteSyncMu   sync.RWMutex
-	collector    *metrics.Collector
-	logger       *slog.Logger
-	rateLimiter  *ipRateLimiter
-	store        storage.Storage
-	storageBytes atomic.Int64
+	audit           *audit.Logger
+	authMW          *auth.AuthMiddleware
+	byteSyncMu      sync.RWMutex
+	collector       *metrics.Collector
+	logger          *slog.Logger
+	rateMu          sync.RWMutex
+	rateLimiter     *ipRateLimiter
+	userRateLimiter *ipRateLimiter
+	store           storage.Storage
+	storageBytes    atomic.Int64
 }
 
 // apiResponse standardizes JSON responses returned by the API.
@@ -113,10 +115,34 @@ func (a *APIServer) Close() error {
 	if a.rateLimiter != nil {
 		a.rateLimiter.Close()
 	}
+	a.rateMu.Lock()
+	if a.userRateLimiter != nil {
+		a.userRateLimiter.Close()
+		a.userRateLimiter = nil
+	}
+	a.rateMu.Unlock()
 	if a.authMW != nil {
 		return a.authMW.Close() //nolint:wrapcheck // Already wrapped by AuthMiddleware.Close
 	}
 	return nil
+}
+
+// ConfigureUserRateLimiter sets or clears the per-authenticated-user sliding-window creation limiter.
+func (a *APIServer) ConfigureUserRateLimiter(limit int, window time.Duration) {
+	if window <= 0 {
+		window = time.Minute
+	}
+	var nextLimiter *ipRateLimiter
+	if limit > 0 {
+		nextLimiter = newIPRateLimiter(limit, window)
+	}
+	a.rateMu.Lock()
+	prev := a.userRateLimiter
+	a.userRateLimiter = nextLimiter
+	a.rateMu.Unlock()
+	if prev != nil {
+		prev.Close()
+	}
 }
 
 // MountAPI attaches all API endpoints under /api/ on r.
@@ -135,6 +161,8 @@ func (a *APIServer) Register(r *http.ServeMux) {
 	r.HandleFunc("POST /auth/login", a.handleAuthLogin)
 	r.HandleFunc("GET /auth/me", a.handleAuthMe)
 	r.HandleFunc("POST /auth/logout", a.handleAuthLogout)
+	r.HandleFunc("GET /auth/oidc/login", a.handleAuthOIDCLogin)
+	r.HandleFunc("GET /auth/oidc/callback", a.handleAuthOIDCCallback)
 	r.HandleFunc("/isWritable", a.handleIsWritable)
 	r.HandleFunc("GET /settings", a.handleSettings)
 	r.HandleFunc("/healthz", a.handleHealthz)
@@ -304,10 +332,58 @@ func (a *APIServer) emitSecretAudit(
 	return err == nil
 }
 
+func (a *APIServer) enforceCreateFeaturePolicy(res http.ResponseWriter, r *http.Request, feature string, payloadSize int64, start time.Time) bool {
+	if a.authMW == nil || !a.authMW.Enabled() {
+		return true
+	}
+	rbac := a.authMW.RBAC()
+	if rbac == nil {
+		return true
+	}
+
+	maxPolicyBytes, allowed := resolveCreateFeatureLimit(rbac, auth.GetUserIdentity(r), feature)
+	if !allowed {
+		a.rejectFeaturePolicyDenied(res, r, payloadSize, start)
+		return false
+	}
+
+	if maxPolicyBytes > 0 {
+		limit := maxPolicyBytes
+		checkSize := payloadSize
+		if payloadSize < 0 && r.ContentLength > 0 {
+			checkSize = r.ContentLength
+			if feature == "create" {
+				limit += envelopeOverheadBytes
+			}
+		}
+		if checkSize > limit {
+			a.rejectFeaturePolicyDenied(res, r, checkSize, start)
+			return false
+		}
+	}
+	return true
+}
+
 func (a *APIServer) enforceRateLimit(res http.ResponseWriter, r *http.Request) bool {
+	if identity := auth.GetUserIdentity(r); identity != nil && identity.Username != "" {
+		a.rateMu.RLock()
+		userLimiter := a.userRateLimiter
+		a.rateMu.RUnlock()
+		if userLimiter != nil {
+			userKey := "user:" + strings.ToLower(identity.Provider) + ":" + strings.ToLower(identity.Username)
+			if allowed, retryAfter := userLimiter.AllowWithRetryAfter(userKey); !allowed {
+				a.collector.CountSecretCreateError("rate_limit_exceeded")
+				res.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
+				a.errorResponse(res, http.StatusTooManyRequests, errors.New("per-user rate limit exceeded"), "per-user rate limit exceeded for "+identity.Username)
+				return false
+			}
+		}
+	}
+
 	clientIP := getClientIP(r)
-	if !a.rateLimiter.Allow(clientIP) {
+	if allowed, retryAfter := a.rateLimiter.AllowWithRetryAfter(clientIP); !allowed {
 		a.collector.CountSecretCreateError("rate_limit_exceeded")
+		res.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
 		a.errorResponse(res, http.StatusTooManyRequests, errors.New("rate limit exceeded"), "rate limit exceeded for "+clientIP)
 		return false
 	}
@@ -353,6 +429,22 @@ func (a *APIServer) handleAuthMe(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.authMW.HandleMe(res, r)
+}
+
+func (a *APIServer) handleAuthOIDCCallback(res http.ResponseWriter, r *http.Request) {
+	if a.authMW == nil {
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "OIDC authentication is not enabled"})
+		return
+	}
+	a.authMW.HandleOIDCCallback(res, r)
+}
+
+func (a *APIServer) handleAuthOIDCLogin(res http.ResponseWriter, r *http.Request) {
+	if a.authMW == nil {
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "OIDC authentication is not enabled"})
+		return
+	}
+	a.authMW.HandleOIDCLogin(res, r)
 }
 
 // handleBurn immediately destroys a stored secret by secret ID (early manual receiver burn).
@@ -409,6 +501,9 @@ func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
 		return
 	}
+	if !a.enforceCreateFeaturePolicy(res, r, "create", -1, start) {
+		return
+	}
 
 	expiry, ok := a.parseValidatedExpiry(res, r)
 	if !ok {
@@ -432,6 +527,9 @@ func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 	}
 
 	payloadBytes := []byte(secret)
+	if !a.enforceCreateFeaturePolicy(res, r, "create", int64(len(payloadBytes)), start) {
+		return
+	}
 
 	id, err := a.reserveAndCreate(payloadBytes, time.Duration(expiry)*time.Second, requestedReads)
 	if err != nil {
@@ -452,6 +550,9 @@ func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
+		return
+	}
+	if !a.enforceCreateFeaturePolicy(res, r, "create_raw", -1, start) {
 		return
 	}
 
@@ -480,6 +581,9 @@ func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 	if len(payloadBytes) == 0 {
 		a.collector.CountSecretCreateError(errorReasonSecretMissing)
 		a.errorResponse(res, http.StatusBadRequest, errors.New("raw payload missing or empty"), "")
+		return
+	}
+	if !a.enforceCreateFeaturePolicy(res, r, "create_raw", int64(len(payloadBytes)), start) {
 		return
 	}
 
@@ -699,6 +803,14 @@ func (a *APIServer) reconcileStorageBytes() {
 	}
 }
 
+func (a *APIServer) rejectFeaturePolicyDenied(res http.ResponseWriter, r *http.Request, payloadSize int64, start time.Time) {
+	a.collector.CountSecretCreateError("authz_denied")
+	if !a.emitSecretAudit(res, r, audit.EventAuthzDenied, "", max(0, payloadSize), 0, nil, "feature_policy", http.StatusForbidden, start) {
+		return
+	}
+	a.jsonResponse(res, http.StatusForbidden, map[string]string{"error": "Forbidden: feature policy denied"})
+}
+
 // releaseStorage atomically releases n bytes while clamping at zero to prevent underflow.
 func (a *APIServer) releaseStorage(n int64) {
 	if n <= 0 {
@@ -815,4 +927,33 @@ func readRawBodyBounded(body io.Reader, contentLength, maxBytes int64) ([]byte, 
 		return nil, fmt.Errorf("reading raw body: %w", err)
 	}
 	return data, nil
+}
+
+func resolveCreateFeatureLimit(rbac *auth.RBACEvaluator, identity *auth.UserIdentity, feature string) (int64, bool) {
+	dec := rbac.EvaluateFeature(identity, feature)
+	if !dec.Allowed {
+		return 0, false
+	}
+	maxBytes := dec.MaxSizeBytes
+	if feature != "create_raw" {
+		return maxBytes, true
+	}
+
+	createDec := rbac.EvaluateFeature(identity, "create")
+	if !createDec.Allowed {
+		return 0, false
+	}
+	if maxBytes <= 0 {
+		maxBytes = createDec.MaxSizeBytes
+	}
+	if rbac.HasFeaturePolicy("attachments") {
+		attachDec := rbac.EvaluateFeature(identity, "attachments")
+		if !attachDec.Allowed {
+			return 0, false
+		}
+		if attachDec.MaxSizeBytes > 0 && (maxBytes <= 0 || attachDec.MaxSizeBytes < maxBytes) {
+			maxBytes = attachDec.MaxSizeBytes
+		}
+	}
+	return maxBytes, true
 }

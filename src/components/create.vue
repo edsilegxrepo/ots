@@ -56,6 +56,29 @@
     </div>
   </div>
 
+  <!-- OIDC Single Sign-On lock overlay -->
+  <div
+    v-else-if="requiresOIDCLogin"
+    id="otsAuthOIDCCard"
+    class="card border-primary-subtle shadow-sm mb-3"
+  >
+    <div class="card-header bg-primary-subtle text-primary-emphasis fw-semibold d-flex align-items-center">
+      <i class="fas fa-id-card me-2" /> Single Sign-On Required
+    </div>
+    <div class="card-body py-4 text-center">
+      <p class="mb-3 text-secondary">
+        Sign in with your organization Identity Provider (OIDC) to encrypt and create one-time secrets. Zero-knowledge client-side encryption stays intact.
+      </p>
+      <a
+        id="otsOIDCSignInBtn"
+        class="btn btn-primary"
+        href="/api/auth/oidc/login"
+      >
+        <i class="fas fa-right-to-bracket me-1" /> Sign In with SSO
+      </a>
+    </div>
+  </div>
+
   <!-- ForwardAuth / SSO Unauthenticated notice -->
   <div
     v-else-if="requiresForwardAuth"
@@ -78,12 +101,20 @@
     id="otsAuthForbiddenCard"
     class="card border-danger-subtle mb-3"
   >
-    <div class="card-header bg-danger-subtle text-danger-emphasis fw-semibold d-flex align-items-center">
-      <i class="fas fa-ban me-2" /> Insufficient Permissions
+    <div class="card-header bg-danger-subtle text-danger-emphasis fw-semibold d-flex justify-content-between align-items-center">
+      <span><i class="fas fa-ban me-2" /> Insufficient Permissions</span>
+      <button
+        id="otsForbiddenRetryBtn"
+        type="button"
+        class="btn btn-sm btn-outline-secondary"
+        @click="checkWriteAccess"
+      >
+        <i class="fas fa-rotate-right me-1" /> Back
+      </button>
     </div>
     <div class="card-body">
       <p class="mb-0 text-secondary">
-        Your account does not belong to an authorized group permitted to create secrets on this instance.
+        Your account does not belong to an authorized group or feature policy limit permitted for this secret.
       </p>
     </div>
   </div>
@@ -693,7 +724,7 @@ export default defineComponent({
     },
 
     isSecureEnvironment(): boolean {
-      return Boolean(window.crypto.subtle)
+      return Boolean(window.crypto?.subtle)
     },
 
     maxFileSize(): number {
@@ -713,7 +744,7 @@ export default defineComponent({
     },
 
     requiresForwardAuth(): boolean {
-      return Boolean(this.writeDeniedStatus === 401 && this.authState.authRequired && this.authState.authProvider !== 'local')
+      return Boolean(this.writeDeniedStatus === 401 && this.authState.authRequired && this.authState.authProvider !== 'local' && this.authState.authProvider !== 'oidc')
     },
 
     requiresLocalLogin(): boolean {
@@ -723,12 +754,16 @@ export default defineComponent({
       return Boolean(this.authState.authRequired && this.authState.authProvider === 'local' && !this.authState.authenticated)
     },
 
+    requiresOIDCLogin(): boolean {
+      return Boolean(this.authState.authRequired && this.authState.authProvider === 'oidc' && !this.authState.authenticated)
+    },
+
     sanitizedCustomBannerHTML(): string {
       return DOMPurify.sanitize(this.customize.customBannerHTML || '')
     },
 
     showCreateForm(): boolean {
-      const unlocked = !this.requiresLocalLogin && !this.requiresForwardAuth && !this.hasInsufficientPermissions
+      const unlocked = !this.requiresLocalLogin && !this.requiresOIDCLogin && !this.requiresForwardAuth && !this.hasInsufficientPermissions
       return Boolean(this.authState.checked && this.canWrite && this.isSecureEnvironment && unlocked)
     },
 
@@ -760,6 +795,7 @@ export default defineComponent({
   data() {
     return {
       attachedFiles: [],
+      authInitialized: false,
       canWrite: null,
       createRunning: false,
       draftMessageFormat: 'text',
@@ -804,15 +840,22 @@ export default defineComponent({
       return fetch('/api/isWritable', {
         credentials: 'same-origin',
         method: 'GET',
-        redirect: 'error',
+        redirect: 'manual',
       })
         .then(resp => {
+          if (resp.type === 'opaqueredirect' || resp.status === 0 || resp.status === 401) {
+            this.canWrite = false
+            this.writeDeniedStatus = 401
+            authState.authenticated = false
+            authState.user = null
+            return
+          }
           if (resp.status === 204 || resp.ok) {
             this.canWrite = true
             this.writeDeniedStatus = null
             return
           }
-          if (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 405) {
+          if (resp.status === 403 || resp.status === 404 || resp.status === 405) {
             this.canWrite = false
             this.writeDeniedStatus = resp.status
             return
@@ -895,12 +938,14 @@ export default defineComponent({
             method: 'POST',
           }).then(resp => {
             if (resp.status === 401) {
-              authState.authenticated = false
-              authState.user = null
               this.canWrite = false
               this.writeDeniedStatus = 401
+              authState.authenticated = false
+              authState.user = null
               if (!this.authState.authRequired || this.authState.authProvider === 'local') {
                 openLoginModal()
+              } else if (this.authState.authProvider === 'oidc') {
+                this.$emit('error', 'Your SSO session expired. Please sign in again via SSO.')
               } else {
                 this.$emit('error', 'Your single sign-on session expired. Please refresh and sign in again.')
               }
@@ -962,6 +1007,7 @@ export default defineComponent({
 
     async initializeCreateState(): Promise<void> {
       await initAuthSession()
+      this.authInitialized = true
       await this.checkWriteAccess()
     },
 
@@ -1077,11 +1123,16 @@ export default defineComponent({
 
   watch: {
     'authState.authenticated'(isAuthenticated: boolean): void {
-      this.writeDeniedStatus = null
+      if (!this.authInitialized) {
+        return
+      }
       if (!isAuthenticated) {
         this.clearSensitiveDraft()
       }
-      void this.checkWriteAccess()
+      if (isAuthenticated || this.writeDeniedStatus !== 401) {
+        this.writeDeniedStatus = null
+        void this.checkWriteAccess()
+      }
     },
   },
 })

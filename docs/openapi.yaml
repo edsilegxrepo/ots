@@ -22,6 +22,7 @@ externalDocs:
 security:
   - {}
   - basicAuth: []
+  - bearerAuth: []
   - cookieAuth: []
   - forwardAuthHeader: []
 servers:
@@ -78,13 +79,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          description: IP Rate limit exceeded.
+          description: Per-user or IP rate limit exceeded.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '500':
           description: Internal storage or server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Fail-closed audit logging unavailable.
           content:
             application/json:
               schema:
@@ -110,6 +117,7 @@ paths:
           schema:
             type: integer
             format: int64
+            minimum: 0
         - name: reads
           in: query
           description: Optional view count (`>= 1`); bounded by server `maxSecretReads` when `> 1`.
@@ -148,13 +156,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          description: IP Rate limit exceeded.
+          description: Per-user or IP rate limit exceeded.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '500':
           description: Internal storage or server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Fail-closed audit logging unavailable.
           content:
             application/json:
               schema:
@@ -240,6 +254,24 @@ paths:
           description: Authentication required when protected by IAM policy.
         '403':
           description: Authenticated caller lacks required RBAC permissions.
+        '429':
+          description: Per-user or IP rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal storage or server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Fail-closed audit logging unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/login:
     post:
       summary: Authenticate a local user and establish an opaque session cookie
@@ -293,6 +325,8 @@ paths:
                 $ref: '#/components/schemas/AuthUser'
         '401':
           description: No active authenticated session.
+        '429':
+          description: Authentication rate limit exceeded.
   /auth/logout:
     post:
       summary: Revoke active server-side session token and clear cookie
@@ -300,6 +334,57 @@ paths:
       responses:
         '200':
           description: Session terminated cleanly.
+  /auth/oidc/login:
+    get:
+      summary: Initiate OIDC Authorization Code + PKCE login redirect
+      operationId: authOIDCLogin
+      responses:
+        '302':
+          description: Redirects browser to the configured OIDC provider authorization endpoint and sets the HttpOnly `ots_oidc_tx` transaction binding cookie.
+        '400':
+          description: OIDC authentication is not enabled or redirect URL cannot be resolved safely.
+        '429':
+          description: OIDC login initiation IP rate limit exceeded.
+        '500':
+          description: Failed to persist OIDC transaction state.
+        '503':
+          description: OIDC transaction store unavailable.
+  /auth/oidc/callback:
+    get:
+      summary: Complete OIDC PKCE callback and issue opaque session cookie
+      description: >-
+        Requires the `ots_oidc_tx` HttpOnly cookie emitted by `/api/auth/oidc/login`.
+        Validates state, PKCE verifier, ID Token signature, issuer, audience, and nonce before
+        issuing a clamped `ots_session` cookie.
+      operationId: authOIDCCallback
+      parameters:
+        - name: code
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: error
+          in: query
+          description: Optional OIDC IdP error code returned when authorization is denied or cancelled.
+          required: false
+          schema:
+            type: string
+      responses:
+        '302':
+          description: Session established; redirects back to /.
+        '400':
+          description: OIDC authentication is not enabled or callback parameters are malformed.
+        '401':
+          description: Invalid state, nonce, PKCE verifier, missing `ots_oidc_tx` cookie, or IdP authorization error.
+        '500':
+          description: Session persistence failure during OIDC login completion.
+        '503':
+          description: OIDC identity provider discovery or token exchange service unavailable.
   /settings:
     get:
       summary: Retrieve server customization parameters
@@ -329,6 +414,8 @@ paths:
                     type: boolean
                   disableFileAttachment:
                     type: boolean
+                  acceptedFileTypes:
+                    type: string
                   resolvedAcceptedExtensions:
                     type: array
                     items:
@@ -337,9 +424,8 @@ paths:
                     type: boolean
                   authProvider:
                     type: string
+                    enum: [local, forwardauth, oidc]
                     example: local
-        '401':
-          description: Authentication required when protected by IAM policy.
   /isWritable:
     get:
       summary: Check if instance accepts write operations
@@ -364,8 +450,6 @@ paths:
       responses:
         '200':
           description: Instance is healthy.
-        '401':
-          description: Authentication required when protected by IAM policy.
         '503':
           description: Storage health check failed.
           content:
@@ -377,6 +461,10 @@ components:
     basicAuth:
       type: http
       scheme: basic
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
     cookieAuth:
       type: apiKey
       in: cookie
@@ -390,6 +478,8 @@ components:
       type: object
       properties:
         authenticated:
+          type: boolean
+        authorized:
           type: boolean
         username:
           type: string

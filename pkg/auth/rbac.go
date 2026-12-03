@@ -5,19 +5,19 @@ import (
 	"strings"
 )
 
-// RBACEvaluator handles group-based authorization checks against IAMPolicy.
-type RBACEvaluator struct {
-	policy             IAMPolicy
-	protectedEndpoints map[string]bool
-}
-
-func cleanPath(p string) string {
-	c := path.Clean(strings.TrimSpace(p))
-	if c == "." {
-		return "/"
+type (
+	// FeatureDecision captures whether a capability is permitted and any feature-specific max payload size (0 = inherited).
+	FeatureDecision struct {
+		Allowed      bool
+		MaxSizeBytes int64
 	}
-	return c
-}
+
+	// RBACEvaluator handles group-based authorization checks against IAMPolicy.
+	RBACEvaluator struct {
+		policy             IAMPolicy
+		protectedEndpoints map[string]bool
+	}
+)
 
 // NewRBACEvaluator creates a new RBAC policy evaluator.
 func NewRBACEvaluator(policy IAMPolicy, protectedEndpoints []string) *RBACEvaluator {
@@ -35,6 +35,44 @@ func NewRBACEvaluator(policy IAMPolicy, protectedEndpoints []string) *RBACEvalua
 	}
 }
 
+// EvaluateFeature evaluates per-feature group restrictions and max payload constraints for user.
+func (r *RBACEvaluator) EvaluateFeature(user *UserIdentity, feature string) FeatureDecision {
+	if r == nil {
+		return FeatureDecision{Allowed: true}
+	}
+	if !r.hasBaselineAccess(user) {
+		return FeatureDecision{Allowed: false}
+	}
+
+	fp, defined := r.lookupFeaturePolicy(feature)
+	if !defined {
+		return FeatureDecision{Allowed: true}
+	}
+
+	if len(fp.AllowedGroups) == 0 {
+		return FeatureDecision{
+			Allowed:      true,
+			MaxSizeBytes: fp.MaxSizeBytes,
+		}
+	}
+	if user == nil || !userHasAnyGroup(user.Groups, fp.AllowedGroups) {
+		return FeatureDecision{Allowed: false}
+	}
+	return FeatureDecision{
+		Allowed:      true,
+		MaxSizeBytes: fp.MaxSizeBytes,
+	}
+}
+
+// HasFeaturePolicy reports whether iam.yaml explicitly declares a policy for feature.
+func (r *RBACEvaluator) HasFeaturePolicy(feature string) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.lookupFeaturePolicy(feature)
+	return ok
+}
+
 // IsAuthorized checks if the identity is permitted under IAMPolicy.AllowedGroups.
 func (r *RBACEvaluator) IsAuthorized(user *UserIdentity) bool {
 	if user == nil {
@@ -46,15 +84,12 @@ func (r *RBACEvaluator) IsAuthorized(user *UserIdentity) bool {
 		return r.policy.DefaultPolicy != "deny"
 	}
 
-	for _, userGroup := range user.Groups {
-		for _, allowedGroup := range r.policy.AllowedGroups {
-			if strings.EqualFold(userGroup, allowedGroup) {
-				return true
-			}
-		}
-	}
+	return userHasAnyGroup(user.Groups, r.policy.AllowedGroups)
+}
 
-	return false
+// IsFeatureAllowed returns true if user is permitted to invoke the named feature policy.
+func (r *RBACEvaluator) IsFeatureAllowed(user *UserIdentity, feature string) bool {
+	return r.EvaluateFeature(user, feature).Allowed
 }
 
 // IsProtectedEndpoint returns true if the requested HTTP path requires authentication.
@@ -84,5 +119,50 @@ func (r *RBACEvaluator) IsProtectedEndpoint(reqPath string) bool {
 		return true
 	}
 
+	return false
+}
+
+func (r *RBACEvaluator) hasBaselineAccess(user *UserIdentity) bool {
+	if user == nil {
+		return len(r.policy.AllowedGroups) == 0 && r.policy.DefaultPolicy != "deny"
+	}
+	return r.IsAuthorized(user)
+}
+
+func (r *RBACEvaluator) lookupFeaturePolicy(feature string) (FeaturePolicy, bool) {
+	if len(r.policy.FeaturePolicies) == 0 {
+		return FeaturePolicy{}, false
+	}
+	target := strings.TrimSpace(feature)
+	if target == "" {
+		return FeaturePolicy{}, false
+	}
+	if fp, ok := r.policy.FeaturePolicies[target]; ok {
+		return fp, true
+	}
+	for k, fp := range r.policy.FeaturePolicies {
+		if strings.EqualFold(strings.TrimSpace(k), target) {
+			return fp, true
+		}
+	}
+	return FeaturePolicy{}, false
+}
+
+func cleanPath(p string) string {
+	c := path.Clean(strings.TrimSpace(p))
+	if c == "." {
+		return "/"
+	}
+	return c
+}
+
+func userHasAnyGroup(userGroups, allowedGroups []string) bool {
+	for _, userGroup := range userGroups {
+		for _, allowedGroup := range allowedGroups {
+			if strings.EqualFold(userGroup, allowedGroup) {
+				return true
+			}
+		}
+	}
 	return false
 }

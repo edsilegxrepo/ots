@@ -12,7 +12,7 @@ type UserIdentity struct {
 	Username string    `json:"username"`
 	Email    string    `json:"email,omitempty"`
 	Groups   []string  `json:"groups"`
-	Provider string    `json:"provider"` // "forwardauth", "local", "htpasswd"
+	Provider string    `json:"provider"` // "forwardauth", "local", "oidc"
 	AuthTime time.Time `json:"authTime"`
 }
 
@@ -40,9 +40,11 @@ type FeaturePolicy struct {
 
 // IAMPolicy defines global and feature authorization rules in iam.yaml.
 type IAMPolicy struct {
-	DefaultPolicy   string                   `yaml:"defaultPolicy" json:"defaultPolicy"` // "deny" or "allow"
-	AllowedGroups   []string                 `yaml:"allowedGroups" json:"allowedGroups"`
-	FeaturePolicies map[string]FeaturePolicy `yaml:"featurePolicies,omitempty" json:"featurePolicies,omitempty"`
+	DefaultPolicy         string                   `yaml:"defaultPolicy" json:"defaultPolicy"` // "deny" or "allow"
+	AllowedGroups         []string                 `yaml:"allowedGroups" json:"allowedGroups"`
+	FeaturePolicies       map[string]FeaturePolicy `yaml:"featurePolicies,omitempty" json:"featurePolicies,omitempty"`
+	UserRateLimit         int                      `yaml:"userRateLimit,omitempty" json:"userRateLimit,omitempty"`
+	UserRateWindowSeconds int                      `yaml:"userRateWindowSeconds,omitempty" json:"userRateWindowSeconds,omitempty"`
 }
 
 // ForwardAuthConfig holds settings for the ForwardAuth HTTP header connector.
@@ -60,10 +62,26 @@ type LocalAuthConfig struct {
 	Enabled bool `yaml:"enabled" json:"enabled"`
 }
 
+// OIDCConfig holds settings for OpenID Connect (PKCE + Bearer JWT) federation.
+type OIDCConfig struct {
+	Enabled            bool     `yaml:"enabled" json:"enabled"`
+	Issuer             string   `yaml:"issuer" json:"issuer"`
+	ClientID           string   `yaml:"clientId" json:"clientId"`
+	ClientSecret       string   `yaml:"clientSecret,omitempty" json:"clientSecret,omitempty"` //#nosec:G117 // OIDC confidential client credential
+	RedirectURL        string   `yaml:"redirectUrl,omitempty" json:"redirectUrl,omitempty"`
+	Scopes             []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	UsernameClaim      string   `yaml:"usernameClaim,omitempty" json:"usernameClaim,omitempty"`
+	EmailClaim         string   `yaml:"emailClaim,omitempty" json:"emailClaim,omitempty"`
+	GroupsClaim        string   `yaml:"groupsClaim,omitempty" json:"groupsClaim,omitempty"`
+	Audience           string   `yaml:"audience,omitempty" json:"audience,omitempty"`
+	HTTPTimeoutSeconds int      `yaml:"httpTimeoutSeconds,omitempty" json:"httpTimeoutSeconds,omitempty"`
+}
+
 // IAMConnectors holds all configured authentication connectors.
 type IAMConnectors struct {
 	Local       LocalAuthConfig   `yaml:"local" json:"local"`
 	ForwardAuth ForwardAuthConfig `yaml:"forwardauth" json:"forwardauth"`
+	OIDC        OIDCConfig        `yaml:"oidc" json:"oidc"`
 }
 
 // IAMConfig represents the root configuration structure for iam.yaml.
@@ -71,21 +89,21 @@ type IAMConfig struct {
 	Enabled            bool          `yaml:"enabled" json:"enabled"`
 	ProtectedEndpoints []string      `yaml:"protectedEndpoints" json:"protectedEndpoints"`
 	UsersFilePath      string        `yaml:"usersFilePath" json:"usersFilePath"`
-	Connector          string        `yaml:"connector" json:"connector"` // "forwardauth", "local"
+	Connector          string        `yaml:"connector" json:"connector"` // "forwardauth", "local", "oidc"
 	Policy             IAMPolicy     `yaml:"policy" json:"policy"`
 	Connectors         IAMConnectors `yaml:"connectors" json:"connectors"`
 }
 
 // IAMConfigFileWrapper handles unmarshaling files wrapped under the top-level 'iam:' YAML key.
 type IAMConfigFileWrapper struct {
-	IAM IAMConfig `yaml:"iam" json:"iam"`
+	IAM *IAMConfig `yaml:"iam" json:"iam"`
 }
 
 // LoadIAMConfig reads and unmarshals iam.yaml supporting both top-level 'iam:' and direct root schemas.
 func LoadIAMConfig(data []byte) (IAMConfig, error) {
 	var wrapper IAMConfigFileWrapper
-	if err := yaml.Unmarshal(data, &wrapper); err == nil && (wrapper.IAM.Enabled || wrapper.IAM.Connector != "") {
-		return wrapper.IAM, nil
+	if err := yaml.Unmarshal(data, &wrapper); err == nil && wrapper.IAM != nil {
+		return *wrapper.IAM, nil
 	}
 
 	var direct IAMConfig

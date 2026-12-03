@@ -80,6 +80,7 @@ type serverConfig struct {
 	CertFile           string `flag:"cert-file" default:"" description:"Path to the TLS certificate file"`
 	KeyFile            string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
 	IAMConfigFile      string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
+	UserRateLimit      int    `flag:"user-rate-limit" default:"0" description:"Maximum secret creations per minute per authenticated user (0 = disabled or IAM policy)"`
 }
 
 // Server encapsulates runtime HTTP dependencies without relying on implicit package state inside handlers.
@@ -189,6 +190,7 @@ func parseFlags() error {
 	flagSet.StringVar(&cfg.CertFile, "cert-file", getEnvOrDefault("CERT_FILE", ""), "Path to TLS cert")
 	flagSet.StringVar(&cfg.KeyFile, "key-file", getEnvOrDefault("KEY_FILE", ""), "Path to TLS key")
 	flagSet.StringVar(&cfg.IAMConfigFile, "iam-config", getEnvOrDefault("IAM_CONFIG", ""), "Path to IAM config file")
+	flagSet.IntVar(&cfg.UserRateLimit, "user-rate-limit", int(getEnvOrDefaultInt64("OTS_USER_RATE_LIMIT", 0)), "Maximum secret creations per minute per authenticated user")
 
 	if !flag.Parsed() {
 		if err := flagSet.Parse(os.Args[1:]); err != nil {
@@ -549,6 +551,35 @@ func init() {
 	_ = mime.AddExtensionType(".woff2", "font/woff2")
 }
 
+func (s *Server) configureAPIAuth(authMW *auth.AuthMiddleware, iamCfg auth.IAMConfig) {
+	if s.api == nil {
+		return
+	}
+	if !authMW.Enabled() {
+		s.api.SetAuthMiddleware(authMW)
+		return
+	}
+	if activeConn := authMW.ActiveConnector(); activeConn == "local" || activeConn == "oidc" {
+		authMW.WithSessionStore(auth.NewSessionStoreForStorage(s.api.store, auth.DefaultSessionTTL))
+		if activeConn == "oidc" {
+			authMW.WithOIDCTxStore(auth.NewOIDCTxStoreForStorage(s.api.store))
+		}
+	}
+	if s.api.audit != nil {
+		authMW.WithAuditLogger(s.api.audit, getClientIP)
+	}
+	userRateLimit := iamCfg.Policy.UserRateLimit
+	if s.cfg.UserRateLimit > 0 {
+		userRateLimit = s.cfg.UserRateLimit
+	}
+	userWindow := time.Minute
+	if iamCfg.Policy.UserRateWindowSeconds > 0 {
+		userWindow = time.Duration(iamCfg.Policy.UserRateWindowSeconds) * time.Second
+	}
+	s.api.ConfigureUserRateLimiter(userRateLimit, userWindow)
+	s.api.SetAuthMiddleware(authMW)
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	inlineContentNonce := make([]byte, scriptNonceSize)
 	if _, err := rand.Read(inlineContentNonce); err != nil {
@@ -664,15 +695,9 @@ func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
 	if err != nil {
 		return nil, ExitConfigError, fmt.Errorf("parsing iam-config YAML '%s': %w", s.cfg.IAMConfigFile, err)
 	}
-	var localAuth *auth.LocalAuthenticator
-	if iamCfg.Connector == "local" || iamCfg.UsersFilePath != "" {
-		localAuth, err = auth.NewLocalAuthenticator(iamCfg.UsersFilePath)
-		if err != nil && iamCfg.Connector == "local" {
-			return nil, ExitAuthError, fmt.Errorf("loading local users file '%s': %w", iamCfg.UsersFilePath, err)
-		}
-		if err != nil {
-			ensureLogger(s.logger).Warn("failed to load local users file", "path", iamCfg.UsersFilePath, "error", err)
-		}
+	localAuth, err := resolveLocalAuthenticator(iamCfg, s.logger)
+	if err != nil {
+		return nil, ExitAuthError, err
 	}
 	authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, s.logger)
 	if err != nil {
@@ -680,18 +705,26 @@ func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
 	}
 	authMW.WithClientIPResolver(getClientIP)
 	authMW.WithCookieSecurity(s.cfg.EnableTLS, isTrustedProxyRequest)
-	if s.api != nil {
-		if authMW.ActiveConnector() == "local" {
-			authMW.WithSessionStore(auth.NewSessionStoreForStorage(s.api.store, auth.DefaultSessionTTL))
-		}
-		if s.api.audit != nil {
-			authMW.WithAuditLogger(s.api.audit, getClientIP)
-		}
-		s.api.SetAuthMiddleware(authMW)
-	}
+	s.configureAPIAuth(authMW, iamCfg)
 	ensureLogger(s.logger).Info("IAM Authentication middleware enabled",
 		"iam_config", s.cfg.IAMConfigFile,
 		"connector", iamCfg.Connector,
 	)
 	return authMW.Handler(next), ExitSuccess, nil
+}
+
+func resolveLocalAuthenticator(iamCfg auth.IAMConfig, logger *slog.Logger) (*auth.LocalAuthenticator, error) {
+	connector := strings.ToLower(strings.TrimSpace(iamCfg.Connector))
+	if connector != "local" && iamCfg.UsersFilePath == "" {
+		return nil, nil //nolint:nilnil // Non-local connectors do not require a users file
+	}
+	localAuth, err := auth.NewLocalAuthenticator(iamCfg.UsersFilePath)
+	if err != nil {
+		if connector == "local" {
+			return nil, fmt.Errorf("loading local users file '%s': %w", iamCfg.UsersFilePath, err)
+		}
+		ensureLogger(logger).Warn("failed to load local users file", "path", iamCfg.UsersFilePath, "error", err)
+		return nil, nil //nolint:nilnil // Optional users file warning should not abort non-local connector startup
+	}
+	return localAuth, nil
 }

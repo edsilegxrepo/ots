@@ -2,7 +2,7 @@
 
 **Document Version:** 1.1.0  
 **Target Audience:** Senior Software Architects, Security Engineers, Enterprise Platform Administrators  
-**Status:** Local & ForwardAuth Implemented (`v1.50.x+`: two-file `iam.yaml` + `users.yaml`, `ForwardAuth`, `LocalAuthenticator` with `mtime` reload & cross-process file locking in `SaveUsers`/`UpdateUsers`, Argon2id + `ots-cli user hash-password`, interactive `SessionStore` cookies alongside HTTP Basic Auth, `RBACEvaluator`, `ots-cli user add/list/disable/delete`. Deferred to Phase 9: `LDAP`, `OIDC`, `IsFeatureAllowed`, dual-tier per-user rate limit.)  
+**Status:** Local, ForwardAuth & OIDC Implemented (`v1.50.9+`: two-file `iam.yaml` + `users.yaml`, `ForwardAuth`, `LocalAuthenticator` with `mtime` reload & cross-process file locking in `SaveUsers`/`UpdateUsers`, Argon2id + `ots-cli user hash-password`, interactive `SessionStore` cookies alongside HTTP Basic Auth, `OIDC` PKCE + Bearer JWKS verification, `RBACEvaluator` with `IsFeatureAllowed` / `EvaluateFeature`, dual-tier IP + per-user rate limiting, `ots-cli user add/list/disable/delete`. Deferred to future phase: `LDAP`.)  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -43,14 +43,15 @@ flowchart TD
     subgraph AuthPipeline["OTS Auth Pipeline (pkg/auth)"]
         Middleware["Auth Middleware"]
         Evaluator["Active Connector Selector"]
-        
+
         LocalAuth["Local Engine\n(users.yaml / Argon2id)"]
         ForwardAuth["ForwardAuth Proxy\n(Authelia / Authentik / Okta)"]
+        OIDCAuth["OIDC Provider\n(PKCE + Bearer JWKS)"]
     end
 
     subgraph RBAC["Policy Engine (pkg/auth/rbac)"]
         Normalizer["Identity Normalizer\n(UserIdentity.Groups)"]
-        PolicyCheck["RBAC Policy Evaluator\n(allowedGroups)"]
+        PolicyCheck["RBAC Policy Evaluator\n(allowedGroups + featurePolicies)"]
     end
 
     subgraph API["OTS Core API Handler"]
@@ -58,15 +59,17 @@ flowchart TD
         PublicAPI["GET /api/get/:id\n(Public Anonymous Endpoint)"]
     end
 
-    Browser -->|ForwardAuth Proxy or ots_session Cookie| Middleware
-    Headless -->|Header: Basic Auth or Proxy Header| Middleware
+    Browser -->|ForwardAuth Proxy, OIDC Callback, or ots_session Cookie| Middleware
+    Headless -->|Header: Basic Auth, Bearer JWT, or Proxy Header| Middleware
 
     Middleware --> Evaluator
     Evaluator --> LocalAuth
     Evaluator --> ForwardAuth
+    Evaluator --> OIDCAuth
 
     LocalAuth --> Normalizer
     ForwardAuth --> Normalizer
+    OIDCAuth --> Normalizer
 
     Normalizer --> PolicyCheck
     PolicyCheck -->|Authorized| CreateAPI
@@ -83,7 +86,7 @@ flowchart TD
 OTS enforces a strict **Two-File Architecture** for Identity & Access Management:
 
 1. **`iam.yaml` (System Policy & Connector Configuration):**
-   * Configures protected endpoints (`/api/create`, `/api/create/raw`, `/api/burn`), global authorization rules (`allowedGroups`), and active identity connector (`connector: "local"|"forwardauth"`; `"oidc"`/`"ldap"` planned Phase 9).
+   * Configures protected endpoints (`/api/create`, `/api/create/raw`, `/api/burn`, `/api/isWritable`), global and per-feature authorization rules (`allowedGroups`, `featurePolicies`), per-user rate limits (`userRateLimit`, `userRateWindowSeconds`), and active identity connector (`connector: "local"|"forwardauth"|"oidc"`; `"ldap"` planned in a future phase).
    * Defines `usersFilePath: "/etc/ots/users.yaml"`.
 
 2. **`users.yaml` (User Directory & Role Mappings):**
@@ -109,16 +112,26 @@ iam:
   # Path to User Directory File
   usersFilePath: "/etc/ots/users.yaml"
 
-  # Global Authorization Policy
+  # Global & Feature Authorization Policy
   policy:
     defaultPolicy: "deny"
     allowedGroups:
       - "OTS-Creators"
       - "Security-Team"
       - "DevOps"
+    userRateLimit: 30          # Optional authenticated per-user quota (0 disables)
+    userRateWindowSeconds: 60  # Window duration for userRateLimit (default: 60s)
+    featurePolicies:           # Optional capability-specific RBAC overrides
+      create:
+        allowedGroups: ["OTS-Creators", "DevOps"]
+      create_raw:
+        allowedGroups: ["OTS-Creators"]
+      attachments:
+        allowedGroups: ["OTS-Creators"]
+        maxSizeBytes: 10485760
 
   # Active Authentication Connector Selection
-  # Implemented: "local", "forwardauth" (Planned Phase 9: "ldap", "oidc", "saml")
+  # Implemented: "local", "forwardauth", "oidc" ("ldap" planned in a future phase)
   connector: "local"
 ```
 
@@ -171,6 +184,22 @@ users:
       trustedProxies:
         - "127.0.0.1"
         - "10.0.0.0/8"
+
+    # 3. Enterprise OIDC Federation (Enabled when top-level connector is "oidc")
+    oidc:
+      enabled: true
+      issuer: "https://idp.example.com/oauth2/default"
+      clientId: "ots-web-client"
+      clientSecret: "" # Leave empty for public PKCE clients
+      # Strongly recommended in production behind reverse proxies so callback URL derivation
+      # never depends on incoming Host / X-Forwarded-Host headers.
+      redirectUrl: "https://ots.example.com/api/auth/oidc/callback"
+      scopes: ["openid", "profile", "email", "groups"]
+      usernameClaim: "preferred_username"
+      emailClaim: "email"
+      groupsClaim: "groups"
+      audience: "" # Optional expected aud claim for Bearer JWT validation
+      httpTimeoutSeconds: 10
 ```
 
 ---
@@ -211,9 +240,9 @@ users:
 * **Failover Pool:** Concurrently or sequentially attempts connection across listed LDAP servers.
 * **Group Resolution:** Reads `memberOf` DN strings and extracts group Common Names (CNs).
 
-### C. Okta / Enterprise OIDC Provider (`pkg/auth/oidc`) *(Planned Roadmap — Phase 9)*
-* **Interactive Web Users:** Standard OAuth2 Authorization Code Flow with PKCE (`/auth/login` → Okta → `/auth/callback`).
-* **Headless API / CLI Clients:** Validates `Authorization: Bearer <okta_jwt>` against Okta's remote JWKS endpoint (`/.well-known/jwks.json`) with in-memory key caching.
+### C. Okta / Enterprise OIDC Provider (`pkg/auth/oidc.go`) *(Implemented — Phase 9A)*
+* **Interactive Web Users:** Standard OAuth2 Authorization Code Flow with PKCE `S256` & `nonce` (`/api/auth/oidc/login` → IdP → `/api/auth/oidc/callback` → CSPRNG opaque `ots_session` cookie).
+* **Headless API / CLI Clients:** Validates `Authorization: Bearer <oidc_jwt>` against the discovered JWKS endpoint via `github.com/coreos/go-oidc/v3`.
 
 ### D. Authelia / ForwardAuth Provider (`pkg/auth/forwardauth.go`) *(Implemented)*
 * **Header Extraction:** Extracts identity from `Remote-User`, `Remote-Email`, and `Remote-Groups`.
@@ -230,7 +259,7 @@ type UserIdentity struct {
     Username  string            `json:"username"`
     Email     string            `json:"email,omitempty"`
     Groups    []string          `json:"groups"`   // Normalized authorization groups
-    Provider  string            `json:"provider"` // "local", "forwardauth" (Phase 9: "ldap", "oidc")
+    Provider  string            `json:"provider"` // "local", "forwardauth", "oidc" ("ldap" planned)
     AuthTime  time.Time         `json:"authTime"`
 }
 ```
@@ -240,8 +269,8 @@ type UserIdentity struct {
 | Authenticator | Native Credential / Token Source | Normalized `UserIdentity.Groups` |
 | :--- | :--- | :--- |
 | **Local (`users.yaml`)** | `groups:` YAML field | `["DevOps", "OTS-Creators"]` |
-| **LDAP / Active Directory** | LDAP `memberOf` attribute *(Phase 9)* | `["OTS-Creators", "Security"]` |
-| **Okta OIDC** | JWT Claim (`"groups": [...]`) *(Phase 9)* | `["OTS-Creators", "DevOps"]` |
+| **LDAP / Active Directory** | LDAP `memberOf` attribute *(Planned)* | `["OTS-Creators", "Security"]` |
+| **Okta / Enterprise OIDC** | JWT Claim (`"groups": [...]`) | `["OTS-Creators", "DevOps"]` |
 | **Authelia (ForwardAuth)** | `Remote-Groups` HTTP header | `["devops", "security"]` |
 
 ---
@@ -281,6 +310,7 @@ ots-cli user add \
   --username bob \
   --email bob@example.com \
   --groups "OTS-Creators" \
+  -u admin:secretpass \
   --create-ots-link
 
 # Output:
@@ -435,9 +465,9 @@ iam:
   1. `ots-cli user add` writes to a temporary file before performing an atomic file replace (`os.Rename`).
   2. The server checks `os.Stat` `mtime` under `sync.RWMutex` and reloads `users.yaml` cleanly without dropping active HTTP connections.
 
-### D. Per-User Rate Limiting *(Planned Roadmap — Phase 9)* vs Per-IP Rate Limiting
+### D. Dual-Tier Per-User + Per-IP Rate Limiting *(Implemented — Phase 9A)*
 * **Audit Finding:** How does rate limiting currently apply?
-* **Verdict: PER-IP IMPLEMENTED (DUAL-TIER PLANNED PHASE 9).** Endpoints are rate limited by client IP (`ipRateLimiter`); per-user quota limiting by `UserIdentity.Username` is planned in Phase 9A.
+* **Verdict: GUARDED (DUAL-TIER ENFORCED).** Secret creation (`/api/create` and `/api/create/raw`) enforces both authenticated per-user quotas keyed by `provider + username` (`policy.userRateLimit` / `--user-rate-limit`) and client-IP sliding-window quotas (`ipRateLimiter` via `RATE_LIMIT_CREATE`), returning `429 Too Many Requests` with `Retry-After`. Evaluating the user quota before the IP quota ensures throttled authenticated callers do not exhaust shared NAT IP budgets for colleagues.
 
 ### E. CLI `--create-ots-link` Authentication
 * **Audit Finding:** How does `ots-cli user add --create-ots-link` authenticate to an auth-protected `/api/create/raw`?
@@ -478,11 +508,11 @@ OTS supports two operational modes for secret creation (`POST /api/create` & `PO
 * **Use Case**: Corporate infrastructure, Zero-Trust network architectures, compliance-regulated environments (SOC2, HIPAA, ISO 27001), or internal IT portals where secret creation must be strictly tied to verified employee identities.
 * **API Protection Policy**:
   * `iam.enabled: true` with `protectedEndpoints: ["/api/create", "/api/create/raw", "/api/isWritable"]`.
-  * Requests require valid credentials (Local Argon2id Basic Auth or ForwardAuth proxy headers).
+  * Requests require valid credentials (Local Argon2id Basic Auth / session cookie, ForwardAuth proxy headers, or OIDC PKCE session / Bearer JWT).
   * **Public Exemption**: Secret redemption endpoints (`GET /secret`, `GET /api/get/{id}`, `/api/healthz`, `/api/settings`) **remain 100% public & anonymous** so recipients can burn secrets without needing an account.
-  * **Rejection**: Unauthenticated requests to protected endpoints receive `401 Unauthorized` (`WWW-Authenticate: Basic realm="..."`) and sanitized JSON error responses.
+  * **Rejection**: Unauthenticated requests to protected endpoints receive `401 Unauthorized` (`WWW-Authenticate: Bearer realm="..."` when OIDC is enabled or `WWW-Authenticate: Basic realm="..."` for local auth) and sanitized JSON error responses.
 * **UI (Browser Web App) Perspective**:
-  * **ForwardAuth / SSO Proxy**: Reverse proxy (Authelia, Authentik, Okta) authenticates browser sessions before proxying `/` or `/api/create/raw`, and `create.vue` displays an SSO notice if a proxy session lapses (`401`).
+  * **ForwardAuth / OIDC SSO**: Reverse proxy (Authelia, Authentik) or built-in OIDC PKCE flow (`/api/auth/oidc/login`) authenticates browser sessions (`ots_session` opaque cookie), and `create.vue` displays an SSO card/notice if an SSO session is required or lapses (`401`).
   * **Local Auth Login Modal & Session (`LOGIN_FORM_LOCALAUTH.md`)**: `create.vue` presents the `#otsAuthLockCard` overlay and Vue 3 Login Modal (`POST /api/auth/login`), establishing an `ots_session` opaque cookie for secret creation while `/api/get/{id}` stays public.
 * **CLI / API Perspective**:
   * `ots-cli` accepts `-u / --user user:pass` (Basic Auth) and `-H / --header "Name: Value"` persistent flags across subcommands.

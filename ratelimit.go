@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	numRateLimiterShards            = 32
-	fnvOffsetBasis           uint32 = 2166136261
-	fnvPrime                 uint32 = 16777619
-	rateLimiterCleanupPeriod        = 5 * time.Minute
+	numRateLimiterShards                 = 32
+	defaultMaxLimiterKeysPerShard        = 512
+	fnvOffsetBasis                uint32 = 2166136261
+	fnvPrime                      uint32 = 16777619
+	rateLimiterCleanupPeriod             = 5 * time.Minute
 )
 
 type ipRateLimiterShard struct {
@@ -71,18 +72,31 @@ func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 
 // Allow checks whether the specified IP has exceeded the allowed request limit in the current sliding window.
 func (l *ipRateLimiter) Allow(ip string) bool {
-	if l.limit <= 0 {
-		return true // Rate limiting disabled
+	allowed, _ := l.AllowWithRetryAfter(ip)
+	return allowed
+}
+
+// AllowWithRetryAfter records/enforces a sliding-window allowance and returns remaining wait time when blocked.
+func (l *ipRateLimiter) AllowWithRetryAfter(key string) (bool, time.Duration) {
+	if l == nil || l.limit <= 0 {
+		return true, 0 // Rate limiting disabled
 	}
 
-	shard := l.getShard(ip)
+	shard := l.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	now := time.Now()
 	cutoff := now.Add(-l.window)
 
-	existing := shard.requests[ip]
+	existing, exists := shard.requests[key]
+	if !exists && len(shard.requests) >= defaultMaxLimiterKeysPerShard {
+		evictExpiredFromShardLocked(shard, cutoff)
+		if len(shard.requests) >= defaultMaxLimiterKeysPerShard {
+			evictOldestFromShardLocked(shard)
+		}
+	}
+
 	valid := existing[:0]
 	for _, t := range existing {
 		if t.After(cutoff) {
@@ -91,13 +105,14 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 	}
 
 	if len(valid) >= l.limit {
-		shard.requests[ip] = valid
-		return false
+		shard.requests[key] = valid
+		retryAfter := max(valid[0].Add(l.window).Sub(now), time.Second)
+		return false, retryAfter
 	}
 
 	valid = append(valid, now)
-	shard.requests[ip] = valid
-	return true
+	shard.requests[key] = valid
+	return true, 0
 }
 
 // Close stops the background cleanup goroutine and waits for exit.
@@ -117,19 +132,7 @@ func (l *ipRateLimiter) cleanup() {
 
 	for _, shard := range l.shards {
 		shard.mu.Lock()
-		for ip, timestamps := range shard.requests {
-			valid := timestamps[:0]
-			for _, t := range timestamps {
-				if t.After(cutoff) {
-					valid = append(valid, t)
-				}
-			}
-			if len(valid) == 0 {
-				delete(shard.requests, ip)
-			} else {
-				shard.requests[ip] = valid
-			}
-		}
+		evictExpiredFromShardLocked(shard, cutoff)
 		shard.mu.Unlock()
 	}
 }
@@ -141,6 +144,40 @@ func (l *ipRateLimiter) getShard(ip string) *ipRateLimiterShard {
 		h *= fnvPrime
 	}
 	return l.shards[h%numRateLimiterShards]
+}
+
+func evictExpiredFromShardLocked(shard *ipRateLimiterShard, cutoff time.Time) {
+	for k, timestamps := range shard.requests {
+		valid := timestamps[:0]
+		for _, t := range timestamps {
+			if t.After(cutoff) {
+				valid = append(valid, t)
+			}
+		}
+		if len(valid) == 0 {
+			delete(shard.requests, k)
+		} else {
+			shard.requests[k] = valid
+		}
+	}
+}
+
+func evictOldestFromShardLocked(shard *ipRateLimiterShard) {
+	var oldestKey string
+	var oldestTime time.Time
+	for k, timestamps := range shard.requests {
+		if len(timestamps) == 0 {
+			delete(shard.requests, k)
+			return
+		}
+		if oldestKey == "" || timestamps[0].Before(oldestTime) {
+			oldestKey = k
+			oldestTime = timestamps[0]
+		}
+	}
+	if oldestKey != "" {
+		delete(shard.requests, oldestKey)
+	}
 }
 
 func isTrustedProxyIP(ip net.IP) bool {

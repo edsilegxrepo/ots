@@ -39,7 +39,7 @@
             <a
               class="nav-link"
               href="#"
-              @click.prevent="$emit('show-explanation')"
+              @click.prevent="closeNav(); $emit('show-explanation')"
             >
               <i class="fas fa-circle-info" /> {{ $t('btn-show-explanation') }}
             </a>
@@ -48,7 +48,7 @@
             <a
               class="nav-link"
               href="#"
-              @click.prevent="$emit('navigate', '/')"
+              @click.prevent="closeNav(); $emit('navigate', '/')"
             >
               <i class="fas fa-plus" /> {{ $t('btn-new-secret') }}
             </a>
@@ -119,7 +119,7 @@
           </label>
         </form>
         <div
-          v-if="authState.authRequired"
+          v-if="authState.checked && authState.authRequired"
           class="d-flex align-items-center gap-2 ms-lg-2 mt-2 mt-lg-0"
         >
           <template v-if="authState.authenticated && authState.user">
@@ -138,7 +138,7 @@
               </span>
             </span>
             <button
-              v-if="authState.authProvider === 'local'"
+              v-if="authState.authProvider === 'local' || authState.authProvider === 'oidc'"
               id="otsLogoutBtn"
               type="button"
               class="btn btn-outline-danger btn-sm"
@@ -152,10 +152,19 @@
             id="otsLoginBtn"
             type="button"
             class="btn btn-primary btn-sm"
-            @click="openLoginModal"
+            @click="handleOpenLogin"
           >
             <i class="fas fa-right-to-bracket me-1" /> Sign In
           </button>
+          <a
+            v-else-if="authState.authProvider === 'oidc'"
+            id="otsOIDCLoginBtn"
+            class="btn btn-primary btn-sm"
+            href="/api/auth/oidc/login"
+            @click="closeNav"
+          >
+            <i class="fas fa-right-to-bracket me-1" /> Sign In
+          </a>
         </div>
       </div>
     </div>
@@ -209,12 +218,20 @@ export default defineComponent({
       document.cookie = `lang=${encodeURIComponent(this.selectedLocale)}; path=/; max-age=31536000; SameSite=Lax`
     },
 
+    closeNav(): void {
+      this.isNavCollapsed = true
+    },
+
     async handleLogout(): Promise<void> {
+      this.closeNav()
       await logoutSession()
       this.$emit('navigate', '/')
     },
 
-    openLoginModal,
+    handleOpenLogin(): void {
+      this.closeNav()
+      openLoginModal()
+    },
   },
 
   mounted(): void {

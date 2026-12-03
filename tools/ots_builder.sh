@@ -20,6 +20,7 @@
 #    --no-package                 Skip distribution tarball / zip archive packaging.
 #    --build-vendor               Vendor Go modules into vendor/ directory for offline audits.
 #    --with-redis [<path>]        Enable Redis storage for live tests/daemons (optional <path> parameter).
+#    --with-authelia [<path>]     Enable live Authelia ForwardAuth daemon for validation (optional <path> parameter).
 #    --validate                   Launch compiled binary on port 39999 and run live API tests.
 #    --kill-running               Terminate stale OTS server & Redis daemon processes.
 #    --auto-start                 Auto-launch persistent OTS background server daemon on 127.0.0.1:3000.
@@ -93,6 +94,12 @@ WITH_REDIS=false
 REDIS_ARG_PATH=""
 REDIS_BIN=""
 REDIS_HOME="${REDIS_HOME:-}"
+WITH_AUTHELIA=false
+AUTHELIA_ARG_PATH=""
+AUTHELIA_BIN=""
+AUTHELIA_HOME="${AUTHELIA_HOME:-}"
+AUTHELIA_PID=""
+AUTHELIA_TMP_DIR=""
 
 # Sub-Step 1.3: Render Help & Usage Information and terminate cleanly (exit 0)
 show_usage() {
@@ -113,6 +120,7 @@ Available Options:
   --build-vendor                Vendor Go modules into vendor/ directory for offline audits.
   --update-deps, --upgrade-deps Upgrade Go modules, Node/Vue packages, & audit dependencies.
   --with-redis [<path>]         Enable Redis storage for live tests/daemons (optional <path> parameter).
+  --with-authelia [<path>]      Enable live Authelia ForwardAuth daemon for validation (optional <path> parameter).
   --validate                    Launch compiled binary on port 39999 and run live API validation suite.
   --kill-running                Terminate stale OTS server & Redis daemon processes.
   --auto-start                  Auto-launch persistent OTS background server daemon on 127.0.0.1:3000.
@@ -181,6 +189,97 @@ resolve_redis() {
   exit 1
 }
 
+# Generates a 64-character hex random secret compatibly across Linux, macOS, and Windows Git Bash.
+generate_random_hex_32() {
+  if command -v openssl &> /dev/null; then
+    openssl rand -hex 32
+    return 0
+  fi
+  local seed="ots-rand-$(date +%s)-$$-${RANDOM:-0}"
+  if command -v sha256sum &> /dev/null; then
+    printf '%s' "${seed}" | sha256sum | awk '{print $1}'
+  elif command -v shasum &> /dev/null; then
+    printf '%s' "${seed}" | shasum -a 256 | awk '{print $1}'
+  else
+    printf '%s%s' "${seed}" "${seed}"
+  fi
+}
+
+# Populates AUTHELIA_BIN and AUTHELIA_HOME when `--with-authelia` is enabled; aborts if missing.
+resolve_authelia() {
+  if [ "${WITH_AUTHELIA}" != "true" ]; then
+    return 0
+  fi
+
+  if [ -n "${AUTHELIA_ARG_PATH}" ]; then
+    local p="${AUTHELIA_ARG_PATH}"
+    if [ ! -e "${p}" ]; then
+      echo "ERROR: Explicit --with-authelia path does not exist: ${AUTHELIA_ARG_PATH}" >&2
+      exit 1
+    fi
+    if [ -f "${p}" ]; then
+      if command -v cygpath &> /dev/null; then
+        p="$(cygpath -m "${p}")"
+      fi
+      AUTHELIA_BIN="${p}"
+      AUTHELIA_HOME="$(dirname "${p}")"
+      return 0
+    fi
+    if [ -d "${p}" ]; then
+      local dir_m="${p}"
+      if command -v cygpath &> /dev/null; then
+        dir_m="$(cygpath -m "${p}")"
+      fi
+      if [ -f "${dir_m}/authelia.exe" ]; then
+        AUTHELIA_BIN="${dir_m}/authelia.exe"
+        AUTHELIA_HOME="${dir_m}"
+        return 0
+      elif [ -f "${dir_m}/authelia" ]; then
+        AUTHELIA_BIN="${dir_m}/authelia"
+        AUTHELIA_HOME="${dir_m}"
+        return 0
+      fi
+      echo "ERROR: Authelia executable not found inside directory: ${AUTHELIA_ARG_PATH}" >&2
+      exit 1
+    fi
+  fi
+
+  local bin=""
+  if command -v authelia &> /dev/null; then
+    bin="$(command -v authelia)"
+  elif command -v authelia.exe &> /dev/null; then
+    bin="$(command -v authelia.exe)"
+  fi
+
+  if [ -n "${bin}" ]; then
+    if command -v cygpath &> /dev/null; then
+      bin="$(cygpath -m "${bin}")"
+    fi
+    AUTHELIA_BIN="${bin}"
+    AUTHELIA_HOME="$(dirname "${bin}")"
+    return 0
+  fi
+
+  if [ -n "${AUTHELIA_HOME}" ]; then
+    local ah="${AUTHELIA_HOME}"
+    if command -v cygpath &> /dev/null; then
+      ah="$(cygpath -m "${ah}")"
+    fi
+    if [ -f "${ah}/authelia.exe" ]; then
+      AUTHELIA_BIN="${ah}/authelia.exe"
+      AUTHELIA_HOME="${ah}"
+      return 0
+    elif [ -f "${ah}/authelia" ]; then
+      AUTHELIA_BIN="${ah}/authelia"
+      AUTHELIA_HOME="${ah}"
+      return 0
+    fi
+  fi
+
+  echo "ERROR: --with-authelia specified, but authelia executable was not found in PATH or AUTHELIA_HOME." >&2
+  exit 1
+}
+
 # Sub-Step 1.5: Pre-Flight Environment Validation (augmented from duplicate 1.4 label)
 if ! command -v go &> /dev/null; then
   echo "ERROR: Go toolchain ('go') is not installed or not in PATH." >&2
@@ -188,7 +287,7 @@ if ! command -v go &> /dev/null; then
 fi
 
 # -----------------------------------------------------------------------------
-# Section 2: Redis Server Control & Process Cleanup Helpers
+# Section 2: Redis & Authelia Server Control & Process Cleanup Helpers
 # -----------------------------------------------------------------------------
 # Terminate any running `redis-server` across Unix (pkill) and Windows (taskkill/PowerShell).
 stop_redis_server() {
@@ -203,6 +302,137 @@ stop_redis_server() {
     powershell -Command "Get-Process -Name redis-server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue" 2> /dev/null || true
   fi
   sleep 1
+}
+
+# Terminate any running test Authelia process cleanly and remove ephemeral temp config.
+stop_authelia_server() {
+  if [ -n "${AUTHELIA_PID:-}" ]; then
+    kill "${AUTHELIA_PID}" 2> /dev/null || true
+    AUTHELIA_PID=""
+  fi
+  if command -v pkill &> /dev/null; then
+    pkill -f "authelia.*--config" 2> /dev/null || true
+  fi
+  if command -v taskkill &> /dev/null; then
+    taskkill /F /IM authelia.exe 2> /dev/null || true
+  fi
+  if command -v powershell &> /dev/null; then
+    powershell -Command "Get-Process -Name authelia -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue" 2> /dev/null || true
+  fi
+  if [ -n "${AUTHELIA_TMP_DIR:-}" ] && [ -d "${AUTHELIA_TMP_DIR}" ]; then
+    rm -rf "${AUTHELIA_TMP_DIR}" 2> /dev/null || true
+    AUTHELIA_TMP_DIR=""
+  fi
+}
+
+# Launch a live Authelia daemon on 127.0.0.1:9091 for ForwardAuth validation.
+start_authelia_server() {
+  local port="${1:-9091}"
+  if [ -z "${AUTHELIA_BIN}" ] || [ ! -f "${AUTHELIA_BIN}" ]; then
+    echo "ERROR: Cannot start Authelia server. authelia binary not found." >&2
+    return 1
+  fi
+
+  local cfg_dir="${ROOT_DIR}/testfiles/config/authelia"
+  local cfg_file="${cfg_dir}/configuration.yml"
+  if [ -f "${cfg_file}" ]; then
+    if command -v cygpath &> /dev/null; then
+      cfg_file="$(cygpath -m "${cfg_file}")"
+    fi
+  else
+    AUTHELIA_TMP_DIR="$(mktemp -d)"
+    if command -v cygpath &> /dev/null; then
+      AUTHELIA_TMP_DIR="$(cygpath -m "${AUTHELIA_TMP_DIR}")"
+    fi
+    local sec1 sec2 sec3 sec4 pass_hash
+    sec1="$(generate_random_hex_32)"
+    sec2="$(generate_random_hex_32)"
+    sec3="$(generate_random_hex_32)"
+    sec4="$(generate_random_hex_32)"
+    pass_hash="$("${AUTHELIA_BIN}" crypto hash generate argon2 --password "${sec4}" 2> /dev/null | tr -d '\r' | sed -n 's/.*Digest: //p' || echo '')"
+    if [ -z "${pass_hash}" ]; then
+      echo "ERROR: Could not derive ephemeral Authelia Argon2 password hash." >&2
+      return 1
+    fi
+    AUTHELIA_TEST_PASSWORD="${sec4}"
+    cat > "${AUTHELIA_TMP_DIR}/users_database.yml" << EOF
+users:
+  alice:
+    disabled: false
+    displayname: Alice Example
+    password: "${pass_hash}"
+    email: alice@example.com
+    groups:
+      - OTS-Creators
+EOF
+    cat > "${AUTHELIA_TMP_DIR}/configuration.yml" << EOF
+server:
+  address: "tcp://127.0.0.1:${port}/"
+identity_validation:
+  reset_password:
+    jwt_secret: "${sec1}"
+authentication_backend:
+  file:
+    path: "${AUTHELIA_TMP_DIR}/users_database.yml"
+access_control:
+  default_policy: deny
+  rules:
+    - domain: "127.0.0.1"
+      policy: one_factor
+session:
+  secret: "${sec2}"
+  cookies:
+    - domain: "127.0.0.1"
+      authelia_url: "http://127.0.0.1:${port}"
+storage:
+  encryption_key: "${sec3}"
+  local:
+    path: "${AUTHELIA_TMP_DIR}/db.sqlite3"
+notifier:
+  filesystem:
+    filename: "${AUTHELIA_TMP_DIR}/notification.txt"
+EOF
+    cfg_file="${AUTHELIA_TMP_DIR}/configuration.yml"
+  fi
+
+  echo "==> Starting Authelia server (${AUTHELIA_BIN}) on 127.0.0.1:${port}..."
+  "${AUTHELIA_BIN}" --config "${cfg_file}" > /dev/null 2>&1 &
+  AUTHELIA_PID=$!
+
+  local ready=false
+  for _ in {1..20}; do
+    if curl -fsS "http://127.0.0.1:${port}/api/health" &> /dev/null; then
+      ready=true
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "${ready}" = "false" ]; then
+    echo "ERROR: Authelia server failed to respond on 127.0.0.1:${port}/api/health" >&2
+    return 1
+  fi
+  echo "    Authelia server started on 127.0.0.1:${port} (PID ${AUTHELIA_PID})."
+}
+
+# Unified EXIT trap cleanup for --validate mode (server, Redis, Authelia, and temp artifacts).
+cleanup_validation() {
+  if [ -n "${SERVER_PID:-}" ]; then
+    kill "${SERVER_PID}" 2> /dev/null || true
+    SERVER_PID=""
+  fi
+  if [ "${REDIS_STARTED_FOR_VALIDATE:-false}" = "true" ]; then
+    stop_redis_server
+    REDIS_STARTED_FOR_VALIDATE=false
+  fi
+  stop_authelia_server
+  if [ -n "${COOKIE_JAR:-}" ] && [ -f "${COOKIE_JAR}" ]; then
+    rm -f "${COOKIE_JAR}" 2> /dev/null || true
+    COOKIE_JAR=""
+  fi
+  if [ -n "${AUTHELIA_IAM_CFG:-}" ] && [ -f "${AUTHELIA_IAM_CFG}" ]; then
+    rm -f "${AUTHELIA_IAM_CFG}" 2> /dev/null || true
+    AUTHELIA_IAM_CFG=""
+  fi
 }
 
 # Launch a detached Redis instance on the given TCP port ($1, default 6379) for validation/daemon mode.
@@ -364,6 +594,20 @@ while [ $# -gt 0 ]; do
         shift
       fi
       ;;
+    --with-authelia=*)
+      WITH_AUTHELIA=true
+      AUTHELIA_ARG_PATH="${arg#*=}"
+      shift
+      ;;
+    --with-authelia)
+      WITH_AUTHELIA=true
+      shift
+      # Consume optional positional <path> only if it exists or explicitly looks like a filesystem path (never swallowing version args like 1.25.0).
+      if [ $# -gt 0 ] && [[ "$1" != -* ]] && { [ -e "$1" ] || [[ "$1" == */* ]] || [[ "$1" == *\\* ]]; }; then
+        AUTHELIA_ARG_PATH="$1"
+        shift
+      fi
+      ;;
     -h | --help)
       show_usage
       ;;
@@ -381,14 +625,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Sub-Step 3.3: Execute Pre-Build Process Cleanup & Redis Location Verification
+# Sub-Step 3.3: Execute Pre-Build Process Cleanup & Binary Location Verification
 if [ "${KILL_RUNNING}" = "true" ]; then
   kill_running_ots_processes
   stop_redis_server
+  stop_authelia_server
 fi
 
-# Validate Redis binary availability upfront before spending time compiling.
+# Validate Redis and Authelia binary availability upfront before spending time compiling.
 resolve_redis
+resolve_authelia
 
 # -----------------------------------------------------------------------------
 # Section 4: Version Tag Resolution & Release Header Display
@@ -668,12 +914,15 @@ if [ "${BUILD_VALIDATE}" = "true" ]; then
   "${SERVER_BIN}" --listen "${TEST_LISTEN}" --log-level warn &
   SERVER_PID=$!
 
-  # Ensure server process is killed on exit
-  trap 'kill ${SERVER_PID} 2>/dev/null || true' EXIT
+  # Ensure server, Redis, Authelia, and temp artifacts are cleaned up on exit
+  AUTHELIA_IAM_CFG=""
+  COOKIE_JAR=""
+  REDIS_STARTED_FOR_VALIDATE=false
+  trap cleanup_validation EXIT
 
   READY=false
   for _ in {1..10}; do
-    if curl -s "${TEST_URL}/healthz" &> /dev/null; then
+    if curl -fsS "${TEST_URL}/healthz" &> /dev/null; then
       READY=true
       break
     fi
@@ -682,7 +931,6 @@ if [ "${BUILD_VALIDATE}" = "true" ]; then
 
   if [ "${READY}" = "false" ]; then
     echo "    Validation FAILED: Server failed to respond on ${TEST_URL}/healthz"
-    kill ${SERVER_PID} 2> /dev/null || true
     exit 1
   fi
 
@@ -742,9 +990,11 @@ if [ "${BUILD_VALIDATE}" = "true" ]; then
     REDIS_PORT="63799"
 
     start_redis_server "${REDIS_PORT}"
+    REDIS_STARTED_FOR_VALIDATE=true
 
     # Shut down Memory test server & wait for port socket cleanup
     kill ${SERVER_PID} 2> /dev/null || true
+    SERVER_PID=""
     sleep 1.5
 
     echo "    Starting compiled binary (${SERVER_BIN}) on ${TEST_LISTEN} (Storage: REDIS)..."
@@ -753,7 +1003,7 @@ if [ "${BUILD_VALIDATE}" = "true" ]; then
 
     REDIS_READY=false
     for _ in {1..10}; do
-      if curl -s "${TEST_URL}/healthz" &> /dev/null; then
+      if curl -fsS "${TEST_URL}/healthz" &> /dev/null; then
         REDIS_READY=true
         break
       fi
@@ -775,11 +1025,108 @@ if [ "${BUILD_VALIDATE}" = "true" ]; then
     fi
 
     stop_redis_server
+    REDIS_STARTED_FOR_VALIDATE=false
   fi
 
-  # Sub-Step 11.7: Shutdown Test Server & Report Validation Status
-  echo "    Shutting down test server (PID ${SERVER_PID})..."
-  kill ${SERVER_PID} 2> /dev/null || true
+  # Sub-Step 11.7: Live Authelia ForwardAuth E2E Validation (--with-authelia)
+  if [ "${WITH_AUTHELIA}" = "true" ] || [ -n "${AUTHELIA_BIN}" ]; then
+    echo "==> Running Live ForwardAuth Validation with Authelia..."
+    start_authelia_server 9091
+    AUTHELIA_IAM_CFG="$(mktemp)"
+    if command -v cygpath &> /dev/null; then
+      AUTHELIA_IAM_CFG="$(cygpath -m "${AUTHELIA_IAM_CFG}")"
+    fi
+    cat > "${AUTHELIA_IAM_CFG}" << EOF
+iam:
+  enabled: true
+  connector: "forwardauth"
+  protectedEndpoints:
+    - "/api/create"
+    - "/api/create/raw"
+  policy:
+    defaultPolicy: "deny"
+    allowedGroups:
+      - "OTS-Creators"
+  connectors:
+    forwardauth:
+      enabled: true
+      trustedProxies:
+        - "127.0.0.1/32"
+        - "::1/128"
+EOF
+    if [ -n "${SERVER_PID:-}" ]; then
+      kill "${SERVER_PID}" 2> /dev/null || true
+      SERVER_PID=""
+    fi
+    sleep 1
+    "${SERVER_BIN}" --listen "${TEST_LISTEN}" --iam-config "${AUTHELIA_IAM_CFG}" --log-level warn &
+    SERVER_PID=$!
+
+    AUTHELIA_OTS_READY=false
+    for _ in {1..15}; do
+      if curl -fsS "${TEST_URL}/healthz" &> /dev/null; then
+        AUTHELIA_OTS_READY=true
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "${AUTHELIA_OTS_READY}" = "false" ]; then
+      echo "    Validation FAILED: OTS server with Authelia IAM config failed to respond on ${TEST_URL}/healthz"
+      exit 1
+    fi
+
+    UNAUTH_CODE="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{"secret":"blocked"}' "${TEST_URL}/create")"
+    if [ "${UNAUTH_CODE}" != "401" ]; then
+      echo "    Validation FAILED: Unauthenticated ForwardAuth request returned ${UNAUTH_CODE}, expected 401"
+      exit 1
+    fi
+
+    if [ -n "${AUTHELIA_TEST_PASSWORD:-}" ]; then
+      COOKIE_JAR="$(mktemp)"
+      if command -v cygpath &> /dev/null; then
+        COOKIE_JAR="$(cygpath -m "${COOKIE_JAR}")"
+      fi
+      AUTH_STATUS="$(curl -s -o /dev/null -w "%{http_code}" -c "${COOKIE_JAR}" -X POST -H "Content-Type: application/json" -d "{\"username\":\"alice\",\"password\":\"${AUTHELIA_TEST_PASSWORD}\"}" "http://127.0.0.1:9091/api/firstfactor")"
+      if [ "${AUTH_STATUS}" != "200" ]; then
+        echo "    Validation FAILED: Authelia login returned ${AUTH_STATUS}"
+        exit 1
+      fi
+      FWD_HDRS="$(curl -sSi -b "${COOKIE_JAR}" -H "X-Original-URL: http://127.0.0.1:${TEST_PORT}/api/create" -H "X-Forwarded-Method: POST" "http://127.0.0.1:9091/api/authz/forward-auth" | tr -d '\r')"
+      FWD_STATUS="$(printf '%s\n' "${FWD_HDRS}" | awk '/^HTTP\//{status=$2} END{print status}')"
+      if [ "${FWD_STATUS}" != "200" ]; then
+        echo "    Validation FAILED: Authelia ForwardAuth returned HTTP ${FWD_STATUS:-unknown}, expected 200"
+        exit 1
+      fi
+      FWD_USER="$(printf '%s\n' "${FWD_HDRS}" | awk 'BEGIN{FS=":[[:space:]]*"} /^[[:space:]]*$/{exit} tolower($1)=="remote-user"{sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')"
+      FWD_GROUPS="$(printf '%s\n' "${FWD_HDRS}" | awk 'BEGIN{FS=":[[:space:]]*"} /^[[:space:]]*$/{exit} tolower($1)=="remote-groups"{sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')"
+      FWD_EMAIL="$(printf '%s\n' "${FWD_HDRS}" | awk 'BEGIN{FS=":[[:space:]]*"} /^[[:space:]]*$/{exit} tolower($1)=="remote-email"{sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')"
+      rm -f "${COOKIE_JAR}"
+      COOKIE_JAR=""
+      if [ -z "${FWD_USER}" ] || [ -z "${FWD_GROUPS}" ]; then
+        echo "    Validation FAILED: Authelia ForwardAuth did not emit Remote-User/Remote-Groups headers"
+        exit 1
+      fi
+      FA_CREATE="$(curl -sSf -X POST -H "Content-Type: application/json" -H "Remote-User: ${FWD_USER}" -H "Remote-Groups: ${FWD_GROUPS}" -H "Remote-Email: ${FWD_EMAIL}" -d '{"secret":"Authelia ForwardAuth E2E Secret"}' "${TEST_URL}/create")"
+      FA_SECRET_ID="$(echo "${FA_CREATE}" | sed -n 's/.*"secret_id":"\([^"]*\)".*/\1/p')"
+      if [ -z "${FA_SECRET_ID}" ]; then
+        echo "    Validation FAILED: Authelia ForwardAuth secret creation failed: ${FA_CREATE}"
+        exit 1
+      fi
+      FA_READ="$(curl -sSf "${TEST_URL}/get/${FA_SECRET_ID}")"
+      if [[ "${FA_READ}" != *"Authelia ForwardAuth E2E Secret"* ]]; then
+        echo "    Validation FAILED: Authelia ForwardAuth secret read mismatch"
+        exit 1
+      fi
+      echo "    Live Authelia ForwardAuth Validation PASSED 100%!"
+    fi
+    rm -f "${AUTHELIA_IAM_CFG}"
+    AUTHELIA_IAM_CFG=""
+    stop_authelia_server
+  fi
+
+  # Sub-Step 11.8: Shutdown Test Server & Report Validation Status
+  echo "    Shutting down test server..."
+  cleanup_validation
   trap - EXIT
 
   echo "==> Live API Validation PASSED 100%!"
@@ -853,10 +1200,12 @@ if [ "${AUTO_START}" = "true" ]; then
       ARG_STR="${ARG_STR} --storage-type redis"
     fi
 
+    ESC_EXEC_PATH="${EXEC_PATH//\'/\'\'}"
+    ESC_ARG_STR="${ARG_STR//\'/\'\'}"
     if [ "${USE_REDIS_DAEMON}" = "true" ]; then
-      STARTED_PID="$(powershell -Command "\$env:REDIS_URL='redis://127.0.0.1:6379/0'; \$p = Start-Process -FilePath '${EXEC_PATH}' -ArgumentList '${ARG_STR}' -PassThru -WindowStyle Hidden; \$p.Id" 2> /dev/null | tr -d '\r\n')" || true
+      STARTED_PID="$(powershell -Command "\$env:REDIS_URL='redis://127.0.0.1:6379/0'; \$p = Start-Process -FilePath '${ESC_EXEC_PATH}' -ArgumentList '${ESC_ARG_STR}' -PassThru -WindowStyle Hidden; \$p.Id" 2> /dev/null | tr -d '\r\n')" || true
     else
-      STARTED_PID="$(powershell -Command "\$p = Start-Process -FilePath '${EXEC_PATH}' -ArgumentList '${ARG_STR}' -PassThru -WindowStyle Hidden; \$p.Id" 2> /dev/null | tr -d '\r\n')" || true
+      STARTED_PID="$(powershell -Command "\$p = Start-Process -FilePath '${ESC_EXEC_PATH}' -ArgumentList '${ESC_ARG_STR}' -PassThru -WindowStyle Hidden; \$p.Id" 2> /dev/null | tr -d '\r\n')" || true
     fi
 
     # Fallback to ps -W if PassThru was empty
