@@ -3,3 +3,8 @@ allowBuilds:
   core-js: false
   esbuild: true
   protobufjs: false
+overrides:
+  glob@>=13.0.5 <=14.0.5: '>=14.0.6'
+  minimatch@>=7.0.0 <11.0.1: '>=11.0.1'
+  minimatch@>=7.4.0 <=11.0.7: '>=11.0.8'
+  vite@>=8.2.0 <=8.2.3: '>=8.2.4'

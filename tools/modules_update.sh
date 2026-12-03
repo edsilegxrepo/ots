@@ -219,7 +219,7 @@ update_go_modules() {
   for rel in "${modules[@]}"; do
     log "Updating Go module: ${rel} (go ${GO_MIN_VERSION}, unpinned toolchain)"
     run_in "${rel}" go mod edit -go="${GO_MIN_VERSION}" -toolchain=none
-    run_in "${rel}" go get -u ./...
+    run_in "${rel}" go get -u -t ./...
     run_in "${rel}" go mod tidy
     run_in "${rel}" go mod verify
   done
@@ -299,6 +299,7 @@ update_js_packages() {
   unpin_package_json_ranges
   log "Upgrading JS/Vue 3 dependencies to latest (held: ${JS_HELD_PACKAGES[*]})..."
   run_in "." pnpm up --latest "${JS_HELD_PACKAGES[@]}"
+  run_in "." pnpm audit --fix || true
   run_in "." pnpm install --no-frozen-lockfile
 
   # Optional bundle compilation & Vitest verification after dependency upgrades.

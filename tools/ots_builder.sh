@@ -15,7 +15,9 @@
 #    -h, --help                   Display help & usage information and exit.
 #    --platform <target>          Specify build targets: 'windows', 'linux', or 'windows,linux'.
 #    --auto-version               Derive build version automatically from git tag & commit hash.
-#    --update-deps, --upgrade-deps Upgrade Go modules, Node/Vue packages, & audit dependencies.
+#    --update-deps, --upgrade-deps Upgrade Go modules (incl. test deps) & Vue 3 packages.
+#    --update-deps-only           Run Go & Vue 3 module upgrades + verification and exit.
+#    --dry-run                    Preview Go & Vue 3 updates without modifying manifests.
 #    --english-only               Purge non-English translations during compilation.
 #    --no-package                 Skip distribution tarball / zip archive packaging.
 #    --build-vendor               Vendor Go modules into vendor/ directory for offline audits.
@@ -38,16 +40,16 @@
 #    - Path & Toolchain Setup (Sections 1, 4): Normalizes Windows/POSIX paths, locates
 #      optional Redis binaries, resolves git version/hash, and validates `go`.
 #    - Process & Redis Helpers (Section 2): Cross-platform start/stop utilities.
-#    - Maintenance & Asset Pipeline (Sections 5-8): Delegates dep upgrades to
-#      tools/modules_update.sh, optionally strips non-English i18n, builds Vue 3
-#      assets, and verifies Go modules across the workspace.
+#    - Maintenance & Asset Pipeline (Sections 5-8): Self-contained Go & Vue 3
+#      dependency updater (--update-deps / --update-deps-only), optional non-English
+#      i18n strip, Vue 3 esbuild + Redocly OpenAPI docs, and Go module verification.
 #    - Compiler, Packager & Runner (Sections 9-12): Cross-compiles server + CLI
 #      binaries, packages archives/vendor bundles, runs live port-39999 validation,
 #      or detaches a persistent local server on port 3000.
 #
 #  Data Flow:
 #    CLI flags -> [Kill stale procs & probe Redis] -> [Resolve git version/tag]
-#              -> (optional modules_update.sh) -> [i18n YAML -> translate_tool -> Vue/esbuild]
+#              -> (optional Go/Vue 3 dep upgrade) -> [i18n YAML -> translate_tool -> Vue/esbuild + api.html]
 #              -> [go mod tidy/verify -> cross-compile amd64] -> [tar.gz / zip / vendor]
 #              -> (optional port-39999 smoke E2E) -> (optional port-3000 daemon)
 # -----------------------------------------------------------------------------
@@ -90,6 +92,18 @@ BUILD_VALIDATE=false
 KILL_RUNNING=false
 AUTO_START=false
 UPDATE_DEPS=false
+UPDATE_DEPS_ONLY=false
+UPDATE_DRY_RUN=false
+GO_MIN_VERSION="1.27"
+JS_HELD_PACKAGES=("!typescript") # Held until @typescript-eslint supports TS >= 7.0 (<6.1.0 today)
+GO_ORDERED_MODULES=(
+  "pkg/customization"
+  "pkg/tplfunc"
+  "pkg/client"
+  "cmd/ots-cli"
+  "ci/translate"
+  "."
+)
 WITH_REDIS=false
 REDIS_ARG_PATH=""
 REDIS_BIN=""
@@ -118,7 +132,9 @@ Available Options:
   --english-only                Purge non-English translations during compilation.
   --no-package                  Skip distribution tarball / zip archive packaging.
   --build-vendor                Vendor Go modules into vendor/ directory for offline audits.
-  --update-deps, --upgrade-deps Upgrade Go modules, Node/Vue packages, & audit dependencies.
+  --update-deps, --upgrade-deps Upgrade Go modules (incl. test deps) & Vue 3 packages.
+  --update-deps-only            Run Go & Vue 3 module upgrades + verification and exit.
+  --dry-run                     Preview available Go & Vue 3 updates with --update-deps*.
   --with-redis [<path>]         Enable Redis storage for live tests/daemons (optional <path> parameter).
   --with-authelia [<path>]      Enable live Authelia ForwardAuth daemon for validation (optional <path> parameter).
   --validate                    Launch compiled binary on port 39999 and run live API validation suite.
@@ -580,6 +596,15 @@ while [ $# -gt 0 ]; do
       UPDATE_DEPS=true
       shift
       ;;
+    --update-deps-only | --upgrade-deps-only)
+      UPDATE_DEPS=true
+      UPDATE_DEPS_ONLY=true
+      shift
+      ;;
+    --dry-run)
+      UPDATE_DRY_RUN=true
+      shift
+      ;;
     --with-redis=*)
       WITH_REDIS=true
       REDIS_ARG_PATH="${arg#*=}"
@@ -665,14 +690,175 @@ echo "================================================================="
 cd "${ROOT_DIR}"
 
 # -----------------------------------------------------------------------------
-# Section 5: Automated Dependency Maintenance & Security Scans (--update-deps)
-# Delegates to tools/modules_update.sh so Go & Vue 3 updates stay DRY
+# Section 5: Automated Go & Vue 3 Dependency Maintenance (--update-deps)
+# Self-contained cross-platform updater across all 6 Go modules (runtime + test
+# dependencies via `go get -u -t ./...`) and Vue 3 / Node.js packages via pnpm.
 # -----------------------------------------------------------------------------
+run_in_module() {
+  local rel="$1"
+  shift
+  local target="${ROOT_DIR}"
+  if [ "${rel}" != "." ]; then
+    target="${ROOT_DIR}/${rel}"
+  fi
+  (cd "${target}" && "$@")
+}
+
+collect_go_modules() {
+  local seen="|"
+  local rel mod
+
+  for rel in "${GO_ORDERED_MODULES[@]}"; do
+    if [ -f "${ROOT_DIR}/${rel}/go.mod" ] && [[ "${seen}" != *"|${rel}|"* ]]; then
+      seen="${seen}${rel}|"
+      printf '%s\n' "${rel}"
+    fi
+  done
+
+  while IFS= read -r mod; do
+    mod="${mod%$'\r'}"
+    rel="$(dirname "${mod}")"
+    rel="${rel#./}"
+    [ -z "${rel}" ] && rel="."
+    if [[ "${seen}" != *"|${rel}|"* ]]; then
+      seen="${seen}${rel}|"
+      printf '%s\n' "${rel}"
+    fi
+  done < <(cd "${ROOT_DIR}" && find . -name "go.mod" -not -path "*/vendor/*" -not -path "*/node_modules/*" | sort)
+}
+
+update_go_modules() {
+  local modules=()
+  local rel out
+  while IFS= read -r rel; do
+    [ -n "${rel}" ] && modules+=("${rel}")
+  done < <(collect_go_modules)
+
+  echo "==> [Go] Toolchain: $(go version)"
+  if [ "${UPDATE_DRY_RUN}" = "true" ]; then
+    for rel in "${modules[@]}"; do
+      echo "    [dry-run] Checking Go module updates in ${rel}..."
+      if out="$(run_in_module "${rel}" go list -u -m all 2>&1)"; then
+        printf '%s\n' "${out}" | grep '\[' || echo "      (all modules up to date)"
+      else
+        echo "      WARN: go list failed in ${rel}: ${out}" >&2
+      fi
+    done
+    return 0
+  fi
+
+  for rel in "${modules[@]}"; do
+    echo "==> Updating Go module: ${rel} (go ${GO_MIN_VERSION}, unpinned toolchain)..."
+    run_in_module "${rel}" go mod edit -go="${GO_MIN_VERSION}" -toolchain=none
+    run_in_module "${rel}" go get -u -t ./...
+    run_in_module "${rel}" go mod tidy
+    run_in_module "${rel}" go mod verify
+  done
+
+  if [ -f "${ROOT_DIR}/go.work" ]; then
+    echo "==> Syncing go.work workspace..."
+    run_in_module "." go work sync
+  fi
+
+  if command -v govulncheck &> /dev/null; then
+    for rel in "${modules[@]}"; do
+      echo "==> Running govulncheck in module: ${rel}..."
+      run_in_module "${rel}" govulncheck ./... || echo "    WARN: govulncheck reported findings in ${rel}" >&2
+    done
+  fi
+}
+
+unpin_package_json_ranges() {
+  node - "${ROOT_DIR}/package.json" "${JS_HELD_PACKAGES[*]}" << 'EOF'
+const fs = require("fs");
+const [pkgPath, heldRaw] = process.argv.slice(2);
+const held = new Set(heldRaw.split(/\s+/).filter(Boolean).map((p) => p.replace(/^!/, "")));
+const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+let changed = false;
+
+for (const section of ["dependencies", "devDependencies"]) {
+  const deps = pkg[section];
+  if (!deps) continue;
+  for (const [name, ver] of Object.entries(deps)) {
+    if (held.has(name)) continue;
+    if (typeof ver === "string" && /^\d+\.\d+\.\d+$/.test(ver)) {
+      deps[name] = `^${ver}`;
+      changed = true;
+    }
+  }
+}
+
+if (changed) {
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, "\t") + "\n", "utf8");
+}
+EOF
+}
+
+update_js_packages() {
+  if ! command -v pnpm &> /dev/null || ! command -v node &> /dev/null; then
+    echo "ERROR: 'pnpm' and 'node' are required for Vue 3 / JS dependency updates." >&2
+    exit 1
+  fi
+  echo "==> [JS] Node: $(node -v) | pnpm: $(pnpm -v)"
+
+  if [ "${UPDATE_DRY_RUN}" = "true" ]; then
+    echo "    [dry-run] Checking outdated JS/Vue 3 packages..."
+    pnpm outdated || true
+    return 0
+  fi
+
+  unpin_package_json_ranges
+  echo "==> Upgrading Vue 3 / Node.js packages to latest (held: ${JS_HELD_PACKAGES[*]})..."
+  pnpm up --latest "${JS_HELD_PACKAGES[@]}"
+  pnpm audit --fix || true
+  pnpm install --no-frozen-lockfile
+  echo "==> Running pnpm audit..."
+  pnpm audit || echo "    WARN: pnpm audit reported advisories" >&2
+}
+
+verify_updated_modules() {
+  local modules=()
+  local rel
+  while IFS= read -r rel; do
+    [ -n "${rel}" ] && modules+=("${rel}")
+  done < <(collect_go_modules)
+
+  if [ -d "${ROOT_DIR}/ci/translate" ]; then
+    echo "==> Regenerating src/langs/langs.js from i18n.yaml..."
+    run_in_module "ci/translate" go run . --verify=true -t "${ROOT_DIR}/i18n.yaml" --template "${ROOT_DIR}/src/langs/langs.tpl.js" -o "${ROOT_DIR}/src/langs/langs.js"
+  fi
+  echo "==> Building frontend bundle & Redocly API docs..."
+  pnpm node ci/build.mjs
+  if [ -f "${ROOT_DIR}/docs/openapi.yaml" ]; then
+    pnpm redocly build-docs docs/openapi.yaml -o frontend/api.html
+  fi
+  echo "==> Running ESLint, TypeScript & Vitest..."
+  pnpm exec eslint src --max-warnings 0
+  pnpm exec tsc --noEmit
+  pnpm run test:ui
+
+  for rel in "${modules[@]}"; do
+    echo "==> Verifying Go module vet & unit tests: ${rel}..."
+    run_in_module "${rel}" go vet ./...
+    run_in_module "${rel}" go test ./...
+  done
+}
+
 if [ "${UPDATE_DEPS}" = "true" ]; then
   echo "================================================================="
   echo " ==> RUNNING FULL DEPENDENCY MAINTENANCE (--update-deps)"
   echo "================================================================="
-  bash "${SCRIPT_DIR}/modules_update.sh" --all
+  update_go_modules
+  update_js_packages
+  if [ "${UPDATE_DEPS_ONLY}" = "true" ]; then
+    if [ "${UPDATE_DRY_RUN}" != "true" ]; then
+      verify_updated_modules
+    fi
+    echo "================================================================="
+    echo " SUCCESS: Dependency maintenance completed!"
+    echo "================================================================="
+    exit 0
+  fi
   echo "================================================================="
 fi
 
@@ -723,6 +909,9 @@ if command -v pnpm &> /dev/null; then
   echo "    Building frontend with pnpm (ci/build.mjs)..."
   pnpm install --frozen-lockfile 2> /dev/null || pnpm install
   pnpm node ci/build.mjs || node ci/build.mjs || true
+  if [ -f "${ROOT_DIR}/docs/openapi.yaml" ]; then
+    pnpm redocly build-docs docs/openapi.yaml -o frontend/api.html || true
+  fi
 elif command -v npm &> /dev/null; then
   echo "    Building frontend with npm (ci/build.mjs)..."
   npm install --no-audit --no-fund 2> /dev/null || npm install

@@ -7,7 +7,7 @@ export default [
   js.configs.recommended,
   ...vue.configs["flat/recommended"],
   {
-    ignores: ["src/langs/langs.tpl.js"],
+    ignores: ["src/langs/langs.js", "src/langs/langs.tpl.js"],
   },
   {
     languageOptions: {

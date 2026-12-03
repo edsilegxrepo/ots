@@ -1,17 +1,17 @@
 // Auto-Generated, do not edit!
 
 const switchFormal = (formal, informal) =>
-	window.useFormalLanguage ? formal : informal;
+  window.useFormalLanguage ? formal : informal
 
 export default {
 {{- range $lang, $translation := .Translations }}
 {{- if .FormalTranslations }}
-  "{{ $lang }}": switchFormal(
-    JSON.parse('{{ mustMergeOverwrite (dict) .Translations .FormalTranslations | mustToJson | replace "'" "\\'" }}'),
-    JSON.parse('{{ .Translations | mustToJson | replace "'" "\\'" }}'),
+  '{{ $lang }}': switchFormal(
+    {{ mustMergeOverwrite (dict) .Translations .FormalTranslations | mustToJson }},
+    {{ .Translations | mustToJson }},
   ),
 {{- else }}
-  "{{ $lang }}": JSON.parse('{{ .Translations | mustToJson | replace "'" "\\'" }}'),
+  '{{ $lang }}': {{ .Translations | mustToJson }},
 {{- end }}
 {{- end }}
 }
