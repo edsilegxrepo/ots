@@ -3,6 +3,27 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.2] - 2026-11-30
+
+### Added
+- **Outbound HMAC-SHA256 Audit Webhooks (`pkg/notify/webhook.go`, `pkg/audit/types.go`, `pkg/metrics/metrics.go`, `pkg/auth/middleware.go`):**
+  - Implemented async `WebhookDispatcher` supporting `json`, `slack`, and `teams` payload formats, event-type filtering, bounded retries on `5xx`, disabled HTTP redirects (rejecting `3xx`/`4xx` responses), HTTPS/loopback endpoint validation, and HMAC-SHA256 signing headers (`X-Ots-Event`, `X-Ots-Delivery`, `X-Ots-Signature-256`).
+  - Added `EventNotificationSent` and `EventAdminAction` audit event types, `SanitizeAuditPath` normalization for `/api/admin/*` (`/admin/users/{username}` scrubbing), `/api/notify/email`, and `/api/receipt/status`, `WithAuditObserver` auth-event webhook forwarding, and Prometheus counters (`ots_webhooks_dispatched_total`, `ots_webhooks_dropped_total`, `ots_notifications_sent_total`).
+- **Read Receipts & Strictly Dual-Channel Server SMTP (`pkg/notify/receipts.go`, `pkg/notify/smtp.go`, `api_notify.go`, `api.go`):**
+  - Added HMAC-SHA256 `ReceiptTokenSigner` (rejecting non-positive/expired claims), `NewReceiptStoreForStorage` (`memoryReceiptStore` capped at `100000` records and HA Redis `WATCH` + `TxPipelined` storage isolated under `<REDIS_KEY>.receipt:` / `io.ots.receipt:`), public `GET /api/receipt/status` (supporting `token` or `X-Ots-Receipt-Token`), `?receipt=true` creation wiring, and optional creator email notifications (`emailOnReveal`).
+  - Implemented TLS-enforced (`STARTTLS` / `ImplicitTLS` + `net.Conn` deadlines) `SMTPMailer` and authenticated `POST /api/notify/email` strictly emitting key-free Channel 1 links (`<base>#<secret_id>`), rejecting key/fragment smuggling (`validateChannelOneSecretID`, `ErrInvalidBaseURL`), enforcing `AllowedRecipientDomains`, per-user email rate limits, CR/LF header sanitization, and HTML-escaped Go templates.
+- **RBAC-Gated Admin Ops Console, REST API & CLI Parity (`api_admin.go`, `pkg/storage/storage.go`, `pkg/auth/rbac.go`, `cmd/ots-cli/cmd_admin.go`, `src/components/admin.vue`):**
+  - Added fail-closed `RBACEvaluator.IsAdmin` (`policy.adminGroups` or `featurePolicies["admin"]`), `storage.HashPurger.PurgeByHash` (constant-time `MatchesIDHash`) across `memory`, `sqlite`, `badger`, and cluster `ForEachMaster` mutex-guarded `redis`, and protected `/api/admin/{stats,users,users/{username},audit,purge}` endpoints.
+  - Added `ots-cli admin {stats,audit,purge,users list,users upsert,users delete}` supporting `--follow` bounded FIFO deduplication (`auditFollowCache`), `signal.NotifyContext` clean signal cancellation, `--timeout`/`OTS_INSTANCE`, and mapped CLI exit codes; built the Vue 3 `/admin` Ops Console (`Stats`, `Users`, `Audit Log`, `Emergency Purge`), `/api/settings` capability flags, Read Receipt toggle in `src/components/create.vue`, and Dual-Channel SMTP / receipt status UI in `src/components/display-url.vue`.
+
+### Changed
+- **Lifecycle, Security & Contract Hardening (`main.go`, `pkg/audit/logger.go`, `pkg/auth/`, `api_admin.go`, `api_notify.go`):**
+  - Added `audit.EnsureEventDefaults` so webhooks share deterministic `EventID`s only after successful audit emission, ordered `api.Close()` before `auditLog.Close()`, enabled global `Referrer-Policy: no-referrer`, included `isAdmin` in `POST /api/auth/login` responses, authorized `IsAdmin` accounts in `RBACEvaluator.IsAuthorized`, restricted cookie-provider resolution (`local`), hardened trusted-proxy origin derivation (`IsHTTPSRequest`), and added `checkAuditReady` + input validation across admin user mutations and `/api/admin/purge`.
+- **Documentation & Full Verification (`docs/`, `admin_notify_e2e_test.go`, `pkg/notify/notify_test.go`, `cmd/ots-cli/admin_cmd_test.go`, `tests/ui/`):**
+  - Synchronized [docs/REVIEW.md](docs/REVIEW.md), [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md), [docs/AUTH.md](docs/AUTH.md), [docs/AUDIT.md](docs/AUDIT.md), and [docs/openapi.yaml](docs/openapi.yaml) and regenerated `frontend/app.js`, `frontend/app.css`, and `frontend/api.html`; verified Redocly OpenAPI lint (`0 errors`), `eslint src --max-warnings 0`, `npx tsc --noEmit`, Vitest (`25 passed`), sequential `golangci-lint` (`0 issues` across all 6 Go modules), `go test -race -tags=e2e -count=1 ./...` across all Go test suites, and Playwright Chromium E2E (`7 passed`).
+
+---
+
 ## [v1.60.1] - 2026-11-29
 
 ### Added

@@ -127,7 +127,95 @@
               </div>
             </div>
           </div>
+
+          <!-- Optional Authenticated Server-Side Dual-Channel Email (Channel 1 Short Link ONLY) -->
+          <div
+            v-if="authState.authenticated && authState.smtpNotificationsEnabled"
+            class="mt-3 pt-2 border-top"
+          >
+            <form
+              class="row g-2 align-items-center"
+              @submit.prevent="sendDualChannelServerEmail"
+            >
+              <div class="col-sm">
+                <input
+                  id="otsDualChannelEmailInput"
+                  v-model.trim="dualChannelRecipientEmail"
+                  class="form-control form-control-sm"
+                  type="email"
+                  placeholder="Recipient email (Channel 1 Short Link only — key is never sent)"
+                  required
+                >
+              </div>
+              <div class="col-sm-auto">
+                <button
+                  id="otsSendDualChannelEmailBtn"
+                  type="submit"
+                  class="btn btn-outline-primary btn-sm"
+                  :disabled="emailSending"
+                >
+                  <i class="fas fa-paper-plane me-1" />
+                  {{ emailSending ? 'Sending...' : 'Email Channel-1 Link' }}
+                </button>
+              </div>
+            </form>
+            <div
+              v-if="emailFeedback"
+              :class="['small mt-1', emailError ? 'text-danger' : 'text-success']"
+            >
+              {{ emailFeedback }}
+            </div>
+          </div>
         </div>
+      </div>
+
+      <!-- Optional Read Receipt Status Tracker -->
+      <div
+        v-if="receiptToken"
+        class="alert alert-light border py-2 px-3 mt-2 mb-0 d-flex flex-wrap justify-content-between align-items-center gap-2 small"
+      >
+        <div>
+          <strong>Read Receipt Status:</strong>
+          <span
+            :class="[
+              'badge ms-1 text-uppercase',
+              receiptStatus === 'revealed'
+                ? 'bg-success'
+                : receiptStatus === 'burned'
+                  ? 'bg-danger'
+                  : 'bg-secondary-subtle text-secondary-emphasis',
+            ]"
+          >
+            {{ receiptStatus || 'unread' }}
+          </span>
+          <span
+            v-if="receiptAccessedAt"
+            class="ms-2 text-secondary"
+          >
+            Revealed: {{ receiptAccessedAt }}
+          </span>
+          <span
+            v-if="receiptBurnedAt"
+            class="ms-2 text-danger"
+          >
+            Burned: {{ receiptBurnedAt }}
+          </span>
+          <span
+            v-if="receiptError"
+            class="ms-2 text-danger"
+          >
+            {{ receiptError }}
+          </span>
+        </div>
+        <button
+          id="otsRefreshReceiptStatusBtn"
+          type="button"
+          class="btn btn-outline-secondary btn-sm py-0 px-2"
+          :disabled="receiptLoading"
+          @click="refreshReceiptStatus"
+        >
+          <i class="fas fa-rotate-right me-1" /> {{ receiptLoading ? 'Checking...' : 'Check Status' }}
+        </button>
       </div>
 
       <!-- Burn Confirmation Modal Popup (Sender) -->
@@ -173,12 +261,17 @@ import appBurnModal from './burn-modal.vue'
 import appClipboardButton from './clipboard-button.vue'
 import appMessageModalButton from './message-modal.vue'
 import appQrButton from './qr-button.vue'
+import { authState } from '../auth'
 import { defineComponent } from 'vue'
 
 export default defineComponent({
   components: { appBurnModal, appBurnedDisplay, appClipboardButton, appMessageModalButton, appQrButton },
 
   computed: {
+    authState() {
+      return authState
+    },
+
     burnTime(): string {
       if (!this.expiresAt) {
         return ''
@@ -219,6 +312,15 @@ export default defineComponent({
       burned: false,
       countdownText: '',
       deliveryTab: 'single',
+      dualChannelRecipientEmail: '',
+      emailError: false,
+      emailFeedback: '',
+      emailSending: false,
+      receiptAccessedAt: '',
+      receiptBurnedAt: '',
+      receiptError: '',
+      receiptLoading: false,
+      receiptStatus: '',
       showBurnModal: false,
       timerId: null as number | null,
     }
@@ -249,8 +351,81 @@ export default defineComponent({
         })
     },
 
+    async refreshReceiptStatus(): Promise<void> {
+      if (!this.receiptToken || this.receiptLoading) {
+        return
+      }
+      this.receiptLoading = true
+      this.receiptError = ''
+      try {
+        const resp = await fetch(`/api/receipt/status?token=${encodeURIComponent(this.receiptToken)}`, {
+          credentials: 'same-origin',
+        })
+        const data = await resp
+          .json()
+          .catch(() => ({}))
+        if (!resp.ok) {
+          this.receiptError = data.error || 'Unable to retrieve receipt status'
+          return
+        }
+        if (data.status) {
+          this.receiptStatus = data.status
+        }
+        if (data.accessed_at) {
+          this.receiptAccessedAt = new Date(data.accessed_at).toLocaleString()
+        }
+        if (data.burned_at) {
+          this.receiptBurnedAt = new Date(data.burned_at).toLocaleString()
+        }
+      } catch {
+        this.receiptError = 'Network error checking receipt status'
+      } finally {
+        this.receiptLoading = false
+      }
+    },
+
     selectURL(): void {
       (this.$refs.secretUrl as HTMLInputElement | undefined)?.select()
+    },
+
+    async sendDualChannelServerEmail(): Promise<void> {
+      if (!this.dualChannelRecipientEmail || this.emailSending) {
+        return
+      }
+      this.emailSending = true
+      this.emailFeedback = ''
+      this.emailError = false
+      try {
+        // Explicitly send ONLY secret_id & recipient_email (Channel 1 Short Link; zero decryption key).
+        const resp = await fetch('/api/notify/email', {
+          body: JSON.stringify({
+            expires_at: this.expiresAt ? this.expiresAt.toISOString() : undefined,
+            recipient_email: this.dualChannelRecipientEmail,
+            secret_id: this.secretId,
+          }),
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        })
+        const data = await resp
+          .json()
+          .catch(() => ({}))
+        if (!resp.ok) {
+          this.emailError = true
+          this.emailFeedback =
+            resp.status === 502
+              ? 'SMTP relay rejected or failed to deliver the notification email'
+              : data.error || 'Failed to dispatch Channel-1 notification email'
+          return
+        }
+        this.emailFeedback = 'Channel-1 short link emailed (decryption key excluded).'
+        this.dualChannelRecipientEmail = ''
+      } catch {
+        this.emailError = true
+        this.emailFeedback = 'Network error dispatching notification email'
+      } finally {
+        this.emailSending = false
+      }
     },
 
     updateCountdown(): void {
@@ -293,6 +468,12 @@ export default defineComponent({
       default: null,
       required: false,
       type: Date,
+    },
+
+    receiptToken: {
+      default: '',
+      required: false,
+      type: String,
     },
 
     secretId: {

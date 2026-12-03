@@ -16,9 +16,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/edsilegxrepo/ots/pkg/client"
 	"github.com/edsilegxrepo/ots/pkg/storage"
@@ -83,7 +86,10 @@ func isFileIOError(err error) bool {
 }
 
 func main() {
-	if err := rootCmd.Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := rootCmd.ExecuteContext(ctx)
+	stop()
+	if err != nil {
 		os.Exit(mapExitCode(err))
 	}
 }

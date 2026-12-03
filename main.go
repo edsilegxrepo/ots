@@ -358,11 +358,10 @@ func startAndServe(logger *slog.Logger) int {
 		}
 	}()
 
-	api := NewAPIWithLogger(store, collector, log)
-	defer func() { _ = api.Close() }()
-
+	var auditLog *audit.Logger
 	if cfg.AuditLogPath != "" {
-		auditLog, auditErr := audit.New(audit.Config{
+		var auditErr error
+		auditLog, auditErr = audit.New(audit.Config{
 			LogPath:    cfg.AuditLogPath,
 			BufferSize: cfg.AuditLogBufferSize,
 			FailClosed: cfg.AuditFailClosed,
@@ -373,7 +372,6 @@ func startAndServe(logger *slog.Logger) int {
 			log.Error("initializing NDJSON audit log", "path", cfg.AuditLogPath, "error", auditErr)
 			return ExitFileIOError
 		}
-		api.SetAuditLogger(auditLog)
 		defer func() {
 			if closeErr := auditLog.Close(); closeErr != nil {
 				log.Error("closing audit log cleanly", "error", closeErr)
@@ -384,6 +382,13 @@ func startAndServe(logger *slog.Logger) int {
 			"buffer_size", auditLog.BufferSize(),
 			"fail_closed", cfg.AuditFailClosed,
 		)
+	}
+
+	api := NewAPIWithLogger(store, collector, log)
+	defer func() { _ = api.Close() }()
+	if auditLog != nil {
+		api.SetAuditLogPath(cfg.AuditLogPath)
+		api.SetAuditLogger(auditLog)
 	}
 
 	hdl, exitCode, err := setupHTTPHandler(api)
@@ -568,6 +573,7 @@ func (s *Server) configureAPIAuth(authMW *auth.AuthMiddleware, iamCfg auth.IAMCo
 	if s.api.audit != nil {
 		authMW.WithAuditLogger(s.api.audit, getClientIP)
 	}
+	authMW.WithAuditObserver(s.api.publishWebhookEvent)
 	userRateLimit := iamCfg.Policy.UserRateLimit
 	if s.cfg.UserRateLimit > 0 {
 		userRateLimit = s.cfg.UserRateLimit
@@ -678,7 +684,7 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer-when-downgrade")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if s.cfg.EnableTLS {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
@@ -705,6 +711,13 @@ func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
 	}
 	authMW.WithClientIPResolver(getClientIP)
 	authMW.WithCookieSecurity(s.cfg.EnableTLS, isTrustedProxyRequest)
+	if s.api != nil {
+		s.api.SetAdminUserDirectory(localAuth)
+		if notifyErr := s.api.ConfigureNotifications(iamCfg.Notifications); notifyErr != nil {
+			_ = authMW.Close()
+			return nil, ExitConfigError, fmt.Errorf("configuring IAM notifications: %w", notifyErr)
+		}
+	}
 	s.configureAPIAuth(authMW, iamCfg)
 	ensureLogger(s.logger).Info("IAM Authentication middleware enabled",
 		"iam_config", s.cfg.IAMConfigFile,

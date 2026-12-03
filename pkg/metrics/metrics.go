@@ -17,6 +17,9 @@ const (
 	metricsSecretsReadErrors  = "secrets_read_errors"
 	metricsSecretsStored      = "secrets_stored"
 	metricAuditEventsDropped  = "audit_events_dropped_total"
+	metricWebhooksDispatched  = "webhooks_dispatched_total"
+	metricWebhooksDropped     = "webhooks_dropped_total"
+	metricNotificationsSent   = "notifications_sent_total"
 
 	labelReason = "reason"
 
@@ -35,6 +38,9 @@ type (
 		secretsReadErrors   *prometheus.CounterVec
 		secretsStored       prometheus.Gauge
 		auditEventsDropped  prometheus.Counter
+		webhooksDispatched  prometheus.Counter
+		webhooksDropped     prometheus.Counter
+		notificationsSent   prometheus.Counter
 	}
 )
 
@@ -93,6 +99,24 @@ func NewWithRegistry(reg *prometheus.Registry) *Collector {
 			Name:      metricAuditEventsDropped,
 			Help:      "number of audit events dropped due to full async queue or write errors",
 		}),
+
+		webhooksDispatched: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      metricWebhooksDispatched,
+			Help:      "number of outbound event webhook deliveries attempted",
+		}),
+
+		webhooksDropped: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      metricWebhooksDropped,
+			Help:      "number of outbound webhook events dropped or permanently failed",
+		}),
+
+		notificationsSent: factory.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      metricNotificationsSent,
+			Help:      "number of server-side Dual-Channel email notifications and read receipts sent",
+		}),
 	}
 }
 
@@ -100,6 +124,13 @@ func NewWithRegistry(reg *prometheus.Registry) *Collector {
 func (c *Collector) CountAuditEventDropped() {
 	if c != nil && c.auditEventsDropped != nil {
 		c.auditEventsDropped.Inc()
+	}
+}
+
+// CountNotificationSent records a successful server-side notification dispatch.
+func (c *Collector) CountNotificationSent() {
+	if c != nil && c.notificationsSent != nil {
+		c.notificationsSent.Inc()
 	}
 }
 
@@ -121,6 +152,20 @@ func (c *Collector) CountSecretRead() { c.secretsRead.Inc() }
 // static string describing the error.
 func (c *Collector) CountSecretReadError(reason string) {
 	c.secretsReadErrors.WithLabelValues(reason).Inc()
+}
+
+// CountWebhookDispatched increments the outbound webhook delivery attempt counter.
+func (c *Collector) CountWebhookDispatched() {
+	if c != nil && c.webhooksDispatched != nil {
+		c.webhooksDispatched.Inc()
+	}
+}
+
+// CountWebhookDropped increments the dropped or permanently failed webhook counter.
+func (c *Collector) CountWebhookDropped() {
+	if c != nil && c.webhooksDropped != nil {
+		c.webhooksDropped.Inc()
+	}
 }
 
 // Handler returns the Prometheus HTTP handler bound to this Collector's isolated registry.

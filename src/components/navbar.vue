@@ -53,6 +53,19 @@
               <i class="fas fa-plus" /> {{ $t('btn-new-secret') }}
             </a>
           </li>
+          <li
+            v-if="authState.checked && authState.authenticated && authState.isAdmin"
+            class="nav-item"
+          >
+            <a
+              id="otsAdminNavLink"
+              class="nav-link"
+              href="#"
+              @click.prevent="closeNav(); $emit('navigate', '/admin')"
+            >
+              <i class="fas fa-screwdriver-wrench" /> Admin
+            </a>
+          </li>
         </ul>
         <select
           v-if="availableLocales.length > 1"

@@ -25,6 +25,10 @@ const (
 	EventAuthFailure = "auth_failure"
 	// EventAuthzDenied is emitted when an authenticated user lacks required RBAC permissions (HTTP 403).
 	EventAuthzDenied = "authz_denied"
+	// EventNotificationSent is emitted when a server-side Dual-Channel notification or read receipt is dispatched.
+	EventNotificationSent = "notification_sent"
+	// EventAdminAction is emitted when a privileged administrator executes an /api/admin operation.
+	EventAdminAction = "admin_action"
 
 	secretIDPrefixLen = 4
 )
@@ -127,8 +131,14 @@ func SanitizeAuditPath(reqPath string) string {
 		return "/api/get/{id}"
 	case strings.HasPrefix(clean, "/api/burn/"), strings.HasPrefix(clean, "/burn/"):
 		return "/api/burn/{id}"
+	case strings.HasPrefix(clean, "/api/admin/users/"):
+		return "/api/admin/users/{username}"
+	case strings.HasPrefix(clean, "/admin/users/"):
+		return "/api/admin/users/{username}"
 	case clean == "/create", clean == "/create/raw", clean == "/isWritable", clean == "/settings", clean == "/healthz",
-		clean == "/auth/login", clean == "/auth/logout", clean == "/auth/me", clean == "/auth/oidc/login", clean == "/auth/oidc/callback":
+		clean == "/auth/login", clean == "/auth/logout", clean == "/auth/me", clean == "/auth/oidc/login", clean == "/auth/oidc/callback",
+		clean == "/notify/email", clean == "/receipt/status",
+		clean == "/admin/stats", clean == "/admin/users", clean == "/admin/audit", clean == "/admin/purge":
 		return "/api" + clean
 	default:
 		return clean

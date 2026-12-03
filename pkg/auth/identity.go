@@ -42,9 +42,50 @@ type FeaturePolicy struct {
 type IAMPolicy struct {
 	DefaultPolicy         string                   `yaml:"defaultPolicy" json:"defaultPolicy"` // "deny" or "allow"
 	AllowedGroups         []string                 `yaml:"allowedGroups" json:"allowedGroups"`
+	AdminGroups           []string                 `yaml:"adminGroups,omitempty" json:"adminGroups,omitempty"`
 	FeaturePolicies       map[string]FeaturePolicy `yaml:"featurePolicies,omitempty" json:"featurePolicies,omitempty"`
 	UserRateLimit         int                      `yaml:"userRateLimit,omitempty" json:"userRateLimit,omitempty"`
 	UserRateWindowSeconds int                      `yaml:"userRateWindowSeconds,omitempty" json:"userRateWindowSeconds,omitempty"`
+}
+
+// WebhookConfig defines an outbound event webhook subscription driven by sanitized OTS audit events.
+type WebhookConfig struct {
+	Name              string   `yaml:"name,omitempty" json:"name,omitempty"`
+	URL               string   `yaml:"url" json:"url"`
+	Secret            string   `yaml:"secret,omitempty" json:"secret,omitempty"` //#nosec:G117 // HMAC signing secret
+	Events            []string `yaml:"events,omitempty" json:"events,omitempty"`
+	Format            string   `yaml:"format,omitempty" json:"format,omitempty"` // "json" (default), "slack", "teams"
+	AllowInsecureHTTP bool     `yaml:"allowInsecureHTTP,omitempty" json:"allowInsecureHTTP,omitempty"`
+}
+
+// SMTPConfig configures server-side Dual-Channel (#secret_id only) notification and Read Receipt emails.
+type SMTPConfig struct {
+	Enabled                 bool     `yaml:"enabled" json:"enabled"`
+	Host                    string   `yaml:"host" json:"host"`
+	Port                    int      `yaml:"port" json:"port"`
+	Username                string   `yaml:"username,omitempty" json:"username,omitempty"`
+	Password                string   `yaml:"password,omitempty" json:"password,omitempty"` //#nosec:G117 // SMTP credential
+	From                    string   `yaml:"from" json:"from"`
+	ExternalBaseURL         string   `yaml:"externalBaseUrl,omitempty" json:"externalBaseUrl,omitempty"`
+	AllowedRecipientDomains []string `yaml:"allowedRecipientDomains,omitempty" json:"allowedRecipientDomains,omitempty"`
+	UserEmailRateLimit      int      `yaml:"userEmailRateLimit,omitempty" json:"userEmailRateLimit,omitempty"`
+	UserEmailWindowSeconds  int      `yaml:"userEmailWindowSeconds,omitempty" json:"userEmailWindowSeconds,omitempty"`
+	ImplicitTLS             bool     `yaml:"implicitTls,omitempty" json:"implicitTls,omitempty"`
+	AllowInsecureTLS        bool     `yaml:"allowInsecureTls,omitempty" json:"allowInsecureTls,omitempty"`
+}
+
+// ReadReceiptConfig configures signed status tracking and reveal notifications.
+type ReadReceiptConfig struct {
+	Enabled       bool   `yaml:"enabled" json:"enabled"`
+	SigningSecret string `yaml:"signingSecret,omitempty" json:"signingSecret,omitempty"` //#nosec:G117 // HMAC signing secret
+	EmailOnReveal bool   `yaml:"emailOnReveal,omitempty" json:"emailOnReveal,omitempty"`
+}
+
+// NotificationsConfig holds Phase 9C webhook, SMTP Dual-Channel email, and Read Receipt settings in iam.yaml.
+type NotificationsConfig struct {
+	Webhooks     []WebhookConfig   `yaml:"webhooks,omitempty" json:"webhooks,omitempty"`
+	SMTP         SMTPConfig        `yaml:"smtp,omitempty" json:"smtp,omitzero"`
+	ReadReceipts ReadReceiptConfig `yaml:"readReceipts,omitempty" json:"readReceipts,omitzero"`
 }
 
 // ForwardAuthConfig holds settings for the ForwardAuth HTTP header connector.
@@ -86,12 +127,13 @@ type IAMConnectors struct {
 
 // IAMConfig represents the root configuration structure for iam.yaml.
 type IAMConfig struct {
-	Enabled            bool          `yaml:"enabled" json:"enabled"`
-	ProtectedEndpoints []string      `yaml:"protectedEndpoints" json:"protectedEndpoints"`
-	UsersFilePath      string        `yaml:"usersFilePath" json:"usersFilePath"`
-	Connector          string        `yaml:"connector" json:"connector"` // "forwardauth", "local", "oidc"
-	Policy             IAMPolicy     `yaml:"policy" json:"policy"`
-	Connectors         IAMConnectors `yaml:"connectors" json:"connectors"`
+	Enabled            bool                `yaml:"enabled" json:"enabled"`
+	ProtectedEndpoints []string            `yaml:"protectedEndpoints" json:"protectedEndpoints"`
+	UsersFilePath      string              `yaml:"usersFilePath" json:"usersFilePath"`
+	Connector          string              `yaml:"connector" json:"connector"` // "forwardauth", "local", "oidc"
+	Policy             IAMPolicy           `yaml:"policy" json:"policy"`
+	Connectors         IAMConnectors       `yaml:"connectors" json:"connectors"`
+	Notifications      NotificationsConfig `yaml:"notifications,omitempty" json:"notifications,omitzero"`
 }
 
 // IAMConfigFileWrapper handles unmarshaling files wrapped under the top-level 'iam:' YAML key.

@@ -36,6 +36,7 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
+	"github.com/edsilegxrepo/ots/pkg/notify"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
@@ -48,6 +49,7 @@ const (
 	errorReasonStorageError   = "storage_error"
 
 	defaultMaxSecretBytes int64   = 64 * 1024 * 1024
+	defaultEmailRateLimit         = 10
 	envelopeOverheadBytes int64   = 1 << 20 // 1 MiB for JSON/form keys & framing
 	maxExpirySeconds              = int64(1<<63-1) / int64(time.Second)
 	microsPerMillis       float64 = 1000.0
@@ -55,16 +57,27 @@ const (
 
 // APIServer encapsulates storage backends, rate limiting engines, atomic storage tracking, and Prometheus metrics.
 type APIServer struct {
-	audit           *audit.Logger
-	authMW          *auth.AuthMiddleware
-	byteSyncMu      sync.RWMutex
-	collector       *metrics.Collector
-	logger          *slog.Logger
-	rateMu          sync.RWMutex
-	rateLimiter     *ipRateLimiter
-	userRateLimiter *ipRateLimiter
-	store           storage.Storage
-	storageBytes    atomic.Int64
+	adminUsers         *auth.LocalAuthenticator
+	audit              *audit.Logger
+	auditLogPath       string
+	authMW             *auth.AuthMiddleware
+	bgWG               sync.WaitGroup
+	byteSyncMu         sync.RWMutex
+	collector          *metrics.Collector
+	emailLimiter       *ipRateLimiter
+	logger             *slog.Logger
+	notifyMu           sync.RWMutex
+	rateMu             sync.RWMutex
+	rateLimiter        *ipRateLimiter
+	receiptEmailReveal bool
+	receiptSigner      *notify.ReceiptTokenSigner
+	receiptStore       notify.ReceiptStore
+	smtpMailer         *notify.SMTPMailer
+	startedAt          time.Time
+	store              storage.Storage
+	storageBytes       atomic.Int64
+	userRateLimiter    *ipRateLimiter
+	webhooks           *notify.WebhookDispatcher
 }
 
 // apiResponse standardizes JSON responses returned by the API.
@@ -72,6 +85,7 @@ type apiResponse struct {
 	Success        bool       `json:"success"`
 	Error          string     `json:"error,omitempty"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	ReceiptToken   string     `json:"receipt_token,omitempty"`
 	ReadsRemaining int        `json:"reads_remaining,omitempty"`
 	Secret         string     `json:"secret,omitempty"` //#nosec:G117 // This application works with secrets
 	SecretEncoding string     `json:"secret_encoding,omitempty"`
@@ -80,14 +94,17 @@ type apiResponse struct {
 
 // apiRequest models incoming JSON secret submission payloads.
 type apiRequest struct {
-	Reads  int    `json:"reads,omitempty"`
-	Secret string `json:"secret"` //#nosec:G117 // This application works with secrets
+	Reads   int    `json:"reads,omitempty"`
+	Receipt bool   `json:"receipt,omitempty"`
+	Secret  string `json:"secret"` //#nosec:G117 // This application works with secrets
 }
 
 type settingsResponse struct {
 	customization.Customize
-	AuthRequired bool   `json:"authRequired"`
-	AuthProvider string `json:"authProvider,omitempty"`
+	AuthRequired             bool   `json:"authRequired"`
+	AuthProvider             string `json:"authProvider,omitempty"`
+	SMTPNotificationsEnabled bool   `json:"smtpNotificationsEnabled,omitempty"`
+	ReceiptsEnabled          bool   `json:"receiptsEnabled,omitempty"`
 }
 
 // errStorageLimitReached is returned internally when instance storage quota is exceeded.
@@ -104,14 +121,16 @@ func NewAPIWithLogger(s storage.Storage, c *metrics.Collector, logger *slog.Logg
 		collector:   c,
 		logger:      ensureLogger(logger),
 		rateLimiter: newIPRateLimiter(cust.RateLimitCreate, time.Minute),
+		startedAt:   time.Now().UTC(),
 		store:       s,
 	}
 	a.reconcileStorageBytes()
 	return a
 }
 
-// Close releases background API server resources such as rate limiter and auth session cleanup tickers.
+// Close releases background API server resources such as rate limiter, notification dispatchers, and auth session cleanup tickers.
 func (a *APIServer) Close() error {
+	a.bgWG.Wait()
 	if a.rateLimiter != nil {
 		a.rateLimiter.Close()
 	}
@@ -120,9 +139,118 @@ func (a *APIServer) Close() error {
 		a.userRateLimiter.Close()
 		a.userRateLimiter = nil
 	}
+	if a.emailLimiter != nil {
+		a.emailLimiter.Close()
+		a.emailLimiter = nil
+	}
 	a.rateMu.Unlock()
+
+	a.notifyMu.Lock()
+	webhooks := a.webhooks
+	receiptStore := a.receiptStore
+	a.webhooks = nil
+	a.receiptStore = nil
+	a.smtpMailer = nil
+	a.receiptSigner = nil
+	a.notifyMu.Unlock()
+
+	if webhooks != nil {
+		_ = webhooks.Close()
+	}
+	if receiptStore != nil {
+		_ = receiptStore.Close()
+	}
 	if a.authMW != nil {
 		return a.authMW.Close() //nolint:wrapcheck // Already wrapped by AuthMiddleware.Close
+	}
+	return nil
+}
+
+// ConfigureNotifications initializes Phase 9C webhooks, TLS-enforced Dual-Channel SMTP, and Read Receipt tracking.
+func (a *APIServer) ConfigureNotifications(cfg auth.NotificationsConfig) error {
+	epConfigs := make([]notify.WebhookEndpoint, 0, len(cfg.Webhooks))
+	for _, w := range cfg.Webhooks {
+		epConfigs = append(epConfigs, notify.WebhookEndpoint{
+			Name:              w.Name,
+			URL:               w.URL,
+			Secret:            w.Secret,
+			Events:            w.Events,
+			Format:            w.Format,
+			AllowInsecureHTTP: w.AllowInsecureHTTP,
+		})
+	}
+	dispatcher, err := notify.NewWebhookDispatcher(epConfigs, notify.WebhookOptions{
+		Logger:       a.logger,
+		OnDispatched: a.collector.CountWebhookDispatched,
+		OnDropped:    a.collector.CountWebhookDropped,
+	})
+	if err != nil {
+		return fmt.Errorf("configuring webhooks: %w", err)
+	}
+
+	mailer, err := notify.NewSMTPMailer(notify.SMTPConfig{
+		Enabled:                 cfg.SMTP.Enabled,
+		Host:                    cfg.SMTP.Host,
+		Port:                    cfg.SMTP.Port,
+		Username:                cfg.SMTP.Username,
+		Password:                cfg.SMTP.Password,
+		From:                    cfg.SMTP.From,
+		ExternalBaseURL:         cfg.SMTP.ExternalBaseURL,
+		AllowedRecipientDomains: cfg.SMTP.AllowedRecipientDomains,
+		ImplicitTLS:             cfg.SMTP.ImplicitTLS,
+		AllowInsecureTLS:        cfg.SMTP.AllowInsecureTLS,
+	})
+	if err != nil {
+		if dispatcher != nil {
+			_ = dispatcher.Close()
+		}
+		return fmt.Errorf("configuring SMTP mailer: %w", err)
+	}
+
+	receiptStore, receiptSigner, err := a.initReceiptSubsystem(cfg.ReadReceipts)
+	if err != nil {
+		if dispatcher != nil {
+			_ = dispatcher.Close()
+		}
+		return err
+	}
+
+	emailLimit := cfg.SMTP.UserEmailRateLimit
+	if emailLimit <= 0 && mailer != nil {
+		emailLimit = defaultEmailRateLimit
+	}
+	emailWindow := time.Hour
+	if cfg.SMTP.UserEmailWindowSeconds > 0 {
+		emailWindow = time.Duration(cfg.SMTP.UserEmailWindowSeconds) * time.Second
+	}
+	var nextEmailLimiter *ipRateLimiter
+	if emailLimit > 0 {
+		nextEmailLimiter = newIPRateLimiter(emailLimit, emailWindow)
+	}
+
+	a.rateMu.Lock()
+	prevEmailLimiter := a.emailLimiter
+	a.emailLimiter = nextEmailLimiter
+	a.rateMu.Unlock()
+	if prevEmailLimiter != nil {
+		prevEmailLimiter.Close()
+	}
+
+	a.notifyMu.Lock()
+	prevWebhooks := a.webhooks
+	prevReceipts := a.receiptStore
+	a.webhooks = dispatcher
+	a.smtpMailer = mailer
+	a.receiptStore = receiptStore
+	a.receiptSigner = receiptSigner
+	a.receiptEmailReveal = cfg.ReadReceipts.EmailOnReveal
+	a.notifyMu.Unlock()
+
+	if prevWebhooks != nil {
+		_ = prevWebhooks.Close()
+	}
+	if prevReceipts != nil {
+		_ = prevReceipts.Close()
 	}
 	return nil
 }
@@ -152,7 +280,7 @@ func (a *APIServer) MountAPI(r *http.ServeMux) {
 	r.Handle("/api/", http.StripPrefix("/api", sub))
 }
 
-// Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /auth/*, /settings, /isWritable, /healthz) to r.
+// Register attaches API endpoints (/create, /create/raw, /get/{id}, /burn/{id}, /auth/*, /notify/email, /receipt/status, /admin/*, /settings, /isWritable, /healthz) to r.
 func (a *APIServer) Register(r *http.ServeMux) {
 	r.HandleFunc("/create", a.handleCreate)
 	r.HandleFunc("POST /create/raw", a.handleCreateRaw)
@@ -163,9 +291,27 @@ func (a *APIServer) Register(r *http.ServeMux) {
 	r.HandleFunc("POST /auth/logout", a.handleAuthLogout)
 	r.HandleFunc("GET /auth/oidc/login", a.handleAuthOIDCLogin)
 	r.HandleFunc("GET /auth/oidc/callback", a.handleAuthOIDCCallback)
+	r.HandleFunc("POST /notify/email", a.handleNotifyEmail)
+	r.HandleFunc("GET /receipt/status", a.handleReceiptStatus)
+	r.HandleFunc("GET /admin/stats", a.handleAdminStats)
+	r.HandleFunc("GET /admin/users", a.handleAdminUsersList)
+	r.HandleFunc("POST /admin/users", a.handleAdminUsersUpsert)
+	r.HandleFunc("DELETE /admin/users/{username}", a.handleAdminUsersDelete)
+	r.HandleFunc("GET /admin/audit", a.handleAdminAudit)
+	r.HandleFunc("POST /admin/purge", a.handleAdminPurge)
 	r.HandleFunc("/isWritable", a.handleIsWritable)
 	r.HandleFunc("GET /settings", a.handleSettings)
 	r.HandleFunc("/healthz", a.handleHealthz)
+}
+
+// SetAdminUserDirectory wires LocalAuthenticator for admin user CRUD operations.
+func (a *APIServer) SetAdminUserDirectory(la *auth.LocalAuthenticator) {
+	a.adminUsers = la
+}
+
+// SetAuditLogPath sets the filesystem path of the NDJSON audit log inspected by GET /api/admin/audit.
+func (a *APIServer) SetAuditLogPath(path string) {
+	a.auditLogPath = strings.TrimSpace(path)
 }
 
 // SetAuditLogger attaches an optional async NDJSON audit logger to the API server.
@@ -214,9 +360,11 @@ func (a *APIServer) completeCreate(res http.ResponseWriter, r *http.Request, id 
 		return
 	}
 
+	receiptToken := a.maybeRegisterReceipt(r, id, requestedReads, expiry, expiresAt)
 	a.collector.CountSecretCreated()
 	a.jsonResponse(res, http.StatusCreated, apiResponse{
 		ExpiresAt:      expiresAt,
+		ReceiptToken:   receiptToken,
 		ReadsRemaining: requestedReads,
 		Success:        true,
 		SecretID:       id,
@@ -245,6 +393,9 @@ func (a *APIServer) decodeCreatePayload(res http.ResponseWriter, r *http.Request
 		if tmp.Reads > 1 {
 			requestedReads = tmp.Reads
 		}
+		if tmp.Receipt {
+			r.Header.Set("X-Ots-Internal-Receipt", "true")
+		}
 		return tmp.Secret, requestedReads, true
 	}
 
@@ -272,11 +423,12 @@ func (a *APIServer) decodeCreatePayload(res http.ResponseWriter, r *http.Request
 	return secret, requestedReads, true
 }
 
-func (a *APIServer) emitSecretAudit(
+func (a *APIServer) emitAuditResourceEvent(
 	res http.ResponseWriter,
 	r *http.Request,
 	evType string,
-	secretID string,
+	secretPrefix string,
+	keyHash string,
 	payloadSize int64,
 	expirySec int64,
 	readsRemaining *int,
@@ -284,7 +436,7 @@ func (a *APIServer) emitSecretAudit(
 	statusCode int,
 	start time.Time,
 ) bool {
-	if a.audit == nil {
+	if a.audit == nil && !a.hasWebhookDispatcher() {
 		return true
 	}
 	actor := audit.Actor{
@@ -306,12 +458,13 @@ func (a *APIServer) emitSecretAudit(
 	if a.store != nil {
 		backend = a.store.Type()
 	}
-	err := a.audit.Emit(audit.Event{
+	ev := audit.Event{
+		Timestamp: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		EventType: evType,
 		Actor:     actor,
 		Resource: audit.Resource{
-			SecretIDPrefix:   audit.PrefixSecretID(secretID),
-			RedisKeyHash:     audit.HashResourceID(secretID),
+			SecretIDPrefix:   secretPrefix,
+			RedisKeyHash:     keyHash,
 			StorageBackend:   backend,
 			PayloadSizeBytes: payloadSize,
 			ExpirySeconds:    expirySec,
@@ -324,12 +477,38 @@ func (a *APIServer) emitSecretAudit(
 			StatusCode: statusCode,
 			DurationMS: float64(time.Since(start).Microseconds()) / microsPerMillis,
 		},
-	})
-	if err != nil && res != nil {
-		a.errorResponse(res, http.StatusServiceUnavailable, err, "audit event emission failed (fail-closed)")
-		return false
 	}
-	return err == nil
+	audit.EnsureEventDefaults(&ev)
+	if a.audit != nil {
+		if err := a.audit.Emit(ev); err != nil {
+			if res != nil {
+				a.errorResponse(res, http.StatusServiceUnavailable, err, "audit event emission failed (fail-closed)")
+			}
+			return false
+		}
+	}
+	a.publishWebhookEvent(ev)
+	return true
+}
+
+func (a *APIServer) emitSecretAudit(
+	res http.ResponseWriter,
+	r *http.Request,
+	evType string,
+	secretID string,
+	payloadSize int64,
+	expirySec int64,
+	readsRemaining *int,
+	accessType string,
+	statusCode int,
+	start time.Time,
+) bool {
+	return a.emitAuditResourceEvent(
+		res, r, evType,
+		audit.PrefixSecretID(secretID), audit.HashResourceID(secretID),
+		payloadSize, expirySec, readsRemaining,
+		accessType, statusCode, start,
+	)
 }
 
 func (a *APIServer) enforceCreateFeaturePolicy(res http.ResponseWriter, r *http.Request, feature string, payloadSize int64, start time.Time) bool {
@@ -483,6 +662,8 @@ func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 		a.releaseStorage(int64(len(payloadBytes)))
 	}
 	a.byteSyncMu.RUnlock()
+
+	a.recordSecretReceiptBurn(r.Context(), audit.HashResourceID(id))
 
 	zero := 0
 	if !a.emitSecretAudit(res, r, audit.EventSecretBurned, id, int64(len(payloadBytes)), 0, &zero, "burn", http.StatusOK, start) {
@@ -656,6 +837,7 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	a.byteSyncMu.RUnlock()
 
 	a.collector.CountSecretRead()
+	a.recordSecretReceiptAccess(r.Context(), audit.HashResourceID(id), readsRemaining)
 	reads := readsRemaining
 	if !a.emitSecretAudit(res, r, audit.EventSecretAccessed, id, int64(len(payloadBytes)), 0, &reads, "read_and_burn", http.StatusOK, start) {
 		return
@@ -690,8 +872,15 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 
 // handleSettings serves instance customization parameters and additive IAM auth metadata to clients.
 func (a *APIServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
+	a.notifyMu.RLock()
+	smtpEnabled := a.smtpMailer != nil
+	receiptsEnabled := a.receiptStore != nil
+	a.notifyMu.RUnlock()
+
 	resp := settingsResponse{
-		Customize: cust,
+		Customize:                cust,
+		SMTPNotificationsEnabled: smtpEnabled,
+		ReceiptsEnabled:          receiptsEnabled,
 	}
 	if a.authMW != nil && a.authMW.Enabled() {
 		resp.AuthRequired = true

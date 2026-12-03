@@ -225,6 +225,34 @@ func (s *Storage) Purge(id string) ([]byte, error) {
 	return content, nil
 }
 
+// PurgeByHash destroys the active BadgerDB secret whose ID SHA-256 hex digest equals idHash.
+func (s *Storage) PurgeByHash(idHash string) ([]byte, error) {
+	if s.db.IsClosed() {
+		return nil, errors.New("badger database is closed")
+	}
+	var matchedID string
+	opts := badgerdb.DefaultIteratorOptions
+	opts.PrefetchValues = false
+	if err := s.db.View(func(txn *badgerdb.Txn) error {
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			candidate := string(it.Item().Key())
+			if storage.MatchesIDHash(candidate, idHash) {
+				matchedID = candidate
+				return nil
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("badger scan hash: %w", err)
+	}
+	if matchedID == "" {
+		return nil, storage.ErrSecretNotFound
+	}
+	return s.Purge(matchedID)
+}
+
 // ReadAndDestroy returns raw binary secret payload, decrements remaining reads, and destroys entry when reads <= 0
 func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
 	var (

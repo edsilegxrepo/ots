@@ -43,6 +43,7 @@ type (
 		logger            *slog.Logger
 		rbac              *RBACEvaluator
 		audit             *audit.Logger
+		auditObserver     func(audit.Event)
 		clientIP          func(*http.Request) string
 		tlsEnabled        bool
 		trustedProxyCheck func(*http.Request) bool
@@ -62,6 +63,7 @@ type (
 		Email    string          `json:"email,omitempty"`
 		Groups   json.RawMessage `json:"groups"`
 		Provider string          `json:"provider"`
+		IsAdmin  bool            `json:"isAdmin"`
 	}
 
 	authResolution struct {
@@ -227,10 +229,12 @@ func (am *AuthMiddleware) HandleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wire := toIdentityJSON(res.identity)
+	isAdmin := am.rbac.IsAdmin(res.identity)
+	wire := toIdentityJSON(res.identity, isAdmin)
 	am.writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"authorized":    am.rbac.IsAuthorized(res.identity),
+		"isAdmin":       isAdmin,
 		"username":      wire.Username,
 		"email":         wire.Email,
 		"groups":        wire.Groups,
@@ -402,6 +406,11 @@ func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 	})
 }
 
+// IsHTTPSRequest reports whether r arrived over TLS or via a trusted HTTPS proxy.
+func (am *AuthMiddleware) IsHTTPSRequest(r *http.Request) bool {
+	return am.isSecureRequest(r)
+}
+
 // RBAC returns the middleware's RBACEvaluator (nil-safe when IAM is unconfigured).
 func (am *AuthMiddleware) RBAC() *RBACEvaluator {
 	if am == nil {
@@ -416,6 +425,12 @@ func (am *AuthMiddleware) WithAuditLogger(l *audit.Logger, clientIPFn func(*http
 	if clientIPFn != nil {
 		am.clientIP = clientIPFn
 	}
+	return am
+}
+
+// WithAuditObserver registers a non-blocking callback invoked whenever an auth/RBAC audit event is generated.
+func (am *AuthMiddleware) WithAuditObserver(fn func(audit.Event)) *AuthMiddleware {
+	am.auditObserver = fn
 	return am
 }
 
@@ -518,6 +533,9 @@ func (am *AuthMiddleware) authenticateSessionCookie(r *http.Request) *UserIdenti
 		}
 		return nil
 	}
+	if !strings.EqualFold(identity.Provider, "local") {
+		return nil
+	}
 	// Re-verify live account status and current RBAC groups on disk so disabled/deleted accounts lose access immediately.
 	resolved, err := am.localAuth.ResolveActiveIdentity(identity.Username)
 	if err != nil {
@@ -579,12 +597,13 @@ func (am *AuthMiddleware) emitAuditRecord(
 	status int,
 	start time.Time,
 ) bool {
-	if am.audit == nil {
+	if am.audit == nil && am.auditObserver == nil {
 		return true
 	}
 	actor.IP = am.resolveClientIP(r)
 	actor.UserAgent = r.UserAgent()
-	err := am.audit.Emit(audit.Event{
+	ev := audit.Event{
+		Timestamp: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		EventType: evType,
 		Actor:     actor,
 		Access: audit.Access{
@@ -594,12 +613,18 @@ func (am *AuthMiddleware) emitAuditRecord(
 			StatusCode: status,
 			DurationMS: float64(time.Since(start).Microseconds()) / auditMicrosPerMillis,
 		},
-	})
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"Audit subsystem unavailable"}`))
-		return false
+	}
+	audit.EnsureEventDefaults(&ev)
+	if am.audit != nil {
+		if err := am.audit.Emit(ev); err != nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"Audit subsystem unavailable"}`))
+			return false
+		}
+	}
+	if am.auditObserver != nil {
+		am.auditObserver(ev)
 	}
 	return true
 }
@@ -762,7 +787,7 @@ func (am *AuthMiddleware) issueLoginSession(w http.ResponseWriter, r *http.Reque
 	am.writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "success",
 		"message": "Authenticated successfully",
-		"user":    toIdentityJSON(identity),
+		"user":    toIdentityJSON(identity, am.rbac.IsAdmin(identity)),
 	})
 }
 
@@ -910,7 +935,7 @@ func isValidRedirectHost(host string) bool {
 	return err == nil && u.User == nil && u.Path == "" && u.Host == host
 }
 
-func toIdentityJSON(ident *UserIdentity) userIdentityJSON {
+func toIdentityJSON(ident *UserIdentity, isAdmin bool) userIdentityJSON {
 	groupsJSON := json.RawMessage("[]")
 	if len(ident.Groups) > 0 {
 		if encoded, err := json.Marshal(ident.Groups); err == nil {
@@ -922,5 +947,6 @@ func toIdentityJSON(ident *UserIdentity) userIdentityJSON {
 		Email:    ident.Email,
 		Groups:   groupsJSON,
 		Provider: ident.Provider,
+		IsAdmin:  isAdmin,
 	}
 }

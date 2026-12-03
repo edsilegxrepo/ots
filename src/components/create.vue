@@ -409,6 +409,22 @@
                   </option>
                 </select>
               </div>
+
+              <div
+                v-if="authState.receiptsEnabled"
+                class="form-check form-switch mb-0"
+              >
+                <input
+                  id="createWatchReceipt"
+                  v-model="watchReceipt"
+                  class="form-check-input"
+                  type="checkbox"
+                >
+                <label
+                  class="form-check-label small fw-semibold"
+                  for="createWatchReceipt"
+                >Read Receipt</label>
+              </div>
             </div>
           </div>
         </div>
@@ -811,6 +827,7 @@ export default defineComponent({
       senderMessageFormat: 'text',
       senderNote: '',
       showMessageModal: false,
+      watchReceipt: false,
       writeAccessError: false,
       writeDeniedStatus: null as number | null,
     }
@@ -847,6 +864,7 @@ export default defineComponent({
             this.canWrite = false
             this.writeDeniedStatus = 401
             authState.authenticated = false
+            authState.isAdmin = false
             authState.user = null
             return
           }
@@ -926,6 +944,9 @@ export default defineComponent({
 							  : this.selectedReads
             params.set('reads', String(cappedReads))
           }
+          if (this.watchReceipt) {
+            params.set('receipt', 'true')
+          }
           const query = params.toString()
           const reqURL = query ? `/api/create/raw?${query}` : '/api/create/raw'
 
@@ -941,6 +962,7 @@ export default defineComponent({
               this.canWrite = false
               this.writeDeniedStatus = 401
               authState.authenticated = false
+              authState.isAdmin = false
               authState.user = null
               if (!this.authState.authRequired || this.authState.authProvider === 'local') {
                 openLoginModal()
@@ -956,6 +978,18 @@ export default defineComponent({
               this.writeDeniedStatus = 403
               return
             }
+            if (resp.status === 413) {
+              this.$emit('error', 'Encrypted secret exceeds the server maximum secret size.')
+              return
+            }
+            if (resp.status === 429) {
+              this.$emit('error', 'Rate limit exceeded. Please wait before creating another secret.')
+              return
+            }
+            if (resp.status === 503) {
+              this.$emit('error', 'Service temporarily unavailable (audit pipeline fail-closed).')
+              return
+            }
             if (resp.status !== 201) {
               // Server says "no"
               this.$emit('error', this.$t('alert-something-went-wrong'))
@@ -967,6 +1001,7 @@ export default defineComponent({
                 path: '/display-secret-url',
                 query: {
                   expiresAt: data.expires_at,
+                  receiptToken: data.receipt_token || '',
                   secretId: data.secret_id,
                   securePassword: this.securePassword,
                 },

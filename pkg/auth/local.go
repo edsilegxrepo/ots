@@ -39,10 +39,12 @@ const (
 	minDecodedHashLen   = 16
 	maxDecodedHashLen   = 1024
 	maxPasswordBytes    = 1024
-	filePermUserOnly    = 0o600
-	fileRetryAttempts   = 5
-	fileRetryBaseDelay  = 10 * time.Millisecond
-	dummyArgon2idHash   = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHR2YWx1ZTEyMw$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" //#nosec:G101 // Constant dummy hash for timing equalization
+	// MaxPasswordBytes defines the maximum accepted plaintext password length for Argon2id hashing.
+	MaxPasswordBytes   = maxPasswordBytes
+	filePermUserOnly   = 0o600
+	fileRetryAttempts  = 5
+	fileRetryBaseDelay = 10 * time.Millisecond
+	dummyArgon2idHash  = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHR2YWx1ZTEyMw$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" //#nosec:G101 // Constant dummy hash for timing equalization
 )
 
 // LocalAuthenticator manages local user accounts stored in users.yaml.

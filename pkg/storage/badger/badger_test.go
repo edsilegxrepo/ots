@@ -7,6 +7,8 @@
 package badger
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -176,4 +178,14 @@ func TestBadgerConcurrencyStress(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Equal(t, int32(1), winners.Load())
+
+	hashID, err := store.Create([]byte("hash-purge-badger"), time.Hour, 1)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte(hashID))
+	var _ storage.HashPurger = store
+	payload, err := store.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("hash-purge-badger"), payload)
+	_, err = store.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }

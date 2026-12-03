@@ -99,6 +99,24 @@ func (s *storageMem) Purge(id string) ([]byte, error) {
 	return entry.Payload, nil
 }
 
+// PurgeByHash destroys the active stored secret whose ID SHA-256 hex digest equals idHash.
+func (s *storageMem) PurgeByHash(idHash string) ([]byte, error) {
+	s.Lock()
+	defer s.Unlock()
+
+	for id, entry := range s.store {
+		if !storage.MatchesIDHash(id, idHash) {
+			continue
+		}
+		delete(s.store, id)
+		if entry.hasExpired() {
+			return nil, storage.ErrSecretNotFound
+		}
+		return entry.Payload, nil
+	}
+	return nil, storage.ErrSecretNotFound
+}
+
 func (s *storageMem) ReadAndDestroy(id string) ([]byte, int, error) {
 	s.Lock()
 	defer s.Unlock()

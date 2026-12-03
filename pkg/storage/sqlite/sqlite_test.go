@@ -7,6 +7,8 @@
 package sqlite
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -190,4 +192,14 @@ func TestSQLiteDiskRestartAndConcurrencyStress(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Equal(t, int32(1), winners.Load())
+
+	hashID, err := s2.Create([]byte("hash-purge-sqlite"), time.Hour, 1)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte(hashID))
+	var _ storage.HashPurger = s2
+	payload, err := s2.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("hash-purge-sqlite"), payload)
+	_, err = s2.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }

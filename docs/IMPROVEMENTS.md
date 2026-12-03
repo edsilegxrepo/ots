@@ -2,7 +2,7 @@
 
 This document outlines the selected GitHub issues and repository improvements planned for implementation in **OTS**.
 
-> **Implementation Status (v1.60.x+):** Phases 1–3 core capabilities (file groups, `robots.txt`, rate limiting, storage cap, dual-channel delivery, `trustedProxies`, exit codes, `--with-authelia`), OIDC/feature-policy/dual-tier rate limits, and **Multi-Node HA (Redis Sentinel & Cluster + Active-Standby RWO SQLite/Badger)** are implemented; **Phase 4 / 9C** (server-side Dual-Channel email/reminders, Read Receipts, Webhooks, `/admin` UI/API) remain pending (`s3://` intentionally omitted).
+> **Implementation Status (v1.60.1+ / Phase 9C):** Phases 1–3 core capabilities, OIDC/feature-policy/dual-tier rate limits, **Multi-Node HA (Redis Sentinel & Cluster + Active-Standby RWO SQLite/Badger)**, and **Phase 9C Enterprise Ops** (HMAC audit webhooks, signed Read Receipts, strictly Dual-Channel `#secret_id`-only SMTP notifications, and RBAC-gated `/admin` Web UI + `/api/admin/*` + `ots-cli admin`) are implemented (`s3://`, LiteFS FUSE, and Badger WAL streaming intentionally omitted).
 
 ---
 

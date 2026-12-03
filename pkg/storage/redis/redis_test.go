@@ -3,7 +3,9 @@ package redis
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -648,6 +650,15 @@ func TestRedisClusterMultiMasterHAAndCount(t *testing.T) {
 			assert.Equal(t, "cluster-payload-0", string(purged))
 			continue
 		}
+		if i == 1 {
+			hp, ok := store.(storage.HashPurger)
+			require.True(t, ok)
+			sum := sha256.Sum256([]byte(id))
+			purgedByHash, hashErr := hp.PurgeByHash(hex.EncodeToString(sum[:]))
+			require.NoError(t, hashErr)
+			assert.Equal(t, "cluster-payload-1", string(purgedByHash))
+			continue
+		}
 		got, rem, readErr := store.ReadAndDestroy(id)
 		require.NoError(t, readErr)
 		assert.Equal(t, fmt.Sprintf("cluster-payload-%d", i), string(got))
@@ -780,4 +791,14 @@ func TestRedisSentinelFailoverHA(t *testing.T) {
 	nAfter, err := store.Count()
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), nAfter)
+
+	idHash, err := store.Create([]byte("sentinel-hash-purge"), time.Minute, 1)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte(idHash))
+	hp := store.(storage.HashPurger)
+	hashPurged, err := hp.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("sentinel-hash-purge"), hashPurged)
+	_, err = hp.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }

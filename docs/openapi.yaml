@@ -46,6 +46,12 @@ paths:
             type: integer
             format: int64
             minimum: 0
+        - name: receipt
+          in: query
+          description: Request an HMAC-signed Read Receipt status token when Read Receipts are enabled.
+          required: false
+          schema:
+            type: boolean
       requestBody:
         required: true
         content:
@@ -125,6 +131,12 @@ paths:
           schema:
             type: integer
             minimum: 1
+        - name: receipt
+          in: query
+          description: Request an HMAC-signed Read Receipt status token (`receipt_token`) when Read Receipts are enabled.
+          required: false
+          schema:
+            type: boolean
       requestBody:
         required: true
         content:
@@ -198,6 +210,11 @@ paths:
       responses:
         '200':
           description: Stored secret contents.
+          headers:
+            X-Reads-Remaining:
+              description: Remaining reads permitted for this secret (`0` after final read).
+              schema:
+                type: integer
           content:
             application/json:
               schema:
@@ -220,6 +237,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '500':
           description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Fail-closed audit logging unavailable.
           content:
             application/json:
               schema:
@@ -312,6 +335,10 @@ paths:
           description: Invalid username or password.
         '429':
           description: Too many failed login attempts (dual IP + account sliding window).
+        '500':
+          description: Internal session creation error.
+        '503':
+          description: Fail-closed audit logging unavailable.
   /auth/me:
     get:
       summary: Retrieve current authenticated user session metadata
@@ -385,6 +412,326 @@ paths:
           description: Session persistence failure during OIDC login completion.
         '503':
           description: OIDC identity provider discovery or token exchange service unavailable.
+  /notify/email:
+    post:
+      summary: Send strictly key-free Channel-1 short link via server SMTP
+      description: >-
+        Requires an authenticated caller (`authRequired` session, Basic Auth, Bearer JWT, or ForwardAuth).
+        Rejects decryption keys (`#` / `|`) and sends only `<base>#<secret_id>` to allowlisted recipient domains.
+      operationId: notifyDualChannelEmail
+      security:
+        - basicAuth: []
+        - bearerAuth: []
+        - cookieAuth: []
+        - forwardAuthHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recipient_email, secret_id]
+              properties:
+                recipient_email:
+                  type: string
+                  format: email
+                secret_id:
+                  type: string
+                expires_at:
+                  type: string
+                  format: date-time
+      responses:
+        '200':
+          description: Channel-1 short link email dispatched.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+        '400':
+          description: Invalid secret ID, disallowed key fragment, or disallowed recipient domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required.
+        '403':
+          description: Authenticated caller lacks required RBAC permissions.
+        '429':
+          description: Per-user email notification rate limit exceeded.
+        '502':
+          description: Upstream SMTP relay connection or STARTTLS delivery failure.
+        '503':
+          description: Server SMTP notifications disabled or fail-closed audit unavailable.
+  /receipt/status:
+    get:
+      summary: Query Read Receipt status using an HMAC-SHA256 signed token
+      operationId: getReceiptStatus
+      parameters:
+        - name: token
+          in: query
+          required: false
+          description: HMAC-SHA256 receipt lookup token (may alternatively be sent via X-Ots-Receipt-Token header).
+          schema:
+            type: string
+        - name: X-Ots-Receipt-Token
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Current secret lifecycle status (`unread`, `revealed`, or `burned`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReceiptStatus'
+        '401':
+          description: Invalid or expired receipt token.
+        '404':
+          description: Receipt record not found or read receipts disabled.
+        '500':
+          description: Internal receipt storage error.
+  /admin/stats:
+    get:
+      summary: Retrieve live instance telemetry and capacity metrics (Admin RBAC required)
+      operationId: adminStats
+      responses:
+        '200':
+          description: Live server metrics, storage health, and feature flags.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: string
+                  storage_backend:
+                    type: string
+                  storage_healthy:
+                    type: boolean
+                  stored_secrets_count:
+                    type: integer
+                    format: int64
+                  storage_bytes:
+                    type: integer
+                    format: int64
+                  max_attachment_size_total:
+                    type: integer
+                    format: int64
+                  max_secret_size:
+                    type: integer
+                    format: int64
+                  rate_limit_create:
+                    type: integer
+                  uptime_seconds:
+                    type: integer
+                    format: int64
+                  webhooks_enabled:
+                    type: boolean
+                  smtp_enabled:
+                    type: boolean
+                  receipts_enabled:
+                    type: boolean
+                  audit_enabled:
+                    type: boolean
+                  audit_log_configured:
+                    type: boolean
+        '401':
+          description: Authentication required.
+        '403':
+          description: Admin group membership (`adminGroups`) required.
+  /admin/users:
+    get:
+      summary: List local directory users without password hashes (Admin RBAC required)
+      operationId: adminUsersList
+      responses:
+        '200':
+          description: Sanitized user records.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AdminUserRecord'
+                  count:
+                    type: integer
+        '400':
+          description: Local user directory (`usersFilePath`) not configured.
+        '401':
+          description: Authentication required.
+        '403':
+          description: Admin group membership required.
+        '500':
+          description: Internal error loading user directory.
+    post:
+      summary: Provision or update a local/SSO directory user record (Admin RBAC required)
+      operationId: adminUsersUpsert
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - username
+              properties:
+                username:
+                  type: string
+                provider:
+                  type: string
+                  enum: [local, forwardauth, oidc]
+                password:
+                  type: string
+                  format: password
+                email:
+                  type: string
+                groups:
+                  type: array
+                  items:
+                    type: string
+                disabled:
+                  type: boolean
+      responses:
+        '200':
+          description: User record created or updated atomically.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  user:
+                    $ref: '#/components/schemas/AdminUserRecord'
+        '400':
+          description: Validation error (e.g. missing password for new local user, invalid username, or directory unconfigured).
+        '401':
+          description: Authentication required.
+        '403':
+          description: Admin group membership required.
+        '500':
+          description: Internal error saving user directory.
+        '503':
+          description: Fail-closed audit logging unavailable.
+  /admin/users/{username}:
+    delete:
+      summary: Remove a user record from the directory (Admin RBAC required)
+      operationId: adminUsersDelete
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: User deleted.
+        '400':
+          description: Missing username or local user directory unconfigured.
+        '401':
+          description: Authentication required.
+        '403':
+          description: Admin group membership required.
+        '404':
+          description: User not found.
+        '500':
+          description: Internal error updating user directory.
+        '503':
+          description: Fail-closed audit logging unavailable.
+  /admin/audit:
+    get:
+      summary: Inspect recent sanitized NDJSON audit events (Admin RBAC required)
+      operationId: adminAudit
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: event_type
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: user
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Filtered audit events in reverse chronological order.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      type: object
+                  count:
+                    type: integer
+        '400':
+          description: NDJSON audit log path not configured (`--log`) or invalid `limit`.
+        '401':
+          description: Authentication required.
+        '403':
+          description: Admin group membership required.
+        '500':
+          description: Internal error reading audit log tail.
+  /admin/purge:
+    post:
+      summary: Emergency purge a stored secret by redis_key_hash or secret_id (Admin RBAC required)
+      operationId: adminPurge
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                redis_key_hash:
+                  type: string
+                secret_id:
+                  type: string
+      responses:
+        '200':
+          description: Secret purged.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  purged:
+                    type: boolean
+                  redis_key_hash:
+                    type: string
+        '400':
+          description: Missing or invalid `secret_id` / `redis_key_hash`.
+        '401':
+          description: Authentication required.
+        '403':
+          description: Admin group membership required.
+        '404':
+          description: Secret not found.
+        '500':
+          description: Internal storage purge failure.
+        '501':
+          description: Active storage backend does not support purge by `redis_key_hash` (e.g. Memcached).
+        '503':
+          description: Fail-closed audit logging unavailable.
   /settings:
     get:
       summary: Retrieve server customization parameters
@@ -426,6 +773,10 @@ paths:
                     type: string
                     enum: [local, forwardauth, oidc]
                     example: local
+                  smtpNotificationsEnabled:
+                    type: boolean
+                  receiptsEnabled:
+                    type: boolean
   /isWritable:
     get:
       summary: Check if instance accepts write operations
@@ -481,6 +832,8 @@ components:
           type: boolean
         authorized:
           type: boolean
+        isAdmin:
+          type: boolean
         username:
           type: string
         email:
@@ -501,6 +854,9 @@ components:
           type: integer
           minimum: 1
           example: 1
+        receipt:
+          type: boolean
+          description: Request an HMAC-signed Read Receipt lookup token when Read Receipts are enabled.
       required:
         - secret
     CreatedSecret:
@@ -512,6 +868,9 @@ components:
         secret_id:
           type: string
           example: 5e0065ee-5734-4548-9fd3-bb0bcd4c899d
+        receipt_token:
+          type: string
+          description: Optional HMAC-SHA256 receipt lookup token (returned only when `receipt=true` and enabled).
         reads_remaining:
           type: integer
           example: 1
@@ -519,6 +878,50 @@ components:
           type: string
           format: date-time
           example: '2026-12-31T23:59:59Z'
+    ReceiptStatus:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [unread, revealed, burned]
+        secret_id_prefix:
+          type: string
+        reads_remaining:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        accessed_at:
+          type: string
+          format: date-time
+          nullable: true
+        burned_at:
+          type: string
+          format: date-time
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+    AdminUserRecord:
+      type: object
+      properties:
+        username:
+          type: string
+        provider:
+          type: string
+          enum: [local, forwardauth, oidc]
+        email:
+          type: string
+        groups:
+          type: array
+          items:
+            type: string
+        disabled:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
     RetrievedSecret:
       type: object
       properties:

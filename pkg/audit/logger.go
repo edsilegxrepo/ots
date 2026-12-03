@@ -138,18 +138,27 @@ func (l *Logger) Close() error {
 	return nil
 }
 
-// Emit enqueues an audit event non-blockingly. In default (fail-open) mode drops are metered and never fail callers.
-func (l *Logger) Emit(ev Event) error {
-	if l == nil {
-		return nil
+// EnsureEventDefaults populates missing Timestamp and EventID fields so upstream
+// observers (e.g. webhooks) receive the exact same delivery identifier written to NDJSON logs.
+func EnsureEventDefaults(ev *Event) {
+	if ev == nil {
+		return
 	}
-
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format(timestampFormatMilli)
 	}
 	if ev.EventID == "" {
 		ev.EventID = newEventID()
 	}
+}
+
+// Emit enqueues an audit event non-blockingly. In default (fail-open) mode drops are metered and never fail callers.
+func (l *Logger) Emit(ev Event) error {
+	if l == nil {
+		return nil
+	}
+
+	EnsureEventDefaults(&ev)
 
 	l.mu.RLock()
 	defer l.mu.RUnlock()

@@ -165,6 +165,9 @@ Emitted by `pkg/auth.AuthMiddleware` on protected endpoints: `auth_success` (`20
 {"timestamp":"2026-08-11T21:48:00.012Z","event_id":"evt_7e8f9a0b","event_type":"auth_failure","actor":{"ip":"203.0.113.88","user":"unknown","groups":[],"auth_provider":"local","user_agent":"curl/7.68.0"},"resource":{},"access":{"type":"auth_check","http_method":"POST","path":"/api/create","status_code":401,"duration_ms":1.4}}
 ```
 
+### Event 5: Dual-Channel Notification & Admin Actions (`notification_sent`, `admin_action`)
+Emitted when an authenticated caller dispatches a key-free Dual-Channel email (`POST /api/notify/email`) or Read Receipt alert (`EventNotificationSent`), or when an administrator executes privileged operations under `/api/admin/{users,purge}` (`EventAdminAction`). All audit events also drive non-blocking HMAC-SHA256 webhook dispatchers (`pkg/notify`).
+
 ---
 
 ## 6. Threat Model & Security Mitigations

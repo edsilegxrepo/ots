@@ -3,7 +3,10 @@ package storage
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -54,6 +57,12 @@ type (
 		// Ping verifies connectivity to the backing storage engine.
 		Ping() error
 	}
+
+	// HashPurger is optionally implemented by backends supporting emergency secret purge by lowercase SHA-256 secret ID digest.
+	HashPurger interface {
+		// PurgeByHash destroys an active secret matching the supplied SHA-256 hex ID digest.
+		PurgeByHash(idHash string) (payload []byte, err error)
+	}
 )
 
 // ErrSecretNotFound is a generic error to be returned when a secret
@@ -103,6 +112,20 @@ func NormalizeReads(reads int) int {
 		return 1
 	}
 	return reads
+}
+
+// MatchesIDHash compares the SHA-256 hex digest of secret id against targetHash in constant time.
+func MatchesIDHash(id, targetHash string) bool {
+	if id == "" {
+		return false
+	}
+	normalized := strings.ToLower(strings.TrimSpace(targetHash))
+	if len(normalized) != sha256.Size*2 {
+		return false
+	}
+	sum := sha256.Sum256([]byte(id))
+	encoded := hex.EncodeToString(sum[:])
+	return subtle.ConstantTimeCompare([]byte(encoded), []byte(normalized)) == 1
 }
 
 // CalculateExpiry returns the future expiration timestamp for a duration, or zero Time if duration <= 0

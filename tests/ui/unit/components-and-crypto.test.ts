@@ -4,6 +4,7 @@ import JSZip from "jszip";
 import appCrypto from "../../../src/crypto";
 import OTSMeta from "../../../src/ots-meta";
 import { authState, resetAuthState } from "../../../src/auth";
+import AppAdmin from "../../../src/components/admin.vue";
 import AppCreate from "../../../src/components/create.vue";
 import AppDisplayURL from "../../../src/components/display-url.vue";
 import AppLoginModal from "../../../src/components/login-modal.vue";
@@ -703,6 +704,191 @@ describe("AppCreate component", () => {
       expect(oidcWrapper.emitted("error")?.[0]?.[0]).toBe("Your SSO session expired. Please sign in again via SSO.");
     } finally {
       oidcWrapper.unmount();
+      resetAuthState();
+    }
+  });
+});
+
+describe("Phase 9C Admin Console and Dual-Channel Server Email", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    resetAuthState();
+  });
+
+  it("gates /admin behind isAdmin and loads stats, users, audit log, and emergency purge", async () => {
+    authState.checked = true;
+    authState.authRequired = true;
+    authState.authenticated = true;
+    authState.isAdmin = false;
+
+    const deniedWrapper = mount(AppAdmin);
+    await flushPromises();
+    expect(deniedWrapper.find("#otsAdminForbiddenCard").exists()).toBe(true);
+    deniedWrapper.unmount();
+
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/api/admin/stats") {
+        return Promise.resolve({
+          json: () => Promise.resolve({
+            audit_enabled: true,
+            rate_limit_create: 30,
+            receipts_enabled: true,
+            smtp_enabled: true,
+            storage_backend: "redis",
+            storage_bytes: 512,
+            storage_healthy: true,
+            stored_secrets_count: 2,
+            uptime_seconds: 12,
+            version: "v1.60.1",
+            webhooks_enabled: true,
+          }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url === "/api/admin/users") {
+        return Promise.resolve({
+          json: () => Promise.resolve({ count: 1, users: [{ disabled: false, provider: "local", username: "admin-u" }] }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url.startsWith("/api/admin/audit")) {
+        return Promise.resolve({
+          json: () => Promise.resolve({ count: 1, events: [{ access: { path: "/api/create", status_code: 201 }, actor: { user: "alice" }, event_id: "evt_1", event_type: "secret_created", resource: { redis_key_hash: "deadbeef" }, timestamp: "2026-12-02T10:00:00Z" }] }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url === "/api/admin/purge" && init?.method === "POST") {
+        return Promise.resolve({
+          json: () => Promise.resolve({ purged: true, redis_key_hash: "deadbeef", success: true }),
+          ok: true,
+          status: 200,
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    authState.isAdmin = true;
+    const adminWrapper = mount(AppAdmin);
+    try {
+      await flushPromises();
+      expect(adminWrapper.text()).toContain("redis");
+      expect(adminWrapper.text()).toContain("Healthy");
+
+      await adminWrapper.find("#otsAdminTab-users").trigger("click");
+      await flushPromises();
+      expect(adminWrapper.text()).toContain("admin-u");
+
+      await adminWrapper.find("#otsAdminTab-audit").trigger("click");
+      await flushPromises();
+      expect(adminWrapper.text()).toContain("secret_created");
+      expect(adminWrapper.text()).toContain("deadbeef");
+
+      await adminWrapper.find("#otsAdminTab-purge").trigger("click");
+      await flushPromises();
+      (adminWrapper.vm.$data as { purgeHash: string }).purgeHash = "deadbeef";
+      await adminWrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(adminWrapper.text()).toContain("Secret purged cleanly");
+    } finally {
+      adminWrapper.unmount();
+      resetAuthState();
+    }
+  });
+
+  it("sends strictly secret_id without decryption key in Dual-Channel server email and checks receipt status", async () => {
+    let sentEmailBody = "";
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/api/notify/email") {
+        sentEmailBody = String(init?.body || "");
+        return Promise.resolve({
+          json: () => Promise.resolve({ message: "dispatched", success: true }),
+          ok: true,
+          status: 200,
+        });
+      }
+      if (url.startsWith("/api/receipt/status?token=")) {
+        return Promise.resolve({
+          json: () => Promise.resolve({ status: "revealed" }),
+          ok: true,
+          status: 200,
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    authState.authenticated = true;
+    authState.smtpNotificationsEnabled = true;
+
+    const wrapper = mount(AppDisplayURL, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          "app-burn-modal": true,
+          "app-burned-display": true,
+          "app-clipboard-button": true,
+          "app-message-modal-button": true,
+          "app-qr-button": true,
+        },
+      },
+      props: {
+        receiptToken: "signed.receipt-token",
+        secretId: "sec-channel1-only",
+        securePassword: "DO_NOT_LEAK_THIS_KEY",
+      },
+    });
+    try {
+      const splitBtn = wrapper.findAll("button").find(b => b.text().includes("Split-Channel Delivery"));
+      expect(splitBtn).toBeDefined();
+      await splitBtn!.trigger("click");
+      await wrapper.find("#otsDualChannelEmailInput").setValue("bob@example.com");
+      await wrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+
+      expect(sentEmailBody).toContain("sec-channel1-only");
+      expect(sentEmailBody).toContain("bob@example.com");
+      expect(sentEmailBody).not.toContain("DO_NOT_LEAK_THIS_KEY");
+
+      await wrapper.find("#otsRefreshReceiptStatusBtn").trigger("click");
+      await flushPromises();
+      expect(wrapper.text()).toContain("revealed");
+
+      // Burned state and 401/502 error surfacing
+      fetchMock.mockImplementationOnce(() => Promise.resolve({
+        json: () => Promise.resolve({ error: "tracking-uuid-internal" }),
+        ok: false,
+        status: 502,
+      }));
+      await wrapper.find("#otsDualChannelEmailInput").setValue("bob@example.com");
+      await wrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(wrapper.text()).toContain("SMTP relay rejected");
+      expect(wrapper.text()).not.toContain("tracking-uuid-internal");
+
+      fetchMock.mockImplementationOnce(() => Promise.resolve({
+        json: () => Promise.resolve({ burned_at: "2026-12-03T01:02:03Z", status: "burned" }),
+        ok: true,
+        status: 200,
+      }));
+      await wrapper.find("#otsRefreshReceiptStatusBtn").trigger("click");
+      await flushPromises();
+      expect(wrapper.text()).toContain("burned");
+      expect(wrapper.text()).toContain("Burned:");
+
+      fetchMock.mockImplementationOnce(() => Promise.resolve({
+        json: () => Promise.resolve({ error: "Invalid or expired receipt token" }),
+        ok: false,
+        status: 401,
+      }));
+      await wrapper.find("#otsRefreshReceiptStatusBtn").trigger("click");
+      await flushPromises();
+      expect(wrapper.text()).toContain("Invalid or expired receipt token");
+    } finally {
+      wrapper.unmount();
       resetAuthState();
     }
   });

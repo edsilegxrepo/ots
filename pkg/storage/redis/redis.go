@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -207,6 +208,68 @@ func (s storageRedis) Purge(id string) ([]byte, error) {
 		return payload, nil
 	}
 	return rawBytes, nil
+}
+
+// PurgeByHash locates and atomically destroys the Redis secret whose ID SHA-256 hex digest equals idHash.
+func (s storageRedis) PurgeByHash(idHash string) ([]byte, error) {
+	prefix := s.RedisKeyPrefix() + ":"
+	pattern := prefix + "*"
+	ctx, cancel := context.WithTimeout(context.Background(), redisCountTimeout)
+	defer cancel()
+
+	var (
+		matchedMu sync.Mutex
+		matchedID string
+	)
+	if cc, ok := s.conn.(*redis.ClusterClient); ok {
+		err := cc.ForEachMaster(ctx, func(mCtx context.Context, shard *redis.Client) error {
+			found, scanErr := findMatchingIDOnClient(mCtx, shard, pattern, prefix, idHash)
+			if scanErr != nil {
+				return scanErr
+			}
+			if found != "" {
+				matchedMu.Lock()
+				if matchedID == "" {
+					matchedID = found
+				}
+				matchedMu.Unlock()
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("scanning cluster shards for hash: %w", err)
+		}
+	} else {
+		var err error
+		matchedID, err = findMatchingIDOnClient(ctx, s.conn, pattern, prefix, idHash)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if matchedID == "" {
+		return nil, storage.ErrSecretNotFound
+	}
+	return s.Purge(matchedID)
+}
+
+func findMatchingIDOnClient(ctx context.Context, client redis.Cmdable, pattern, keyPrefix, idHash string) (string, error) {
+	var cursor uint64
+	for {
+		keys, nextCursor, err := client.Scan(ctx, cursor, pattern, redisScanCount).Result()
+		if err != nil {
+			return "", fmt.Errorf("scanning stored keys for hash: %w", err)
+		}
+		for _, k := range keys {
+			if secretID, ok := strings.CutPrefix(k, keyPrefix); ok && storage.MatchesIDHash(secretID, idHash) {
+				return secretID, nil
+			}
+		}
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
+	}
+	return "", nil
 }
 
 func (s storageRedis) ReadAndDestroy(id string) ([]byte, int, error) {

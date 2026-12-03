@@ -1,6 +1,8 @@
 package memory
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -127,4 +129,21 @@ func TestMemoryStorageConcurrencyAndSynctestExpiration(t *testing.T) {
 		assert.Equal(t, int32(1), winners.Load())
 		assert.Equal(t, int32(31), misses.Load())
 	})
+}
+
+func TestMemoryPurgeByHash(t *testing.T) {
+	store := New()
+	defer func() { _ = store.(*storageMem).Close() }()
+
+	id, err := store.Create([]byte("hash-purge-mem"), time.Hour, 1)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte(id))
+
+	hp := store.(storage.HashPurger)
+	payload, err := hp.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("hash-purge-mem"), payload)
+
+	_, err = hp.PurgeByHash(hex.EncodeToString(sum[:]))
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }

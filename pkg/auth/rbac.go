@@ -73,10 +73,28 @@ func (r *RBACEvaluator) HasFeaturePolicy(feature string) bool {
 	return ok
 }
 
-// IsAuthorized checks if the identity is permitted under IAMPolicy.AllowedGroups.
+// IsAdmin reports whether user holds explicit administrative privileges via policy.AdminGroups
+// or featurePolicies["admin"]. Fails closed when no admin group policy is configured.
+func (r *RBACEvaluator) IsAdmin(user *UserIdentity) bool {
+	if r == nil || user == nil {
+		return false
+	}
+	if len(r.policy.AdminGroups) > 0 {
+		return userHasAnyGroup(user.Groups, r.policy.AdminGroups)
+	}
+	if fp, defined := r.lookupFeaturePolicy("admin"); defined && len(fp.AllowedGroups) > 0 {
+		return userHasAnyGroup(user.Groups, fp.AllowedGroups)
+	}
+	return false
+}
+
+// IsAuthorized checks if the identity is permitted under IAMPolicy.AllowedGroups or admin privileges.
 func (r *RBACEvaluator) IsAuthorized(user *UserIdentity) bool {
 	if user == nil {
 		return false
+	}
+	if r.IsAdmin(user) {
+		return true
 	}
 
 	if len(r.policy.AllowedGroups) == 0 {
@@ -96,9 +114,13 @@ func (r *RBACEvaluator) IsFeatureAllowed(user *UserIdentity, feature string) boo
 func (r *RBACEvaluator) IsProtectedEndpoint(reqPath string) bool {
 	reqPath = cleanPath(reqPath)
 
-	// Redemption and public metadata endpoints remain strictly anonymous.
-	if reqPath == "/secret" || strings.HasPrefix(reqPath, "/api/get/") || reqPath == "/api/healthz" || reqPath == "/api/settings" {
+	if isPublicEndpoint(reqPath) {
 		return false
+	}
+
+	// Admin ops and outbound notification endpoints always enforce authentication when IAM is enabled.
+	if reqPath == "/api/admin" || strings.HasPrefix(reqPath, "/api/admin/") || reqPath == "/api/notify" || strings.HasPrefix(reqPath, "/api/notify/") {
+		return true
 	}
 
 	// Match configured endpoints by exact path or segment prefix (e.g. /api/burn protects /api/burn/{id}),
@@ -115,11 +137,15 @@ func (r *RBACEvaluator) IsProtectedEndpoint(reqPath string) bool {
 	}
 
 	// Default protection for secret creation
-	if reqPath == "/api/create" || strings.HasPrefix(reqPath, "/api/create/") {
-		return true
-	}
+	return reqPath == "/api/create" || strings.HasPrefix(reqPath, "/api/create/")
+}
 
-	return false
+func isPublicEndpoint(reqPath string) bool {
+	return reqPath == "/secret" ||
+		strings.HasPrefix(reqPath, "/api/get/") ||
+		reqPath == "/api/healthz" ||
+		reqPath == "/api/settings" ||
+		reqPath == "/api/receipt/status"
 }
 
 func (r *RBACEvaluator) hasBaselineAccess(user *UserIdentity) bool {
@@ -158,8 +184,12 @@ func cleanPath(p string) string {
 
 func userHasAnyGroup(userGroups, allowedGroups []string) bool {
 	for _, userGroup := range userGroups {
+		trimmedUser := strings.TrimSpace(userGroup)
+		if trimmedUser == "" {
+			continue
+		}
 		for _, allowedGroup := range allowedGroups {
-			if strings.EqualFold(userGroup, allowedGroup) {
+			if trimmedAllowed := strings.TrimSpace(allowedGroup); trimmedAllowed != "" && strings.EqualFold(trimmedUser, trimmedAllowed) {
 				return true
 			}
 		}

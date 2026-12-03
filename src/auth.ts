@@ -3,6 +3,7 @@ import { reactive } from 'vue'
 export interface AuthUser {
   email?: string
   groups: string[]
+  isAdmin?: boolean
   provider: string
   username: string
 }
@@ -12,7 +13,10 @@ export const authState = reactive({
   authRequired: false,
   authenticated: false,
   checked: false,
+  isAdmin: false,
+  receiptsEnabled: false,
   showLoginModal: false,
+  smtpNotificationsEnabled: false,
   user: null as AuthUser | null,
 })
 
@@ -49,6 +53,8 @@ async function runInitAuthSession(): Promise<void> {
         .catch(() => ({}))
       authState.authProvider = settings.authProvider || ''
       authState.authRequired = Boolean(settings.authRequired)
+      authState.receiptsEnabled = Boolean(settings.receiptsEnabled)
+      authState.smtpNotificationsEnabled = Boolean(settings.smtpNotificationsEnabled)
     }
   } catch {
     authState.checked = true
@@ -59,6 +65,7 @@ async function runInitAuthSession(): Promise<void> {
     await refreshAuthMe()
   } else {
     authState.authenticated = false
+    authState.isAdmin = false
     authState.user = null
   }
   authState.checked = true
@@ -80,10 +87,12 @@ export async function loginWithPassword(
       .catch(() => ({}))
     if (resp.ok && data?.user) {
       authState.authenticated = true
+      authState.isAdmin = Boolean(data.user.isAdmin)
       authState.showLoginModal = false
       authState.user = {
         email: data.user.email || '',
         groups: Array.isArray(data.user.groups) ? data.user.groups : [],
+        isAdmin: Boolean(data.user.isAdmin),
         provider: data.user.provider || 'local',
         username: data.user.username || username,
       }
@@ -107,6 +116,7 @@ export async function logoutSession(): Promise<void> {
     // Clear local session state even if network call fails
   } finally {
     authState.authenticated = false
+    authState.isAdmin = false
     authState.user = null
   }
 }
@@ -123,15 +133,18 @@ export async function refreshAuthMe(): Promise<boolean> {
     const resp = await fetch('/api/auth/me', { credentials: 'same-origin' })
     if (!resp.ok) {
       authState.authenticated = false
+      authState.isAdmin = false
       authState.user = null
       return false
     }
     const data = await resp.json()
     if (data?.authenticated && data?.username) {
       authState.authenticated = true
+      authState.isAdmin = Boolean(data.isAdmin)
       authState.user = {
         email: data.email || '',
         groups: Array.isArray(data.groups) ? data.groups : [],
+        isAdmin: Boolean(data.isAdmin),
         provider: data.provider || authState.authProvider || 'local',
         username: data.username,
       }
@@ -141,6 +154,7 @@ export async function refreshAuthMe(): Promise<boolean> {
     // Ignore transient probe errors
   }
   authState.authenticated = false
+  authState.isAdmin = false
   authState.user = null
   return false
 }
@@ -151,6 +165,9 @@ export function resetAuthState(): void {
   authState.authRequired = false
   authState.authenticated = false
   authState.checked = false
+  authState.isAdmin = false
+  authState.receiptsEnabled = false
   authState.showLoginModal = false
+  authState.smtpNotificationsEnabled = false
   authState.user = null
 }

@@ -299,7 +299,7 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 
 	assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
 	assert.Equal(t, "DENY", rec.Header().Get("X-Frame-Options"))
-	assert.Equal(t, "no-referrer-when-downgrade", rec.Header().Get("Referrer-Policy"))
+	assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"))
 	assert.Empty(t, rec.Header().Get("Strict-Transport-Security"))
 
 	// 2. With TLS Enabled

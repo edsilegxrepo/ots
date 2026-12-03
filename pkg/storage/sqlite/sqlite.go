@@ -211,6 +211,21 @@ func (s *Storage) Purge(id string) ([]byte, error) {
 	return payload, nil
 }
 
+// PurgeByHash destroys the active SQLite secret whose ID SHA-256 hex digest equals idHash.
+func (s *Storage) PurgeByHash(idHash string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
+	defer cancel()
+
+	matchedID, err := s.findMatchingIDByHash(ctx, idHash)
+	if err != nil {
+		return nil, err
+	}
+	if matchedID == "" {
+		return nil, storage.ErrSecretNotFound
+	}
+	return s.Purge(matchedID)
+}
+
 // ReadAndDestroy returns raw binary secret payload, decrements remaining reads, and destroys entry when reads <= 0
 func (s *Storage) ReadAndDestroy(id string) ([]byte, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpTimeout)
@@ -293,6 +308,29 @@ func (s *Storage) checkpointWALTruncate() error {
 		return fmt.Errorf("sqlite wal checkpoint busy (busy=%d, log=%d, checkpointed=%d)", busy, logFrames, checkpointed)
 	}
 	return nil
+}
+
+func (s *Storage) findMatchingIDByHash(ctx context.Context, idHash string) (string, error) {
+	now := time.Now().Unix()
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM secrets WHERE expires_at = 0 OR expires_at > ?;", now)
+	if err != nil {
+		return "", fmt.Errorf("sqlite query hashes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return "", fmt.Errorf("sqlite scan secret id: %w", scanErr)
+		}
+		if storage.MatchesIDHash(id, idHash) {
+			return id, nil
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return "", fmt.Errorf("sqlite iterate secret hashes: %w", rowsErr)
+	}
+	return "", nil
 }
 
 func (s *Storage) startExpirationTicker() {

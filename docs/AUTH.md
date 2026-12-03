@@ -119,6 +119,8 @@ iam:
       - "OTS-Creators"
       - "Security-Team"
       - "DevOps"
+    adminGroups:               # Required for /admin UI, /api/admin/* REST API & ots-cli admin
+      - "OTS-Admins"
     userRateLimit: 30          # Optional authenticated per-user quota (0 disables)
     userRateWindowSeconds: 60  # Window duration for userRateLimit (default: 60s)
     featurePolicies:           # Optional capability-specific RBAC overrides
@@ -526,7 +528,9 @@ OTS supports two operational modes for secret creation (`POST /api/create` & `PO
 | :--- | :--- | :--- |
 | **Creation Endpoints (`/api/create`, `/api/create/raw`)** | Public (Rate-limited & sanitized) | Authenticated & Authorized (RBAC) |
 | **Redemption Endpoint (`GET /api/get/:id`)** | Public Anonymous | Public Anonymous (Preserves Burn) |
-| **UI Integration** | Immediate form access | ForwardAuth SSO Redirect or Local Login Modal (`ots_session` cookie) |
-| **CLI Integration** | `ots-cli create` (no auth flags) | `ots-cli create -u user:pass ...` |
+| **Read Receipt Status (`GET /api/receipt/status`)** | Public Signed Token | Public Signed Token (`HMAC-SHA256`) |
+| **Admin Ops & SMTP Email (`/api/admin/*`, `/api/notify/email`)** | Requires Admin/User Identity | Strict Admin RBAC (`policy.adminGroups`) / Auth Required |
+| **UI Integration** | Immediate form access | ForwardAuth SSO, OIDC PKCE, Local Login Modal, & `/admin` |
+| **CLI Integration** | `ots-cli create` (no auth flags) | `ots-cli create -u user:pass ...` & `ots-cli admin {stats,audit,purge,users}` |
 | **HTTP Failure Response** | `429 Too Many Requests` (if rate-limited) | `401 Unauthorized` / `403 Forbidden` |
 
