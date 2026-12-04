@@ -1767,3 +1767,98 @@ func verifyPhase8SessionActionsAndLogout(t *testing.T, baseURL string, sessionCo
 	_ = basicResp.Body.Close()
 	assert.Equal(t, http.StatusCreated, basicResp.StatusCode)
 }
+
+func setupMemcachedAdminServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	mcAddr := startLoopbackMemcached(t)
+	store, err := factory.CreateStorageEngine("memcached://" + mcAddr)
+	require.NoError(t, err)
+
+	api := NewAPI(store, testCollector)
+	t.Cleanup(func() { _ = api.Close() })
+
+	la, err := auth.NewLocalAuthenticator(filepath.Join(t.TempDir(), "users.yaml"))
+	require.NoError(t, err)
+	h, err := auth.HashPassword("AdminPass!1")
+	require.NoError(t, err)
+	require.NoError(t, la.AddUser(auth.UserRecord{Username: "admin", Provider: "local", Hash: h, Groups: []string{"OTS-Admins"}}))
+	require.NoError(t, la.SaveUsers())
+
+	am, err := auth.NewAuthMiddleware(auth.IAMConfig{
+		Enabled:   true,
+		Connector: "local",
+		Policy:    auth.IAMPolicy{DefaultPolicy: "allow", AdminGroups: []string{"OTS-Admins"}},
+	}, la)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = am.Close() })
+	api.SetAuthMiddleware(am)
+	api.SetAdminUserDirectory(la)
+
+	mux := http.NewServeMux()
+	api.MountAPI(mux)
+	srv := httptest.NewServer(am.Handler(mux))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestMemcachedPurgeAndBinaryMultiReadE2E(t *testing.T) {
+	prevReads, prevDisReus := cust.MaxSecretReads, cust.DisableReusabilityOverride
+	cust.MaxSecretReads = 3
+	cust.DisableReusabilityOverride = false
+	defer func() {
+		cust.MaxSecretReads = prevReads
+		cust.DisableReusabilityOverride = prevDisReus
+	}()
+
+	srv := setupMemcachedAdminServer(t)
+
+	// 1. Non-UTF-8 binary multi-read round-trip on Memcached
+	authHdr := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:AdminPass!1"))
+	raw := []byte{0x00, 0xFF, 0xFE, 0x80, 'M', 'C'}
+	rCreate := mustDoRequest(t, http.MethodPost, srv.URL+"/api/create/raw?reads=2", map[string]string{"Content-Type": "application/octet-stream", "Authorization": authHdr}, bytes.NewReader(raw))
+	var cr apiResponse
+	require.NoError(t, json.NewDecoder(rCreate.Body).Decode(&cr))
+	_ = rCreate.Body.Close()
+	require.Equal(t, http.StatusCreated, rCreate.StatusCode)
+
+	for _, wantRem := range []string{"1", "0"} {
+		rGet := mustDoRequest(t, http.MethodGet, srv.URL+"/api/get/"+cr.SecretID, map[string]string{"Accept": "application/octet-stream"}, nil)
+		got, readErr := io.ReadAll(rGet.Body)
+		_ = rGet.Body.Close()
+		require.NoError(t, readErr)
+		assert.Equal(t, http.StatusOK, rGet.StatusCode)
+		assert.Equal(t, wantRem, rGet.Header.Get("X-Reads-Remaining"))
+		assert.Equal(t, raw, got)
+	}
+
+	// 2. Purge by redis_key_hash returns 501 Not Implemented; purge by secret_id succeeds with 200 OK
+	rCreate2 := mustDoRequest(t, http.MethodPost, srv.URL+"/api/create/raw", map[string]string{"Authorization": authHdr}, strings.NewReader("mc-purge-target"))
+	var cr2 apiResponse
+	require.NoError(t, json.NewDecoder(rCreate2.Body).Decode(&cr2))
+	_ = rCreate2.Body.Close()
+	require.Equal(t, http.StatusCreated, rCreate2.StatusCode)
+
+	reqHashPurge, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/admin/purge",
+		strings.NewReader(`{"redis_key_hash":"`+audit.HashResourceID(cr2.SecretID)+`"}`))
+	require.NoError(t, err)
+	reqHashPurge.SetBasicAuth("admin", "AdminPass!1")
+	reqHashPurge.Header.Set("Content-Type", "application/json")
+	rHashPurge, err := http.DefaultClient.Do(reqHashPurge)
+	require.NoError(t, err)
+	_ = rHashPurge.Body.Close()
+	assert.Equal(t, http.StatusNotImplemented, rHashPurge.StatusCode)
+
+	reqIDPurge, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/admin/purge",
+		strings.NewReader(`{"secret_id":"`+cr2.SecretID+`"}`))
+	require.NoError(t, err)
+	reqIDPurge.SetBasicAuth("admin", "AdminPass!1")
+	reqIDPurge.Header.Set("Content-Type", "application/json")
+	rIDPurge, err := http.DefaultClient.Do(reqIDPurge)
+	require.NoError(t, err)
+	_ = rIDPurge.Body.Close()
+	assert.Equal(t, http.StatusOK, rIDPurge.StatusCode)
+
+	rGone := mustDoRequest(t, http.MethodGet, srv.URL+"/api/get/"+cr2.SecretID, nil, nil)
+	_ = rGone.Body.Close()
+	assert.Equal(t, http.StatusNotFound, rGone.StatusCode)
+}

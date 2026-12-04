@@ -203,3 +203,53 @@ func TestSQLiteDiskRestartAndConcurrencyStress(t *testing.T) {
 	_, err = s2.PurgeByHash(hex.EncodeToString(sum[:]))
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }
+
+func TestSQLiteBytesPingCloseAndNoExpiry(t *testing.T) {
+	subDB := filepath.Join(t.TempDir(), "ots.db")
+	store, err := New("sqlite://" + subDB)
+	require.NoError(t, err)
+
+	require.NoError(t, store.Ping())
+	b0, err := store.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), b0)
+
+	// Zero expireIn persists without TTL and updates StorageBytes until final read.
+	id, err := store.Create([]byte("no-ttl"), 0, 2)
+	require.NoError(t, err)
+	b1, err := store.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("no-ttl")), b1)
+
+	got1, rem1, err := store.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("no-ttl"), got1)
+	assert.Equal(t, 1, rem1)
+	bMid, err := store.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("no-ttl")), bMid)
+
+	_, rem2, err := store.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, 0, rem2)
+	bEnd, err := store.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), bEnd)
+
+	// Concurrent reads/purges across pool + Close() idempotency and post-close Ping() error.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			cid, cErr := store.Create([]byte("pool"), time.Minute, 1)
+			if assert.NoError(t, cErr) {
+				_, pErr := store.Purge(cid)
+				assert.NoError(t, pErr)
+			}
+		})
+	}
+	wg.Wait()
+
+	require.NoError(t, store.Close())
+	require.NoError(t, store.Close())
+	require.Error(t, store.Ping())
+}

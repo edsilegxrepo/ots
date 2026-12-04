@@ -145,3 +145,42 @@ func TestLargeAttachmentSanityCheck(t *testing.T) {
 	err = SanityCheck(u, s2)
 	require.ErrorIs(t, err, ErrAttachmentsTooLarge)
 }
+
+func TestSanityCheckResolvedExtensionsAndLoadSettingsError(t *testing.T) {
+	// LoadSettings returns non-nil HTTP error on 500 Internal Server Error (unlike 404 fallback)
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+	_, err := LoadSettings(errSrv.URL)
+	require.Error(t, err)
+
+	// ResolvedAcceptedExtensions takes precedence and OTSM2 header overhead counts toward MaxSecretSize
+	m := custMockClient{&customization.Customize{
+		AcceptedFileTypes:          ".ignored",
+		ResolvedAcceptedExtensions: []string{".pdf"},
+		DisableFileAttachment:      false,
+		MaxSecretSize:              256,
+		MaxAttachmentSizeTotal:     1024,
+	}}
+	HTTPClient = &m
+	defer func() { HTTPClient = http.DefaultClient }()
+
+	require.NoError(t, SanityCheck("http://localhost/", Secret{
+		Secret:      "ok",
+		Attachments: []SecretAttachment{{Name: "doc.pdf", Type: "application/pdf", Content: []byte("pdf")}},
+	}))
+	err = SanityCheck("http://localhost/", Secret{
+		Secret:      "ok",
+		Attachments: []SecretAttachment{{Name: "doc.txt", Type: "text/plain", Content: []byte("txt")}},
+	})
+	require.ErrorIs(t, err, ErrAttachmentTypeNotAllowed)
+
+	// 40B secret + 20B sender message + OTSGCM2 overhead exceeds MaxSecretSize 100
+	m.Response.MaxSecretSize = 100
+	err = SanityCheck("http://localhost/", Secret{
+		Secret:  string(bytes.Repeat([]byte("A"), 40)),
+		Message: string(bytes.Repeat([]byte("M"), 20)),
+	})
+	require.ErrorIs(t, err, ErrSecretTooLarge)
+}

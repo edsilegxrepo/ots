@@ -255,3 +255,43 @@ func TestCreateStorageEngineBareRedisModes(t *testing.T) {
 		}
 	})
 }
+
+func TestFactoryRelativePathsAndRedissVariants(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	sqlStore, err := CreateStorageEngine("sqlite://./ots-rel.db")
+	require.NoError(t, err)
+	idS, err := sqlStore.Create([]byte("rel-sql"), 0, 1)
+	require.NoError(t, err)
+	gotS, _, err := sqlStore.ReadAndDestroy(idS)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("rel-sql"), gotS)
+	if cl, ok := sqlStore.(io.Closer); ok {
+		require.NoError(t, cl.Close())
+	}
+
+	badgerStore, err := CreateStorageEngine("badger://./relative-badger")
+	require.NoError(t, err)
+	idB, err := badgerStore.Create([]byte("rel-badger"), 0, 1)
+	require.NoError(t, err)
+	gotB, _, err := badgerStore.ReadAndDestroy(idB)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("rel-badger"), gotB)
+	if cl, ok := badgerStore.(io.Closer); ok {
+		require.NoError(t, cl.Close())
+	}
+
+	for _, haURI := range []string{
+		"rediss-sentinel://127.0.0.1:1/0?master=mymaster",
+		"rediss-cluster://127.0.0.1:1,127.0.0.1:2",
+	} {
+		_, tlsErr := CreateStorageEngine(haURI)
+		require.Error(t, tlsErr)
+		assert.NotContains(t, tlsErr.Error(), "unsupported storage scheme")
+	}
+
+	t.Setenv("REDIS_URL", "rediss://127.0.0.1:1/0")
+	_, bareRedissErr := CreateStorageEngine("rediss")
+	require.Error(t, bareRedissErr)
+	assert.Contains(t, bareRedissErr.Error(), "initializing")
+}

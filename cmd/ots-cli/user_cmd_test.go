@@ -221,3 +221,39 @@ func TestUserHashPasswordAndConcurrentUpdateLock(t *testing.T) {
 		assert.Len(t, la.ListUsers(), total)
 	})
 }
+
+func TestUserCommandProviderValidationAndListOutput(t *testing.T) {
+	usersFile := filepath.Join(t.TempDir(), "users.yaml")
+	t.Cleanup(func() {
+		_ = userAddCmd.Flags().Set("provider", "local")
+		_ = userAddCmd.Flags().Set("username", "")
+		_ = userAddCmd.Flags().Set("groups", "")
+		_ = userAddCmd.Flags().Set("password-stdin", "false")
+		userAddCmd.SetIn(nil)
+		userListCmd.SetOut(nil)
+	})
+
+	// Passwordless forwardauth user succeeds
+	require.NoError(t, userAddCmd.Flags().Set("username", "fwduser"))
+	require.NoError(t, userAddCmd.Flags().Set("provider", "forwardauth"))
+	require.NoError(t, userAddCmd.Flags().Set("groups", "Viewers"))
+	require.NoError(t, userAddCmd.Flags().Set("users-file", usersFile))
+	require.NoError(t, runUserAdd(userAddCmd, nil))
+
+	// Invalid provider returns error
+	require.NoError(t, userAddCmd.Flags().Set("username", "baduser"))
+	require.NoError(t, userAddCmd.Flags().Set("provider", "ldap"))
+	require.Error(t, runUserAdd(userAddCmd, nil))
+
+	// user list runs cleanly on populated file & disable/delete fail on missing user
+	require.NoError(t, userListCmd.Flags().Set("users-file", usersFile))
+	require.NoError(t, runUserList(userListCmd, nil))
+
+	require.NoError(t, userDisableCmd.Flags().Set("users-file", usersFile))
+	require.NoError(t, userDisableCmd.Flags().Set("username", "ghost"))
+	require.Error(t, runUserDisable(userDisableCmd, nil))
+
+	require.NoError(t, userDeleteCmd.Flags().Set("users-file", usersFile))
+	require.NoError(t, userDeleteCmd.Flags().Set("username", "ghost"))
+	require.Error(t, runUserDelete(userDeleteCmd, nil))
+}

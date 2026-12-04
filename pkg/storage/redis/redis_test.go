@@ -802,3 +802,64 @@ func TestRedisSentinelFailoverHA(t *testing.T) {
 	_, err = hp.PurgeByHash(hex.EncodeToString(sum[:]))
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }
+
+func TestRedisZeroTTLAndLegacyFallbackPaths(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store, err := New("redis://" + mr.Addr() + "/0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if cl, ok := store.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
+
+	// expireIn == 0 preserves persistent key without TTL across multi-read until final read.
+	id, err := store.Create([]byte("no-ttl-redis"), 0, 2)
+	require.NoError(t, err)
+	got1, rem1, err := store.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("no-ttl-redis"), got1)
+	assert.Equal(t, 1, rem1)
+	assert.Equal(t, time.Duration(0), mr.TTL(store.(interface{ RedisKeyPrefix() string }).RedisKeyPrefix()+":"+id))
+
+	_, rem2, err := store.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, 0, rem2)
+
+	// Legacy non-0x02 raw payloads still read and purge cleanly.
+	prefix := store.(interface{ RedisKeyPrefix() string }).RedisKeyPrefix()
+	require.NoError(t, mr.Set(prefix+":legacy-read", "raw-legacy-secret"))
+	legacyGot, legacyRem, err := store.ReadAndDestroy("legacy-read")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("raw-legacy-secret"), legacyGot)
+	assert.Equal(t, 0, legacyRem)
+
+	require.NoError(t, mr.Set(prefix+":legacy-purge", "raw-legacy-purge"))
+	legacyPurged, err := store.Purge("legacy-purge")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("raw-legacy-purge"), legacyPurged)
+}
+
+func TestRedisClusterZeroMastersAndHashMissErrors(t *testing.T) {
+	mr1 := miniredis.RunT(t)
+	mr2 := miniredis.RunT(t)
+	attachClusterSlotsHook(mr1, mr2)
+
+	store, err := New("redis+cluster://" + mr1.Addr())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if cl, ok := store.(interface{ Close() error }); ok {
+			_ = cl.Close()
+		}
+	})
+
+	_, err = store.(storage.HashPurger).PurgeByHash(strings.Repeat("a", 64))
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	// Closing all masters causes Ping() and PurgeByHash() to fail
+	mr1.Close()
+	mr2.Close()
+	require.Error(t, store.(storage.PingChecker).Ping())
+	_, err = store.(storage.HashPurger).PurgeByHash(strings.Repeat("a", 64))
+	require.Error(t, err)
+}

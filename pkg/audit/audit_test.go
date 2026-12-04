@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -187,5 +188,31 @@ func TestAuditLoggerDropAndFailClosed(t *testing.T) {
 		close(gate)
 		require.NoError(t, l.Close())
 		require.ErrorIs(t, l.Emit(Event{EventType: EventSecretBurned}), ErrAuditClosed)
+		require.ErrorIs(t, l.EnsureAvailable(), ErrAuditClosed)
+	})
+
+	t.Run("validation, SanitizeAuditPath & write failure", func(t *testing.T) {
+		_, errEmpty := New(Config{LogPath: "   "})
+		require.Error(t, errEmpty)
+		_, errDir := New(Config{LogPath: t.TempDir()})
+		require.Error(t, errDir)
+
+		assert.Equal(t, "/api/admin/stats", SanitizeAuditPath("/admin/stats"))
+		assert.Equal(t, "/api/admin/users/{username}", SanitizeAuditPath("/admin/users/alice"))
+		assert.Equal(t, "/api/admin/audit", SanitizeAuditPath("/admin/audit"))
+		assert.Equal(t, "/api/admin/purge", SanitizeAuditPath("/admin/purge"))
+		assert.Equal(t, "/api/admin/smtp/test", SanitizeAuditPath("/admin/smtp/test"))
+		assert.Equal(t, "/api/notify/email", SanitizeAuditPath("/notify/email"))
+		assert.Equal(t, "/api/receipt/status", SanitizeAuditPath("/receipt/status"))
+		assert.Equal(t, "/api/auth/oidc/callback", SanitizeAuditPath("/auth/oidc/callback"))
+
+		failW := &blockingTestWriter{failNext: true}
+		lFail, err := NewWithWriter(failW, Config{BufferSize: 4, FailClosed: true})
+		require.NoError(t, err)
+		require.NoError(t, lFail.Emit(Event{EventType: EventAdminAction}))
+		require.Eventually(t, func() bool {
+			return errors.Is(lFail.EnsureAvailable(), ErrAuditWriteFailed)
+		}, 2*time.Second, 10*time.Millisecond)
+		_ = lFail.Close()
 	})
 }

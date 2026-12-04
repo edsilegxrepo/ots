@@ -30,6 +30,7 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
 	"github.com/edsilegxrepo/ots/pkg/storage"
+	"github.com/edsilegxrepo/ots/pkg/storage/badger"
 	"github.com/edsilegxrepo/ots/pkg/storage/factory"
 	"github.com/edsilegxrepo/ots/pkg/storage/memory"
 	"github.com/edsilegxrepo/ots/pkg/storage/sqlite"
@@ -1070,4 +1071,71 @@ func TestStorageQuotaColdStartAndHealthPing(t *testing.T) {
 		r.ServeHTTP(w4, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/isWritable", nil))
 		assert.Equal(t, http.StatusServiceUnavailable, w4.Code)
 	})
+}
+
+func TestStorageQuotaBadgerColdStartAndRelease(t *testing.T) {
+	origMaxTotal := cust.MaxAttachmentSizeTotal
+	origRate := cust.RateLimitCreate
+	origReads, origDisReus := cust.MaxSecretReads, cust.DisableReusabilityOverride
+	cust.MaxAttachmentSizeTotal = 100
+	cust.RateLimitCreate = 0
+	cust.MaxSecretReads = 3
+	cust.DisableReusabilityOverride = false
+	t.Cleanup(func() {
+		cust.MaxAttachmentSizeTotal = origMaxTotal
+		cust.RateLimitCreate = origRate
+		cust.MaxSecretReads = origReads
+		cust.DisableReusabilityOverride = origDisReus
+	})
+
+	badgerDir := t.TempDir()
+	b1, err := badger.New("badger://" + badgerDir)
+	require.NoError(t, err)
+	_, err = b1.Create([]byte(strings.Repeat("B", 70)), time.Hour, 1)
+	require.NoError(t, err)
+	require.NoError(t, b1.Close())
+
+	b2, err := badger.New("badger://" + badgerDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = b2.Close() })
+	bAPI := NewAPI(b2, testCollector)
+	assert.Equal(t, int64(70), bAPI.storageBytes.Load())
+
+	mAPI, _ := newTestAPI(t)
+	cust.MaxAttachmentSizeTotal = 100
+	cust.RateLimitCreate = 0
+	cust.MaxSecretReads = 3
+	cust.DisableReusabilityOverride = false
+	rC := httptest.NewRecorder()
+	mAPI.handleCreateRaw(rC, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create/raw?reads=3", strings.NewReader(strings.Repeat("M", 50))))
+	require.Equal(t, http.StatusCreated, rC.Code)
+	var cRes apiResponse
+	require.NoError(t, json.NewDecoder(rC.Body).Decode(&cRes))
+	assert.Equal(t, int64(50), mAPI.storageBytes.Load())
+
+	mux := http.NewServeMux()
+	mAPI.MountAPI(mux)
+	for range 2 {
+		rGet := httptest.NewRecorder()
+		mux.ServeHTTP(rGet, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/get/"+cRes.SecretID, nil))
+		require.Equal(t, http.StatusOK, rGet.Code)
+		assert.Equal(t, int64(50), mAPI.storageBytes.Load())
+	}
+	rGetFinal := httptest.NewRecorder()
+	mux.ServeHTTP(rGetFinal, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/get/"+cRes.SecretID, nil))
+	require.Equal(t, http.StatusOK, rGetFinal.Code)
+	assert.Equal(t, int64(0), mAPI.storageBytes.Load())
+
+	// Burn releases storageBytes immediately
+	rBurnCreate := httptest.NewRecorder()
+	mAPI.handleCreateRaw(rBurnCreate, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/create/raw", strings.NewReader(strings.Repeat("Z", 40))))
+	require.Equal(t, http.StatusCreated, rBurnCreate.Code)
+	var burnRes apiResponse
+	require.NoError(t, json.NewDecoder(rBurnCreate.Body).Decode(&burnRes))
+	assert.Equal(t, int64(40), mAPI.storageBytes.Load())
+
+	rBurn := httptest.NewRecorder()
+	mux.ServeHTTP(rBurn, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/burn/"+burnRes.SecretID, nil))
+	require.Equal(t, http.StatusOK, rBurn.Code)
+	assert.Equal(t, int64(0), mAPI.storageBytes.Load())
 }

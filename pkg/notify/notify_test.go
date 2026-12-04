@@ -2,11 +2,19 @@ package notify
 
 import (
 	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +44,13 @@ type capturedWebhookDelivery struct {
 	delivery  string
 	signature string
 	body      []byte
+}
+
+type mockTLSSMTPOpts struct {
+	implicitTLS bool
+	requireAuth bool
+	username    string
+	password    string
 }
 
 func (s stubRedisStorage) RedisClient() goredis.UniversalClient { return s.client }
@@ -459,4 +474,255 @@ func TestWebhookRejects3xxRedirectAndBaseURLSecurity(t *testing.T) {
 	d.Publish(audit.Event{EventType: audit.EventSecretCreated})
 	require.NoError(t, d.Close())
 	assert.Equal(t, int64(1), dropped.Load())
+
+	// Ensure redirect Location target is never dialed, non-loopback AllowInsecureHTTP works, wildcard "*" matches, and invalid format/scheme fails.
+	var evilHit atomic.Bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+	redir2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", targetSrv.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer redir2.Close()
+
+	_, badSchemeErr := NewWebhookDispatcher([]WebhookEndpoint{{Name: "ftp", URL: "ftp://example.com"}}, WebhookOptions{})
+	require.Error(t, badSchemeErr)
+	_, badFmtErr := NewWebhookDispatcher([]WebhookEndpoint{{Name: "xml", URL: targetSrv.URL, Format: "xml"}}, WebhookOptions{})
+	require.Error(t, badFmtErr)
+	_, nonLoopErr := NewWebhookDispatcher([]WebhookEndpoint{{Name: "http-ext", URL: "http://example.org/hook"}}, WebhookOptions{})
+	require.Error(t, nonLoopErr)
+
+	var slackBody string
+	var teamsBody string
+	slackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		slackBody = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slackSrv.Close()
+	teamsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		teamsBody = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer teamsSrv.Close()
+
+	d2, err := NewWebhookDispatcher([]WebhookEndpoint{
+		{Name: "r2", URL: redir2.URL, Events: []string{"*"}},
+		{Name: "slack", URL: slackSrv.URL, Format: "slack", AllowInsecureHTTP: true},
+		{Name: "teams", URL: teamsSrv.URL, Format: "teams", AllowInsecureHTTP: true},
+	}, WebhookOptions{})
+	require.NoError(t, err)
+	d2.Publish(audit.Event{EventType: audit.EventAdminAction, Access: audit.Access{Path: "/api/admin/stats", StatusCode: 200}})
+	require.NoError(t, d2.Close())
+	d2.Publish(audit.Event{EventType: audit.EventSecretCreated}) // safe no-op after Close
+	assert.False(t, evilHit.Load())
+	assert.Contains(t, slackBody, `"text":"OTS Event`)
+	assert.Contains(t, teamsBody, `"@type":"MessageCard"`)
+}
+
+func generateTestSelfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"127.0.0.1", "localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	require.NoError(t, err)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+}
+
+func startMockTLSSMTPServer(t *testing.T, opts mockTLSSMTPOpts) (host string, port int) {
+	t.Helper()
+	cert := generateTestSelfSignedCert(t)
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	var ln net.Listener
+	var err error
+	if opts.implicitTLS {
+		ln, err = tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	} else {
+		ln, err = (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go serveMockTLSSMTPConn(conn, tlsCfg, opts)
+		}
+	}()
+
+	h, pStr, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	p, err := strconv.Atoi(pStr)
+	require.NoError(t, err)
+	return h, p
+}
+
+func serveMockTLSSMTPConn(c net.Conn, tlsCfg *tls.Config, opts mockTLSSMTPOpts) {
+	defer func() { _ = c.Close() }()
+	rw := bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c))
+	_, _ = rw.WriteString("220 mock.tls.relay ESMTP\r\n")
+	_ = rw.Flush()
+	expectedPlain := base64.StdEncoding.EncodeToString([]byte("\x00" + opts.username + "\x00" + opts.password))
+	tlsActive := opts.implicitTLS
+	for {
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		cmd := strings.ToUpper(strings.TrimSpace(line))
+		switch {
+		case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
+			if !tlsActive {
+				_, _ = rw.WriteString("250-mock.tls.relay\r\n250-AUTH PLAIN\r\n250 STARTTLS\r\n")
+			} else {
+				_, _ = rw.WriteString("250-mock.tls.relay\r\n250 AUTH PLAIN\r\n")
+			}
+		case cmd == "STARTTLS" && !tlsActive:
+			_, _ = rw.WriteString("220 Ready to start TLS\r\n")
+			_ = rw.Flush()
+			tlsConn := tls.Server(c, tlsCfg)
+			if hsErr := tlsConn.HandshakeContext(context.Background()); hsErr != nil {
+				return
+			}
+			c = tlsConn
+			rw = bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c))
+			tlsActive = true
+			continue
+		case strings.HasPrefix(cmd, "AUTH PLAIN"):
+			if !opts.requireAuth || strings.TrimSpace(line[len("AUTH PLAIN"):]) == expectedPlain {
+				_, _ = rw.WriteString("235 Authentication successful\r\n")
+			} else {
+				_, _ = rw.WriteString("535 Authentication credentials invalid\r\n")
+			}
+		case cmd == "DATA":
+			_, _ = rw.WriteString("354 End data\r\n")
+			_ = rw.Flush()
+			consumeFakeSMTPData(rw)
+			_, _ = rw.WriteString("250 Queued\r\n")
+		case cmd == "QUIT":
+			_, _ = rw.WriteString("221 Bye\r\n")
+			_ = rw.Flush()
+			return
+		default:
+			_, _ = rw.WriteString("250 OK\r\n")
+		}
+		_ = rw.Flush()
+	}
+}
+
+func TestSMTPRealSTARTTLSImplicitTLSAuthAndMemoryReceipts(t *testing.T) {
+	// 1. STARTTLS + AUTH PLAIN with strict vs AllowInsecureTLS cert check
+	host, port := startMockTLSSMTPServer(t, mockTLSSMTPOpts{
+		requireAuth: true,
+		username:    "relay-svc",
+		password:    "GoodPass!1",
+	})
+	strictCertMailer, err := NewSMTPMailer(SMTPConfig{
+		Enabled:             true,
+		Host:                host,
+		Port:                port,
+		Username:            "relay-svc",
+		Password:            "GoodPass!1",
+		From:                "ots@example.com",
+		AllowOpenRecipients: true,
+	})
+	require.NoError(t, err)
+	_, certErr := strictCertMailer.TestConnection(t.Context(), "")
+	require.Error(t, certErr)
+
+	startTLSMailer, err := NewSMTPMailer(SMTPConfig{
+		Enabled:          true,
+		Host:             host,
+		Port:             port,
+		Username:         "relay-svc",
+		Password:         "GoodPass!1",
+		From:             "ots@example.com",
+		AllowInsecureTLS: true,
+	})
+	require.NoError(t, err)
+	res, err := startTLSMailer.TestConnection(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, "starttls", res.TLSMode)
+
+	badPassMailer, err := NewSMTPMailer(SMTPConfig{
+		Enabled:          true,
+		Host:             host,
+		Port:             port,
+		Username:         "relay-svc",
+		Password:         "WrongPass",
+		From:             "ots@example.com",
+		AllowInsecureTLS: true,
+	})
+	require.NoError(t, err)
+	_, authErr := badPassMailer.TestConnection(t.Context(), "")
+	require.Error(t, authErr)
+	assert.Contains(t, authErr.Error(), "authentication")
+
+	// 2. ImplicitTLS SMTPS handshake + AllowOpenRecipients open-domain send
+	impHost, impPort := startMockTLSSMTPServer(t, mockTLSSMTPOpts{implicitTLS: true})
+	impMailer, err := NewSMTPMailer(SMTPConfig{
+		Enabled:              true,
+		Host:                 impHost,
+		Port:                 impPort,
+		From:                 "ots@example.com",
+		ImplicitTLS:          true,
+		AllowInsecureTLS:     true,
+		AllowUnauthenticated: true,
+		AllowOpenRecipients:  true,
+	})
+	require.NoError(t, err)
+	impRes, err := impMailer.TestConnection(t.Context(), "open@external.org")
+	require.NoError(t, err)
+	assert.Equal(t, "implicit-tls", impRes.TLSMode)
+	assert.True(t, impRes.TestEmailSent)
+
+	// 3. memoryReceiptStore lifecycle + TTL expiration
+	ms := newMemoryReceiptStore()
+	defer func() { _ = ms.Close() }()
+	now := time.Now().UTC()
+	expFuture := now.Add(time.Minute)
+	require.NoError(t, ms.Save(ReceiptRecord{
+		SecretHash:     "mem-hash-1",
+		SecretIDPrefix: "mem1...",
+		Status:         ReceiptStatusUnread,
+		ReadsRemaining: 2,
+		CreatedAt:      now,
+		ExpiresAt:      &expFuture,
+	}, time.Minute))
+	rec1, updated, err := ms.RecordAccess("mem-hash-1", 1, now.Add(time.Second))
+	require.NoError(t, err)
+	assert.True(t, updated)
+	assert.Equal(t, ReceiptStatusRevealed, rec1.Status)
+	assert.Equal(t, 1, rec1.ReadsRemaining)
+
+	recBurn, updatedBurn, err := ms.RecordBurn("mem-hash-1", now.Add(2*time.Second))
+	require.NoError(t, err)
+	assert.True(t, updatedBurn)
+	assert.Equal(t, ReceiptStatusBurned, recBurn.Status)
+	assert.NotNil(t, recBurn.BurnedAt)
+
+	expPast := now.Add(-time.Second)
+	require.NoError(t, ms.Save(ReceiptRecord{
+		SecretHash: "mem-exp-1", //#nosec:G101 // Synthetic test receipt hash identifier
+		Status:     ReceiptStatusUnread,
+		ExpiresAt:  &expPast,
+	}, 20*time.Millisecond))
+	time.Sleep(35 * time.Millisecond)
+	_, ok, err := ms.Get("mem-exp-1")
+	require.NoError(t, err)
+	assert.False(t, ok)
 }

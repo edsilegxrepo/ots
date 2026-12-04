@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -527,6 +528,9 @@ acceptedFileTypes: "txt,bin"
 	t.Run("RemainingExitCodes0To7", func(t *testing.T) {
 		testSubprocessExitCodes(t, cliBin)
 	})
+	t.Run("GenpassJSONInfoDebugRedactionFileNoTrimAndAdminSubprocess", func(t *testing.T) {
+		testSubprocessAdminAndExtraFlags(t, tmpDir, otsBin, cliBin, customFile, baseURL)
+	})
 }
 
 func testSubprocessCoreCLICommands(t *testing.T, cliBin, baseURL string) {
@@ -697,4 +701,66 @@ func testSubprocessExitCodes(t *testing.T, cliBin string) {
 
 	_, _, code = runCLI(t, cliBin, "", "create", "--instance", quotaSrv.URL, "quota-hit")
 	assert.Equal(t, ExitQuotaError, code)
+
+	// 413 Payload Too Large -> ExitQuotaError (7); missing file dir -> ExitFileIOError (6)
+	largeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/settings" {
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	defer largeSrv.Close()
+	_, _, code = runCLI(t, cliBin, "", "create", "--instance", largeSrv.URL, "too-large")
+	assert.Equal(t, ExitQuotaError, code)
+
+	_, _, code = runCLI(t, cliBin, "", "create", "--secret-from", filepath.Join(t.TempDir(), "missing.txt"), "--instance", largeSrv.URL)
+	assert.Equal(t, ExitFileIOError, code)
+}
+
+func testSubprocessAdminAndExtraFlags(t *testing.T, tmpDir, otsBin, cliBin, customFile, baseURL string) {
+	t.Helper()
+
+	out, _, code := runCLI(t, cliBin, "", "genpass")
+	require.Equal(t, ExitSuccess, code)
+	assert.Len(t, strings.TrimSpace(out), client.PasswordLength)
+
+	out, _, code = runCLI(t, cliBin, "", "info", "--json", baseURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.True(t, json.Valid([]byte(strings.TrimSpace(out))))
+
+	// --secret-from + --no-trim preserves trailing spaces and --log-level debug redacts #fragment
+	wsPath := filepath.Join(tmpDir, "ws-secret.txt")
+	require.NoError(t, os.WriteFile(wsPath, []byte("  keep-file-spaces  "), 0o600))
+	out, _, code = runCLI(t, cliBin, "", "create", "--secret-from", wsPath, "--no-trim", "--instance", baseURL)
+	require.Equal(t, ExitSuccess, code)
+	secURL := extractSecretURL(out)
+	_, stderrDbg, code := runCLI(t, cliBin, "", "--log-level", "debug", "fetch", secURL)
+	require.Equal(t, ExitSuccess, code)
+	_, keyPart, _ := client.SplitSecretURL(secURL)
+	assert.NotContains(t, stderrDbg, keyPart)
+
+	// Subprocess ots-cli admin stats/purge/users against real otsBin
+	usersFile := filepath.Join(tmpDir, "admin-users.yaml")
+	_, _, code = runCLI(t, cliBin, "AdminPass!9\n", "user", "add", "--username", "admin", "--groups", "OTS-Admins", "--users-file", usersFile, "--password-stdin")
+	require.Equal(t, ExitSuccess, code)
+	iamAdmin := filepath.Join(tmpDir, "iam-admin.yaml")
+	require.NoError(t, os.WriteFile(iamAdmin, fmt.Appendf(nil, `
+enabled: true
+connector: "local"
+usersFilePath: %q
+policy:
+  defaultPolicy: "allow"
+  adminGroups: ["OTS-Admins"]
+`, usersFile), 0o600))
+	adminURL, stopAdmin := startOTSSubprocess(t, otsBin, customFile, iamAdmin)
+	defer stopAdmin()
+
+	statsOut, _, code := runCLI(t, cliBin, "", "admin", "stats", "-u", "admin:AdminPass!9", "--instance", adminURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Contains(t, statsOut, `"storage_backend"`)
+
+	usersOut, _, code := runCLI(t, cliBin, "", "admin", "users", "list", "-u", "admin:AdminPass!9", "--instance", adminURL)
+	require.Equal(t, ExitSuccess, code)
+	assert.Contains(t, usersOut, `"username": "admin"`)
 }

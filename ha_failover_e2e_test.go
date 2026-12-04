@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,13 +13,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	redissrv "github.com/alicebob/miniredis/v2/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/edsilegxrepo/ots/pkg/audit"
 	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 	"github.com/edsilegxrepo/ots/pkg/storage/factory"
@@ -302,6 +306,15 @@ func assertStandbyFailoverRecovery(t *testing.T, baseURL string, standbyStore st
 	_ = respSurvivingSingle.Body.Close()
 	assert.Equal(t, "standby-single-secret", string(singleBytes))
 
+	respBurnTarget := mustDoRequest(t, http.MethodPost, baseURL+"/api/create/raw", nil, strings.NewReader("standby-burn-target"))
+	var burnCreated apiResponse
+	require.NoError(t, json.NewDecoder(respBurnTarget.Body).Decode(&burnCreated))
+	_ = respBurnTarget.Body.Close()
+	require.Equal(t, http.StatusCreated, respBurnTarget.StatusCode)
+	respBurn := mustDoRequest(t, http.MethodPost, baseURL+"/api/burn/"+burnCreated.SecretID, nil, nil)
+	_ = respBurn.Body.Close()
+	assert.Equal(t, http.StatusOK, respBurn.StatusCode)
+
 	if cl, ok := standbyStore.(io.Closer); ok {
 		require.NoError(t, cl.Close())
 	}
@@ -334,4 +347,204 @@ func TestPhase9BActiveStandbySQLiteAndBadgerFailoverE2E(t *testing.T) {
 			verifyActiveStandbyFailover(t, tc.uri)
 		})
 	}
+}
+
+func attachE2ESentinelHooks(mrSent *miniredis.Miniredis, active *atomic.Pointer[miniredis.Miniredis], primaries ...*miniredis.Miniredis) {
+	for _, p := range primaries {
+		p.Server().SetPreHook(func(c *redissrv.Peer, cmd string, _ ...string) bool {
+			if strings.EqualFold(cmd, "ROLE") {
+				c.WriteLen(3)
+				c.WriteBulk("master")
+				c.WriteInt(0)
+				c.WriteLen(0)
+				return true
+			}
+			return false
+		})
+	}
+	mrSent.Server().SetPreHook(func(c *redissrv.Peer, cmd string, args ...string) bool {
+		if !strings.EqualFold(cmd, "SENTINEL") || len(args) == 0 {
+			return false
+		}
+		if strings.EqualFold(args[0], "GET-MASTER-ADDR-BY-NAME") {
+			cur := active.Load()
+			c.WriteLen(2)
+			c.WriteBulk("127.0.0.1")
+			c.WriteBulk(cur.Port())
+			return true
+		}
+		c.WriteLen(0)
+		return true
+	})
+}
+
+func TestPhase9BRedisSentinelHTTPFailoverE2E(t *testing.T) {
+	prevCust := cust
+	cust.MaxSecretReads = 5
+	cust.DisableReusabilityOverride = false
+	t.Cleanup(func() { cust = prevCust })
+
+	mrSent := miniredis.RunT(t)
+	mrPrimary1 := miniredis.RunT(t)
+	mrPrimary2 := miniredis.RunT(t)
+	var active atomic.Pointer[miniredis.Miniredis]
+	active.Store(mrPrimary1)
+	attachE2ESentinelHooks(mrSent, &active, mrPrimary1, mrPrimary2)
+
+	store, err := factory.CreateStorageEngine("redis+sentinel://" + mrSent.Addr() + "/0?master=mymaster")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if cl, ok := store.(io.Closer); ok {
+			_ = cl.Close()
+		}
+	})
+
+	api, srv := mountStandaloneTestServer(t, store)
+	require.NoError(t, api.ConfigureNotificationsWithAuth(auth.NotificationsConfig{
+		ReadReceipts: auth.ReadReceiptConfig{Enabled: true},
+	}, false))
+
+	// Pre-failover write/read/receipt lands on primary 1.
+	resp1 := mustDoRequest(t, http.MethodPost, srv.URL+"/api/create/raw?receipt=true&reads=2", nil, strings.NewReader("sentinel-p1"))
+	var c1 apiResponse
+	require.NoError(t, json.NewDecoder(resp1.Body).Decode(&c1))
+	_ = resp1.Body.Close()
+	require.Equal(t, http.StatusCreated, resp1.StatusCode)
+	assert.NotEmpty(t, mrPrimary1.Keys())
+
+	// Sentinel promotes primary 2 and primary 1 goes down; /api/healthz and CRUD recover seamlessly.
+	active.Store(mrPrimary2)
+	mrPrimary1.Close()
+
+	require.Eventually(t, func() bool {
+		r := mustDoRequest(t, http.MethodGet, srv.URL+"/api/healthz", nil, nil)
+		_ = r.Body.Close()
+		return r.StatusCode == http.StatusOK
+	}, 5*time.Second, 50*time.Millisecond)
+
+	resp2 := mustDoRequest(t, http.MethodPost, srv.URL+"/api/create/raw?receipt=true", nil, strings.NewReader("sentinel-p2"))
+	var c2 apiResponse
+	require.NoError(t, json.NewDecoder(resp2.Body).Decode(&c2))
+	_ = resp2.Body.Close()
+	require.Equal(t, http.StatusCreated, resp2.StatusCode)
+	require.NotEmpty(t, c2.ReceiptToken)
+	assert.NotEmpty(t, mrPrimary2.Keys())
+
+	respBurn := mustDoRequest(t, http.MethodPost, srv.URL+"/api/burn/"+c2.SecretID, nil, nil)
+	_ = respBurn.Body.Close()
+	assert.Equal(t, http.StatusOK, respBurn.StatusCode)
+
+	respSt := mustDoRequest(t, http.MethodGet, srv.URL+"/api/receipt/status?token="+url.QueryEscape(c2.ReceiptToken), nil, nil)
+	var stBody map[string]any
+	require.NoError(t, json.NewDecoder(respSt.Body).Decode(&stBody))
+	_ = respSt.Body.Close()
+	assert.Equal(t, http.StatusOK, respSt.StatusCode)
+	assert.Equal(t, "burned", stBody["status"])
+}
+
+func startClusterAdminPair(t *testing.T, mr1, mr2 *miniredis.Miniredis) (nodeA, nodeB *httptest.Server) {
+	t.Helper()
+	storeA, err := factory.CreateStorageEngine("redis+cluster://" + mr1.Addr())
+	require.NoError(t, err)
+	storeB, err := factory.CreateStorageEngine("redis+cluster://" + mr2.Addr())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, s := range []storage.Storage{storeA, storeB} {
+			if cl, ok := s.(io.Closer); ok {
+				_ = cl.Close()
+			}
+		}
+	})
+
+	la, err := auth.NewLocalAuthenticator(filepath.Join(t.TempDir(), "users.yaml"))
+	require.NoError(t, err)
+	h, err := auth.HashPassword("AdminPass!1")
+	require.NoError(t, err)
+	require.NoError(t, la.AddUser(auth.UserRecord{Username: "admin", Provider: "local", Hash: h, Groups: []string{"OTS-Admins"}}))
+	require.NoError(t, la.SaveUsers())
+
+	mountNode := func(st storage.Storage) *httptest.Server {
+		api := NewAPI(st, testCollector)
+		am, err := auth.NewAuthMiddleware(auth.IAMConfig{
+			Enabled:   true,
+			Connector: "local",
+			Policy:    auth.IAMPolicy{DefaultPolicy: "allow", AdminGroups: []string{"OTS-Admins"}},
+		}, la)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = api.Close()
+			_ = am.Close()
+		})
+		api.SetAuthMiddleware(am)
+		api.SetAdminUserDirectory(la)
+		require.NoError(t, api.ConfigureNotificationsWithAuth(auth.NotificationsConfig{
+			ReadReceipts: auth.ReadReceiptConfig{Enabled: true},
+		}, true))
+		mux := http.NewServeMux()
+		api.MountAPI(mux)
+		srv := httptest.NewServer(am.Handler(mux))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	return mountNode(storeA), mountNode(storeB)
+}
+
+func TestPhase9BClusterMultiShardAndPartialOutageE2E(t *testing.T) {
+	t.Setenv("REDIS_KEY", "e2e.shard.ots")
+	mr1 := miniredis.RunT(t)
+	mr2 := miniredis.RunT(t)
+	attachE2EClusterHook(mr1, mr2)
+
+	nodeA, nodeB := startClusterAdminPair(t, mr1, mr2)
+
+	// Create enough secrets so keys distribute across both slot ranges (0..8191 and 8192..16383).
+	authHdr := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:AdminPass!1"))}
+	var created []apiResponse
+	for range 16 {
+		r := mustDoRequest(t, http.MethodPost, nodeA.URL+"/api/create/raw?receipt=true", authHdr, strings.NewReader("shard-secret"))
+		var cr apiResponse
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&cr))
+		_ = r.Body.Close()
+		require.Equal(t, http.StatusCreated, r.StatusCode)
+		created = append(created, cr)
+	}
+	assert.NotEmpty(t, mr1.Keys())
+	assert.NotEmpty(t, mr2.Keys())
+
+	// Cross-node burn + cross-node receipt check on Node B -> Node A reads 404.
+	rBurn := mustDoRequest(t, http.MethodPost, nodeB.URL+"/api/burn/"+created[0].SecretID, nil, nil)
+	_ = rBurn.Body.Close()
+	assert.Equal(t, http.StatusOK, rBurn.StatusCode)
+
+	rRec := mustDoRequest(t, http.MethodGet, nodeA.URL+"/api/receipt/status?token="+url.QueryEscape(created[0].ReceiptToken), nil, nil)
+	var stBody map[string]any
+	require.NoError(t, json.NewDecoder(rRec.Body).Decode(&stBody))
+	_ = rRec.Body.Close()
+	assert.Equal(t, http.StatusOK, rRec.StatusCode)
+	assert.Equal(t, "burned", stBody["status"])
+
+	// Cross-node admin emergency purge by redis_key_hash on Node B -> Node A sees 404.
+	reqPurge, err := http.NewRequestWithContext(t.Context(), http.MethodPost, nodeB.URL+"/api/admin/purge",
+		strings.NewReader(`{"redis_key_hash":"`+audit.HashResourceID(created[1].SecretID)+`"}`))
+	require.NoError(t, err)
+	reqPurge.SetBasicAuth("admin", "AdminPass!1")
+	reqPurge.Header.Set("Content-Type", "application/json")
+	rPurge, err := http.DefaultClient.Do(reqPurge)
+	require.NoError(t, err)
+	_ = rPurge.Body.Close()
+	assert.Equal(t, http.StatusOK, rPurge.StatusCode)
+
+	rGone := mustDoRequest(t, http.MethodGet, nodeA.URL+"/api/get/"+created[1].SecretID, nil, nil)
+	_ = rGone.Body.Close()
+	assert.Equal(t, http.StatusNotFound, rGone.StatusCode)
+
+	// Closing shard 2 degrades /api/healthz and /api/isWritable to 503.
+	mr2.Close()
+	rHealth := mustDoRequest(t, http.MethodGet, nodeA.URL+"/api/healthz", nil, nil)
+	_ = rHealth.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, rHealth.StatusCode)
+
+	rWrite := mustDoRequest(t, http.MethodGet, nodeA.URL+"/api/isWritable", nil, nil)
+	_ = rWrite.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, rWrite.StatusCode)
 }

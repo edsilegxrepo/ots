@@ -436,4 +436,243 @@ test.describe('OTS UI E2E Browser Testing', () => {
       fs.rmSync(tmpDir, { force: true, recursive: true });
     }
   });
+
+  test('Section 10 UI ergonomics: 860px container, invalid file alert, #decryptionKeyInput eye toggle + Enter key, and dark contrast', async ({ page }) => {
+    await page.goto('/');
+
+    // Focused workspace max-width === 860px
+    const maxWidth = await page.locator('.ots-vault-container').evaluate((el) => getComputedStyle(el).maxWidth);
+    expect(maxWidth).toBe('860px');
+
+    // Invalid file extension triggers alert-danger and cleans up cleanly
+    await page.locator('#createSecretFiles').setInputFiles({
+      buffer: Buffer.from('mz-payload', 'utf8'),
+      mimeType: 'application/octet-stream',
+      name: 'blocked.exe',
+    });
+    await expect(page.locator('.alert.alert-danger')).toBeVisible();
+    await page.locator('.list-group a').first().click();
+
+    // Create secret via Ctrl+Enter and verify Split-Channel eye toggle + Enter reveal in dark mode
+    await page.locator('#createSecretData').fill('CtrlEnter UI Polish Secret');
+    await page.locator('#createSecretData').press('Control+Enter');
+    await page.getByRole('tab', { name: /Split-Channel Delivery/i }).click();
+    const readonlyInputs = page.locator('input[readonly]');
+    const shortUrl = await readonlyInputs.nth(0).inputValue();
+    const decKey = await readonlyInputs.nth(1).inputValue();
+
+    await page.goto(shortUrl);
+    await page.locator('label[for="theme-dark"]').click();
+    const keyInput = page.locator('#decryptionKeyInput');
+    await expect(keyInput).toHaveAttribute('type', 'password');
+    await page.locator('button[title="Show decryption key"]').click();
+    await expect(keyInput).toHaveAttribute('type', 'text');
+
+    await keyInput.fill(decKey);
+    await keyInput.press('Enter');
+    await expect(page.locator('textarea[readonly]').first()).toHaveValue('CtrlEnter UI Polish Secret', { timeout: 10000 });
+  });
+
+  test('Phase 9D Guided Split-Channel Server Email, Read Receipts, Dual-Link modal Email, and oversized mailto fallback', async ({ context, page }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    const emailBodies: string[] = [];
+    let currentReceiptStatus = 'unread';
+
+    await page.route('**/api/settings', (route) =>
+      route.fulfill({
+        body: JSON.stringify({
+          acceptedFileTypes: '.txt,.md,.pdf',
+          appTitle: 'OTS',
+          authRequired: false,
+          disableFileAttachment: false,
+          maxAttachmentSizeTotal: 10485760,
+          receiptsEnabled: true,
+          smtpAllowUnauthenticated: true,
+          smtpNotificationsEnabled: true,
+        }),
+        contentType: 'application/json',
+        status: 200,
+      }),
+    );
+    await page.route('**/api/create/raw*', async (route) => {
+      const resp = await route.fetch();
+      const json = (await resp.json()) as Record<string, unknown>;
+      json.secret_id = `${String(json.secret_id)}-${'x'.repeat(1700)}`;
+      json.notify_token = 'e2e.notify.token';
+      json.receipt_token = 'e2e.receipt.token';
+      await route.fulfill({
+        body: JSON.stringify(json),
+        contentType: 'application/json',
+        status: resp.status(),
+      });
+    });
+    await page.route('**/api/notify/email', (route) => {
+      emailBodies.push(route.request().postData() || '');
+      return route.fulfill({
+        body: JSON.stringify({ message: 'Dispatched', success: true }),
+        contentType: 'application/json',
+        status: 200,
+      });
+    });
+    await page.route('**/api/receipt/status*', (route) =>
+      route.fulfill({
+        body: JSON.stringify({
+          accessed_at: currentReceiptStatus === 'revealed' ? '2026-12-01T12:00:00Z' : null,
+          status: currentReceiptStatus,
+        }),
+        contentType: 'application/json',
+        status: 200,
+      }),
+    );
+
+    await page.goto('/');
+    await expect(page.locator('#createWatchReceipt')).toBeVisible({ timeout: 5000 });
+    await page.locator('#createWatchReceipt').check();
+    await page.locator('#createSecretData').fill('Guided SMTP Delivery Secret');
+    await page.locator('form button[type="submit"]').click();
+
+    // Server SMTP defaults to Split-Channel Delivery with Email Ready badge
+    const splitTab = page.getByRole('tab', { name: /Split-Channel Delivery/i });
+    await expect(splitTab).toHaveClass(/active/, { timeout: 10000 });
+    await expect(splitTab).toContainText('Email Ready');
+
+    const decKey = await page.locator('input[readonly]').nth(1).inputValue();
+    await page.locator('#otsDualChannelEmailInput').fill('recipient@example.com');
+    await page.locator('#otsSendDualChannelEmailBtn').click();
+    await expect(page.locator('#otsSplitStep2Prompt')).toContainText('recipient@example.com');
+    expect(emailBodies).toHaveLength(1);
+    expect(emailBodies[0]).toContain('e2e.notify.token');
+    expect(emailBodies[0]).not.toContain(decKey);
+
+    // Check Read Receipt Status transitions from unread -> revealed
+    currentReceiptStatus = 'revealed';
+    await page.locator('#otsRefreshReceiptStatusBtn').click();
+    await expect(page.locator('.badge', { hasText: /revealed/i })).toBeVisible();
+
+    // Open Generate Enterprise Delivery modal: Full Link >1,800 chars triggers clipboard fallback; Dual Link has Server Email; Combined shows channel guard notice
+    await page.locator('button[title*="Generate Enterprise Delivery"]').click();
+    const fallbackBtn = page.locator('button#otsOpenEmailClientBtn');
+    await expect(fallbackBtn).toBeVisible();
+    await fallbackBtn.click();
+    await expect(page.locator('#otsMailtoFallbackAlert')).toContainText('1,800-character mailto link limit');
+
+    await page.locator('.modal button.nav-link').nth(1).click();
+    await page.locator('#otsModalDualChannelEmailInput').fill('modal-user@example.com');
+    await page.locator('#otsModalSendDualChannelEmailBtn').click();
+    await expect(page.locator('.modal')).toContainText('modal-user@example.com');
+    expect(emailBodies).toHaveLength(2);
+    expect(emailBodies[1]).not.toContain(decKey);
+
+    await page.locator('.modal button.nav-link').nth(3).click(); // Combined Chat
+    await expect(page.locator('#otsOpenEmailClientBtn')).toHaveCount(0);
+    await expect(page.locator('#otsMailtoChannelGuardNotice')).toBeVisible();
+    await page.locator('.modal-header button.btn-close').click();
+  });
+
+  test('Phase 9C/9D Admin Console UI (Stats, SMTP Test, Users, Audit, Purge) & OIDC/RBAC overlays', async ({ page }) => {
+    let authConfig: Record<string, unknown> = {
+      acceptedFileTypes: '.txt',
+      appTitle: 'OTS',
+      authProvider: 'oidc',
+      authRequired: true,
+      disableFileAttachment: false,
+      maxAttachmentSizeTotal: 10485760,
+    };
+    let mePayload: Record<string, unknown> = { authenticated: false };
+    let meStatus = 401;
+    let writeStatus = 401;
+    let savedUser = false;
+
+    await page.route('**/api/settings', (route) =>
+      route.fulfill({ body: JSON.stringify(authConfig), contentType: 'application/json', status: 200 }),
+    );
+    await page.route('**/api/auth/me', (route) =>
+      route.fulfill({ body: JSON.stringify(mePayload), contentType: 'application/json', status: meStatus }),
+    );
+    await page.route('**/api/isWritable', (route) => route.fulfill({ status: writeStatus }));
+    await page.route('**/api/admin/stats', (route) =>
+      route.fulfill({
+        body: JSON.stringify({
+          audit_enabled: true,
+          secret_count: 3,
+          smtp_enabled: true,
+          storage_backend: 'memory',
+          storage_bytes: 512,
+          storage_healthy: true,
+        }),
+        contentType: 'application/json',
+        status: 200,
+      }),
+    );
+    await page.route('**/api/admin/smtp/test', (route) =>
+      route.fulfill({
+        body: JSON.stringify({ message: 'SMTP handshake OK', tls_mode: 'starttls' }),
+        contentType: 'application/json',
+        status: 200,
+      }),
+    );
+    await page.route('**/api/admin/users', (route) => {
+      if (route.request().method() === 'POST') {
+        savedUser = true;
+        return route.fulfill({ body: JSON.stringify({ success: true }), contentType: 'application/json', status: 200 });
+      }
+      return route.fulfill({
+        body: JSON.stringify({ users: [{ disabled: false, email: 'admin@example.com', groups: ['OTS-Admins'], provider: 'local', username: 'admin' }] }),
+        contentType: 'application/json',
+        status: 200,
+      });
+    });
+    await page.route('**/api/admin/audit*', (route) =>
+      route.fulfill({
+        body: JSON.stringify({ events: [{ actor: { user: 'admin' }, event_type: 'admin_smtp_test', outcome: 'success', timestamp: '2026-12-01T12:00:00Z' }] }),
+        contentType: 'application/json',
+        status: 200,
+      }),
+    );
+    await page.route('**/api/admin/purge', (route) =>
+      route.fulfill({
+        body: JSON.stringify({ purged: true, redis_key_hash: 'deadbeef', success: true }),
+        contentType: 'application/json',
+        status: 200,
+      }),
+    );
+
+    // 1. OIDC lock overlay
+    await page.goto('/');
+    await expect(page.locator('#otsAuthOIDCCard')).toBeVisible({ timeout: 5000 });
+
+    // 2. RBAC 403 Forbidden overlay + Retry button
+    mePayload = { authenticated: true, authorized: false, canSendEmail: false, groups: ['Guests'], provider: 'local', username: 'guest' };
+    meStatus = 200;
+    writeStatus = 403;
+    authConfig = { ...authConfig, authProvider: 'local' };
+    await page.reload();
+    await expect(page.locator('#otsAuthForbiddenCard')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#otsForbiddenRetryBtn')).toBeVisible();
+
+    // 3. Authenticated Admin navigates to /admin and runs SMTP probe, User save, Audit filter & Purge
+    mePayload = { authenticated: true, authorized: true, canSendEmail: true, groups: ['OTS-Admins'], isAdmin: true, provider: 'local', username: 'admin' };
+    writeStatus = 204;
+    await page.reload();
+    await page.locator('#otsAdminNavLink').click();
+    await expect(page.locator('#otsAdminTestSMTPBtn')).toBeVisible({ timeout: 5000 });
+
+    await page.locator('#otsAdminTestSMTPRecipient').fill('probe@example.com');
+    await page.locator('#otsAdminTestSMTPBtn').click();
+    await expect(page.locator('#otsAdminSMTPTestResult')).toContainText('starttls');
+
+    await page.locator('#otsAdminTab-users').click();
+    await page.locator('input[placeholder="Username"]').fill('newuser');
+    await page.locator('input[placeholder="Password (required for new local)"]').fill('StrongPass123!');
+    await page.locator('#otsAdminSaveUserBtn').click();
+    await expect.poll(() => savedUser).toBe(true);
+
+    await page.locator('#otsAdminTab-audit').click();
+    await expect(page.locator('table')).toContainText('admin_smtp_test');
+
+    await page.locator('#otsAdminTab-purge').click();
+    await page.locator('input[placeholder*="secret_id" i]').fill('sec-purge-target');
+    await page.locator('button:has-text("Execute Emergency Purge")').click();
+    await expect(page.locator('.alert-success')).toContainText('deadbeef');
+  });
 });

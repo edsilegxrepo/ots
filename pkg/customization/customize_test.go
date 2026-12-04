@@ -67,3 +67,43 @@ func TestLoadTestDataReferenceCustomize(t *testing.T) {
 	assert.Len(t, cust.FooterLinks, 3)
 	assert.Contains(t, cust.CustomBannerHTML, "Security Notice")
 }
+
+func TestCustomizeValidationMissingAndMIMEExpansion(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Missing file applies defaults cleanly
+	missingCust, err := LoadWithLogger(filepath.Join(tmpDir, "missing.yaml"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(defaultMaxSecretSize), missingCust.MaxSecretSize)
+	assert.Positive(t, missingCust.RateLimitCreate)
+
+	// Invalid YAML fails explicitly
+	badYAML := filepath.Join(tmpDir, "bad.yaml")
+	require.NoError(t, os.WriteFile(badYAML, []byte("maxSecretSize: [unclosed"), 0o600))
+	_, badErr := LoadWithLogger(badYAML, nil)
+	require.Error(t, badErr)
+
+	// Negative clamping to safe defaults, subnet/proxy trimming, JSON FileGroupsPath, and MIME groups
+	groupsPath := filepath.Join(tmpDir, "groups.json")
+	require.NoError(t, os.WriteFile(groupsPath, []byte(`{"custom-docs": [".rst", ".adoc"]}`), 0o600))
+	cfgPath := filepath.Join(tmpDir, "edge.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+maxSecretSize: -10
+maxSecretReads: -3
+rateLimitCreate: -5
+metricsAllowedSubnets: [" 127.0.0.1/32 ", "", "10.0.0.0/8 "]
+trustedProxies: [" 192.168.1.0/24 ", "not-an-ip"]
+fileGroupsPath: "`+filepath.ToSlash(groupsPath)+`"
+acceptedFileTypes: "@custom-docs, image/*, application/pdf"
+`), 0o600))
+	edgeCust, err := LoadWithLogger(cfgPath, nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(defaultMaxSecretSize), edgeCust.MaxSecretSize)
+	assert.Equal(t, 0, edgeCust.MaxSecretReads)
+	assert.Equal(t, defaultRateLimitCreate, edgeCust.RateLimitCreate)
+	assert.Equal(t, []string{"127.0.0.1/32", "10.0.0.0/8"}, edgeCust.MetricsAllowedSubnets)
+	assert.Contains(t, edgeCust.TrustedProxies, "192.168.1.0/24")
+	assert.Contains(t, edgeCust.ResolvedAcceptedExtensions, ".rst")
+	assert.Contains(t, edgeCust.ResolvedAcceptedExtensions, ".png")
+	assert.Contains(t, edgeCust.ResolvedAcceptedExtensions, ".pdf")
+}

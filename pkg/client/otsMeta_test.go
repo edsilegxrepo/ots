@@ -2,6 +2,8 @@ package client
 
 import (
 	"bytes"
+	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -74,4 +76,42 @@ func TestSerializeOTSMetaUnencryptedFrame(t *testing.T) {
 	assert.True(t, bytes.HasPrefix(data, metaMarkerV2))
 	// Confirm raw attachment bytes are stored without Base64 encoding
 	assert.True(t, bytes.Contains(data, []byte("I'm a very secret file.\n")))
+}
+
+func TestOTSM2MessageTruncationFormatsAndDecodeErrors(t *testing.T) {
+	// 250-rune multi-byte UTF-8 message truncates to 200 runes and unknown format normalizes to "text"
+	longMsg := strings.Repeat("🔒", 250)
+	for _, tc := range []struct {
+		inFmt   string
+		wantFmt string
+	}{
+		{inFmt: "text", wantFmt: "text"},
+		{inFmt: "html", wantFmt: "html"},
+		{inFmt: "json", wantFmt: "json"},
+		{inFmt: "unknown", wantFmt: "text"},
+	} {
+		orig := Secret{Secret: "body", Message: longMsg, MessageFormat: tc.inFmt}
+		raw, err := orig.serialize("")
+		require.NoError(t, err)
+		var decoded Secret
+		require.NoError(t, decoded.read(raw, ""))
+		assert.Equal(t, tc.wantFmt, decoded.MessageFormat)
+		assert.Len(t, []rune(decoded.Message), maxSenderMessageRunes)
+	}
+
+	// Corrupted/truncated OTSM2 frames return errInvalidOTSM2Frame
+	var s Secret
+	require.ErrorIs(t, s.decodeBinaryV2([]byte("OTSM2\x02short")), errInvalidOTSM2Frame)
+
+	badFmt := append(bytes.Clone(metaMarkerV2), 9, 0, 0, 0, 0, 0, 0, 0, 0)
+	require.ErrorIs(t, s.decodeBinaryV2(badFmt), errInvalidOTSM2Frame)
+
+	truncMsg := append(bytes.Clone(metaMarkerV2), 0, 0, 10, 'a', 'b', 'c', 0, 0, 0)
+	require.Error(t, s.decodeBinaryV2(truncMsg))
+
+	missingFiles := make([]byte, len(metaMarkerV2)+1+2+4+1)
+	copy(missingFiles, metaMarkerV2)
+	binary.BigEndian.PutUint16(missingFiles[len(metaMarkerV2)+1:], 0)
+	binary.BigEndian.PutUint32(missingFiles[len(metaMarkerV2)+3:], 0)
+	require.ErrorIs(t, s.decodeBinaryV2(missingFiles[:len(missingFiles)-1]), errInvalidOTSM2Frame)
 }

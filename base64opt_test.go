@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/edsilegxrepo/ots/pkg/storage"
 	"github.com/edsilegxrepo/ots/pkg/storage/badger"
 	"github.com/edsilegxrepo/ots/pkg/storage/memory"
+	"github.com/edsilegxrepo/ots/pkg/storage/redis"
 	"github.com/edsilegxrepo/ots/pkg/storage/sqlite"
 )
 
@@ -144,6 +146,14 @@ func TestBinaryStorageNormalizationCrossBackends(t *testing.T) {
 }
 
 func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
+	prevReads, prevDisReus := cust.MaxSecretReads, cust.DisableReusabilityOverride
+	cust.MaxSecretReads = 3
+	cust.DisableReusabilityOverride = false
+	defer func() {
+		cust.MaxSecretReads = prevReads
+		cust.DisableReusabilityOverride = prevDisReus
+	}()
+
 	sqliteStore, err := sqlite.New("sqlite://:memory:")
 	require.NoError(t, err)
 	defer func() { _ = sqliteStore.Close() }()
@@ -152,13 +162,23 @@ func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = badgerStore.Close() }()
 
+	mr := miniredis.RunT(t)
+	redisStore, err := redis.New("redis://" + mr.Addr() + "/0")
+	require.NoError(t, err)
+	defer func() {
+		if cl, ok := redisStore.(io.Closer); ok {
+			_ = cl.Close()
+		}
+	}()
+
 	backends := map[string]storage.Storage{
 		"Memory": memory.New(),
 		"SQLite": sqliteStore,
 		"Badger": badgerStore,
+		"Redis":  redisStore,
 	}
 
-	rawBinaryPayload := []byte("Raw zero-allocation binary streaming payload content")
+	rawBinaryPayload := []byte{0x00, 0xFF, 0xFE, 0x80, 'O', 'T', 'S', 0x13, 0x37}
 
 	for name, st := range backends {
 		t.Run("Raw_Streaming_E2E_"+name, func(t *testing.T) {
@@ -169,8 +189,8 @@ func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
 			server := httptest.NewServer(router)
 			defer server.Close()
 
-			// 1. Post raw binary data to /api/create/raw
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/create/raw", bytes.NewReader(rawBinaryPayload))
+			// 1. Post non-UTF-8 binary data to /create/raw?reads=2
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/create/raw?reads=2", bytes.NewReader(rawBinaryPayload))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/octet-stream")
 
@@ -187,20 +207,21 @@ func TestLiveServerBase64OptAllBackendsE2E(t *testing.T) {
 			assert.True(t, createResp.Success)
 			assert.NotEmpty(t, createResp.SecretID)
 
-			// 2. Fetch raw binary data from /api/get/{id}
-			getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/get/"+createResp.SecretID, nil)
-			require.NoError(t, err)
-			getResp, err := client.Do(getReq)
-			require.NoError(t, err)
-			defer func() { _ = getResp.Body.Close() }()
+			// 2. Fetch raw binary data twice via Accept: application/octet-stream
+			for _, wantRem := range []string{"1", "0"} {
+				getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/get/"+createResp.SecretID, nil)
+				require.NoError(t, err)
+				getReq.Header.Set("Accept", "application/octet-stream")
+				getResp, err := client.Do(getReq)
+				require.NoError(t, err)
+				gotBytes, readErr := io.ReadAll(getResp.Body)
+				_ = getResp.Body.Close()
+				require.NoError(t, readErr)
 
-			assert.Equal(t, http.StatusOK, getResp.StatusCode)
-
-			var readResp apiResponse
-			err = json.NewDecoder(getResp.Body).Decode(&readResp)
-			require.NoError(t, err)
-			assert.True(t, readResp.Success)
-			assert.Equal(t, string(rawBinaryPayload), readResp.Secret)
+				assert.Equal(t, http.StatusOK, getResp.StatusCode)
+				assert.Equal(t, wantRem, getResp.Header.Get("X-Reads-Remaining"))
+				assert.Equal(t, rawBinaryPayload, gotBytes)
+			}
 		})
 	}
 }

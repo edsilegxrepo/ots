@@ -5,7 +5,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMetricsCollectorAndHandler(t *testing.T) {
@@ -23,6 +25,9 @@ func TestMetricsCollectorAndHandler(t *testing.T) {
 	collector.CountSecretReadError("not_found")
 	collector.UpdateSecretsCount(42)
 	collector.CountAuditEventDropped()
+	collector.CountWebhookDispatched()
+	collector.CountWebhookDropped()
+	collector.CountNotificationSent()
 
 	// Test HTTP Handler serves recorded metrics
 	handler := collector.Handler()
@@ -33,4 +38,13 @@ func TestMetricsCollectorAndHandler(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "ots_secrets_created")
 	assert.Contains(t, rec.Body.String(), "ots_secrets_stored 42")
 	assert.Contains(t, rec.Body.String(), "ots_audit_events_dropped_total 1")
+	assert.Contains(t, rec.Body.String(), "ots_webhooks_dispatched_total 1")
+	assert.Contains(t, rec.Body.String(), "ots_webhooks_dropped_total 1")
+	assert.Contains(t, rec.Body.String(), "ots_notifications_sent_total 1")
+
+	reg := prometheus.NewRegistry()
+	customCollector := NewWithRegistry(reg)
+	require.NotNil(t, customCollector)
+	customCollector.CountNotificationSent()
+	assert.NotNil(t, Handler())
 }

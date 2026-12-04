@@ -141,3 +141,37 @@ func TestAES256GCMSecretWithAttachmentsSerialization(t *testing.T) {
 	assert.Equal(t, original.Attachments[1].Name, restored.Attachments[1].Name)
 	assert.Equal(t, original.Attachments[1].Content, restored.Attachments[1].Content)
 }
+
+func TestCryptoEdgeCasesAndAADTampers(t *testing.T) {
+	// Encrypt wrapper round-trip and empty plaintext behavior
+	enc, err := Encrypt("WrapPass!1", []byte("wrapped"))
+	require.NoError(t, err)
+	dec, err := Decrypt("WrapPass!1", enc)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("wrapped"), dec)
+
+	emptyNil, err := EncryptGCM("Pass", nil)
+	require.NoError(t, err)
+	assert.Nil(t, emptyNil)
+	emptySlice, err := EncryptGCM("Pass", []byte(""))
+	require.NoError(t, err)
+	assert.Nil(t, emptySlice)
+
+	// Minimum OTSGCM2 length boundary: 35-byte header + 16-byte tag = 51 bytes (0-byte ciphertext); 50 fails
+	_, err = DecryptGCM("Pass", append([]byte("OTSGCM2"), make([]byte, 43)...))
+	require.ErrorIs(t, err, ErrInvalidCiphertext)
+	// Exact 51 bytes fails with ErrGCMAuthenticationFailed rather than ErrInvalidCiphertext
+	_, err = DecryptGCM("Pass", append([]byte("OTSGCM2"), make([]byte, 44)...))
+	require.ErrorIs(t, err, ErrGCMAuthenticationFailed)
+
+	// Tampering magic header (byte 0..6 -> invalid prefix) or nonce (byte 25 -> AAD/tag fail)
+	tamperMagic := bytes.Clone(enc)
+	tamperMagic[0] ^= 0x01
+	_, err = DecryptGCM("WrapPass!1", tamperMagic)
+	require.ErrorIs(t, err, ErrInvalidCiphertext)
+
+	tamperNonce := bytes.Clone(enc)
+	tamperNonce[25] ^= 0x01
+	_, err = DecryptGCM("WrapPass!1", tamperNonce)
+	require.ErrorIs(t, err, ErrGCMAuthenticationFailed)
+}

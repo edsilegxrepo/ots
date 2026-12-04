@@ -147,3 +147,57 @@ func TestMemoryPurgeByHash(t *testing.T) {
 	_, err = hp.PurgeByHash(hex.EncodeToString(sum[:]))
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 }
+
+func TestMemoryPurgePingStorageBytesAndClose(t *testing.T) {
+	rawStore := New()
+	mem := rawStore.(*storageMem)
+
+	require.NoError(t, rawStore.(storage.PingChecker).Ping())
+
+	bsp := rawStore.(storage.ByteSizeProvider)
+	b0, err := bsp.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), b0)
+
+	id1, err := rawStore.Create([]byte("abc"), time.Hour, 1)
+	require.NoError(t, err)
+	id2, err := rawStore.Create([]byte("noexp"), 0, 2)
+	require.NoError(t, err)
+
+	mem.Lock()
+	mem.store["expired-mem"] = memStorageSecret{
+		Expiry:         time.Now().Add(-time.Second),
+		ReadsRemaining: 1,
+		Payload:        []byte("stale"),
+	}
+	mem.Unlock()
+
+	b1, err := bsp.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("abc")+len("noexp")), b1)
+
+	purged, err := rawStore.Purge(id1)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("abc"), purged)
+	_, err = rawStore.Purge(id1)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+	_, err = rawStore.Purge("expired-mem")
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	data, rem, err := rawStore.ReadAndDestroy(id2)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("noexp"), data)
+	assert.Equal(t, 1, rem)
+
+	b2, err := bsp.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("noexp")), b2)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			assert.NoError(t, mem.Close())
+		})
+	}
+	wg.Wait()
+}

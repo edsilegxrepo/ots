@@ -9,6 +9,7 @@ package badger
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -188,4 +189,42 @@ func TestBadgerConcurrencyStress(t *testing.T) {
 	assert.Equal(t, []byte("hash-purge-badger"), payload)
 	_, err = store.PurgeByHash(hex.EncodeToString(sum[:]))
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+}
+
+func TestBadgerCloseErrorsNoExpiryAndPing(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("badger://" + dir)
+	require.NoError(t, err)
+	require.NoError(t, store.Ping())
+
+	id, err := store.Create([]byte("badger-no-ttl"), 0, 2)
+	require.NoError(t, err)
+	b1, err := store.StorageBytes()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("badger-no-ttl")), b1)
+
+	got, rem, err := store.ReadAndDestroy(id)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("badger-no-ttl"), got)
+	assert.Equal(t, 1, rem)
+
+	var closeWG sync.WaitGroup
+	for range 4 {
+		closeWG.Go(func() {
+			assert.NoError(t, store.Close())
+		})
+	}
+	closeWG.Wait()
+
+	require.Error(t, store.Ping())
+	_, err = store.Count()
+	require.Error(t, err)
+	_, err = store.StorageBytes()
+	require.Error(t, err)
+	_, err = store.Create([]byte("after-close"), time.Minute, 1)
+	require.Error(t, err)
+	_, _, err = store.ReadAndDestroy(id)
+	require.Error(t, err)
+	_, err = store.PurgeByHash(strings.Repeat("0", 64))
+	require.Error(t, err)
 }

@@ -132,3 +132,31 @@ func assertNoRegularFilesOutsideDir(t *testing.T, parent, allowedDir string) {
 	})
 	require.NoError(t, err)
 }
+
+func TestCheckDirWritableAndSymlinkOpenRootProtection(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "README (1)", assembleDownloadFileName("README", 1))
+	assert.Equal(t, "archive (1).tar.gz", assembleDownloadFileName("archive.tar.gz", 1))
+
+	rwDir := t.TempDir()
+	require.NoError(t, checkDirWritable(rwDir))
+	require.Error(t, checkDirWritable(filepath.Join(rwDir, "nonexistent-dir")))
+
+	// Symlink escape inside download root is blocked by os.OpenRoot
+	t.Run("SymlinkOpenRootProtection", func(t *testing.T) {
+		t.Parallel()
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "outside.txt")
+		dlDir := filepath.Join(t.TempDir(), "dl")
+		require.NoError(t, os.Mkdir(dlDir, 0o700))
+		symlinkPath := filepath.Join(dlDir, "escape.txt")
+		if err := os.Symlink(outsideFile, symlinkPath); err != nil {
+			t.Skipf("symlink creation unavailable in this environment: %v", err)
+		}
+		err := storeAttachment(dlDir, client.SecretAttachment{Name: "escape.txt", Content: []byte("owned")})
+		require.Error(t, err)
+		_, statErr := os.Stat(outsideFile)
+		assert.True(t, os.IsNotExist(statErr))
+	})
+}

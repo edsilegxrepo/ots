@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -133,4 +135,105 @@ func TestAuditFollowCacheFIFOEviction(t *testing.T) {
 	assert.True(t, cache.has("evt_2"))
 	assert.True(t, cache.has("evt_3"))
 	assert.True(t, cache.has("evt_4"))
+}
+
+func TestAdminCLIFiltersPurgeIDFollowAndErrors(t *testing.T) {
+	var gotAuditQuery string
+	var gotPurgeID string
+	var gotUpsert map[string]any
+	var gotBasicUser, gotHeader string
+	followCtx, followCancel := context.WithCancel(t.Context())
+	t.Cleanup(followCancel)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Custom-Admin")
+		u, _, _ := r.BasicAuth()
+		if u != "" {
+			gotBasicUser = u
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/audit":
+			gotAuditQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"events":[{"event_id":"e1","event_type":"secret_created"}]}`))
+			if strings.Contains(r.URL.RawQuery, "limit=4") {
+				time.AfterFunc(20*time.Millisecond, followCancel)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/purge":
+			var b map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			gotPurgeID = b["secret_id"]
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/users":
+			_ = json.NewDecoder(r.Body).Decode(&gotUpsert)
+			_, _ = w.Write([]byte(`{"success":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	t.Cleanup(func() {
+		rootCmd.SetOut(nil)
+		adminAuditCmd.SetContext(context.Background())
+		_ = rootCmd.PersistentFlags().Set("user", "")
+		_ = rootCmd.PersistentFlags().Set("header", "")
+		_ = adminAuditCmd.Flags().Set("event-type", "")
+		_ = adminAuditCmd.Flags().Set("user", "")
+		_ = adminAuditCmd.Flags().Set("limit", "50")
+		_ = adminAuditCmd.Flags().Set("follow", "false")
+		_ = adminPurgeCmd.Flags().Set("hash", "")
+		_ = adminPurgeCmd.Flags().Set("id", "")
+		_ = adminUsersUpsertCmd.Flags().Set("password", "")
+		_ = adminUsersUpsertCmd.Flags().Set("disabled", "false")
+	})
+	rootCmd.SetOut(&out)
+
+	// Audit filters + -H, plus -u basic auth on purge
+	rootCmd.SetArgs([]string{"admin", "audit", "--instance", srv.URL, "-H", "X-Custom-Admin: yes", "--event-type", "secret_created", "--user", "alice", "--limit", "5"})
+	require.NoError(t, rootCmd.Execute())
+	assert.Contains(t, gotAuditQuery, "event_type=secret_created")
+	assert.Contains(t, gotAuditQuery, "user=alice")
+	assert.Equal(t, "yes", gotHeader)
+
+	rootCmd.SetArgs([]string{"admin", "purge", "--instance", srv.URL, "-u", "ops:pw", "--hash", "", "--id", "sec-auth"})
+	require.NoError(t, rootCmd.Execute())
+	assert.Equal(t, "ops", gotBasicUser)
+	assert.Equal(t, "sec-auth", gotPurgeID)
+
+	// Invalid limit <= 0
+	rootCmd.SetArgs([]string{"admin", "audit", "--instance", srv.URL, "--limit", "0"})
+	require.ErrorIs(t, rootCmd.Execute(), client.ErrInvalidInput)
+
+	// Audit --follow exits cleanly on context cancellation inside handler
+	out.Reset()
+	adminAuditCmd.SetContext(followCtx)
+	rootCmd.SetArgs([]string{"admin", "audit", "--instance", srv.URL, "--follow", "--limit", "4"})
+	require.NoError(t, rootCmd.ExecuteContext(followCtx))
+	assert.Equal(t, 1, strings.Count(out.String(), `"e1"`))
+
+	// Purge --id vs mutual exclusion
+	rootCmd.SetArgs([]string{"admin", "purge", "--instance", srv.URL, "--hash", "", "--id", "sec-123"})
+	require.NoError(t, rootCmd.Execute())
+	assert.Equal(t, "sec-123", gotPurgeID)
+
+	rootCmd.SetArgs([]string{"admin", "purge", "--instance", srv.URL, "--id", "x", "--hash", strings.Repeat("b", 64)})
+	require.ErrorIs(t, rootCmd.Execute(), client.ErrInvalidInput)
+	rootCmd.SetArgs([]string{"admin", "purge", "--instance", srv.URL, "--id", "", "--hash", ""})
+	require.ErrorIs(t, rootCmd.Execute(), client.ErrInvalidInput)
+
+	// Upsert with --password & --disabled, plus blank username validation
+	rootCmd.SetArgs([]string{"admin", "users", "upsert", "--instance", srv.URL, "--username", "carol", "--provider", "local", "--password", "Secret!1", "--disabled"})
+	require.NoError(t, rootCmd.Execute())
+	assert.Equal(t, "Secret!1", gotUpsert["password"])
+	assert.Equal(t, true, gotUpsert["disabled"])
+
+	rootCmd.SetArgs([]string{"admin", "users", "upsert", "--instance", srv.URL, "--username", " "})
+	require.ErrorIs(t, rootCmd.Execute(), client.ErrInvalidInput)
+
+	// mapAdminHTTPError status code mapping
+	require.ErrorIs(t, mapAdminHTTPError(http.StatusBadRequest, []byte(`{"error":"bad"}`)), client.ErrInvalidInput)
+	require.ErrorIs(t, mapAdminHTTPError(http.StatusUnauthorized, nil), client.ErrUnauthorized)
+	require.ErrorIs(t, mapAdminHTTPError(http.StatusNotFound, nil), client.ErrSecretNotFound)
+	assert.Contains(t, mapAdminHTTPError(http.StatusInternalServerError, []byte("boom")).Error(), "HTTP 500")
 }

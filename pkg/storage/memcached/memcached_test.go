@@ -24,6 +24,23 @@ type mockMemcachedClient struct {
 	casFailOnce bool
 }
 
+type failingMemcachedClient struct {
+	*mockMemcachedClient
+	pingErr      error
+	forceCASFail bool
+}
+
+func (f *failingMemcachedClient) CompareAndSwap(item *memcache.Item) error {
+	if f.forceCASFail {
+		return memcache.ErrCASConflict
+	}
+	return f.mockMemcachedClient.CompareAndSwap(item)
+}
+
+func (f *failingMemcachedClient) Ping() error {
+	return f.pingErr
+}
+
 func newMockMemcachedClient() *mockMemcachedClient {
 	return &mockMemcachedClient{
 		items: make(map[string]*memcache.Item),
@@ -202,4 +219,40 @@ func TestMockMemcachedStorageLifecycle(t *testing.T) {
 	require.ErrorIs(t, err, storage.ErrSecretNotFound)
 
 	require.NoError(t, store.Close())
+}
+
+func TestMemcachedPurgeExpiredCASExhaustionAndCorruptFrame(t *testing.T) {
+	inner := newMockMemcachedClient()
+	fc := &failingMemcachedClient{mockMemcachedClient: inner, pingErr: assert.AnError}
+	store := NewWithClient(fc)
+
+	require.ErrorIs(t, store.Ping(), assert.AnError)
+
+	// Expired item returns ErrSecretNotFound on Purge
+	expiredID := storage.GenerateUUID()
+	require.NoError(t, inner.Set(&memcache.Item{
+		Expiration: 60,
+		Key:        expiredID,
+		Value:      encodeMemcachedEntry(1, time.Now().Add(-time.Minute).Unix(), []byte("expired_purge")),
+	}))
+	_, err := store.Purge(expiredID)
+	require.ErrorIs(t, err, storage.ErrSecretNotFound)
+
+	// Corrupt frame returns error on ReadAndDestroy and Purge
+	require.NoError(t, inner.Set(&memcache.Item{
+		Expiration: 60,
+		Key:        "corrupt-frame",
+		Value:      []byte{0x01, 0x02},
+	}))
+	_, _, err = store.ReadAndDestroy("corrupt-frame")
+	require.Error(t, err)
+	_, err = store.Purge("corrupt-frame")
+	require.Error(t, err)
+
+	// Persistent CAS conflict exhausts maxCASRetries on multi-read ReadAndDestroy
+	fc.forceCASFail = true
+	casID, err := store.Create([]byte("cas-exhaust"), time.Minute, 2)
+	require.NoError(t, err)
+	_, _, err = store.ReadAndDestroy(casID)
+	require.Error(t, err)
 }

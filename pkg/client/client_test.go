@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -338,4 +339,62 @@ func TestClientTypedErrors(t *testing.T) {
 
 	_, err = FetchWithKey("http://localhost:3000/#secret123", "")
 	require.ErrorIs(t, err, ErrDecryptionFailed)
+}
+
+func TestClientContextCancellationBurnErrorsAndSplitEdges(t *testing.T) {
+	// FetchWithKeyContext with wrong key -> ErrDecryptionFailed; subpath Burn routes to /subpath/api/burn/{id}
+	pass := "RightKey123456789012345678901234" //#nosec:G101 // Test key
+	cipherBytes, err := Secret{Secret: "split-payload"}.serialize(pass)
+	require.NoError(t, err)
+
+	var gotBurnPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sub/api/get/id-1":
+			_, _ = w.Write(cipherBytes)
+		case "/sub/api/burn/id-1":
+			gotBurnPath = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		case "/api/burn/err401":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/api/burn/err403":
+			w.WriteHeader(http.StatusForbidden)
+		case "/api/burn/err500":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	_, err = FetchWithKeyContext(t.Context(), srv.URL+"/sub/#id-1", "WrongKey123456789012345678901234")
+	require.ErrorIs(t, err, ErrDecryptionFailed)
+
+	got, err := FetchWithKeyContext(t.Context(), srv.URL+"/sub/#id-1", pass)
+	require.NoError(t, err)
+	assert.Equal(t, "split-payload", got.Secret)
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = FetchWithKeyContext(cancelCtx, srv.URL+"/sub/#id-1", pass)
+	require.ErrorIs(t, err, ErrNetwork)
+
+	require.NoError(t, Burn(srv.URL+"/sub/#id-1%7C"+pass))
+	assert.Equal(t, "/sub/api/burn/id-1", gotBurnPath)
+
+	for tcPath, wantErr := range map[string]error{
+		"err401": ErrUnauthorized,
+		"err403": ErrForbidden,
+	} {
+		err = Burn(srv.URL + "/#" + tcPath + "%7Ckey")
+		require.ErrorIs(t, err, wantErr)
+	}
+	err = Burn(srv.URL + "/#err500%7Ckey")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected HTTP status 500")
+
+	base, key, err := SplitSecretURL("http://localhost:3000/#|keyOnly")
+	require.NoError(t, err)
+	assert.Equal(t, "http://localhost:3000/", base)
+	assert.Equal(t, "keyOnly", key)
 }
