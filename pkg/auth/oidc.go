@@ -363,6 +363,11 @@ func (a *OIDCAuthenticator) identityFromIDToken(idToken *oidc.IDToken) (*UserIde
 	}
 
 	username := firstStringClaim(claims, a.config.UsernameClaim)
+	if username != "" && strings.EqualFold(a.config.UsernameClaim, oidcDefaultEmailClaim) {
+		if rawEV, hasEV := claims["email_verified"]; hasEV && !claimBool(rawEV) {
+			username = ""
+		}
+	}
 	if username == "" && claimBool(claims["email_verified"]) {
 		username = firstStringClaim(claims, oidcDefaultEmailClaim)
 	}

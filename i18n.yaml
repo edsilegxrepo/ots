@@ -6,6 +6,7 @@ reference:
     translations:
         alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
         alert-secret-not-found: The secret cannot be found. It is most likely already consumed and not available anymore, as the related link might have already been opened.
+        alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
         alert-something-went-wrong: An inconsistency was detected. It is usually due to an authentication, encryption or processing failure. Please try again.
         btn-clear-message: Clear Note
         btn-create-secret: Create the secret
@@ -83,6 +84,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: Aquest no és el secret que busques&hellip; - Si esperaves que el secret estiguera ací, és possible que s'haja vist compromés, ja que una altra persona podria haver obert l'enllaç en comptes de tu.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Alguna cosa ha eixit malament. Ens sap molt greu&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Crea el secret!
@@ -160,6 +162,7 @@ translations:
         translations:
             alert-insecure-environment: K této instanci přistupujete pomocí nezabezpečeného připojení. Nebudete moci vytvářet ani číst tajemství.
             alert-secret-not-found: Toto není tajemství, které hledáte&hellip; - Pokud jste očekávali, že tajemství bude zde, mohlo být kompromitováno, protože již odkaz otevřel někdo jiný.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Došlo k chybě. Lituji&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Vytvořit tajemství!
@@ -237,6 +240,7 @@ translations:
         translations:
             alert-insecure-environment: Du besuchst diese Instanz über eine unsichere Verbindung. Du kannst deswegen keine Secrets erstellen oder lesen.
             alert-secret-not-found: Das ist nicht das Secret, was du suchst&hellip; - Falls du diesen Link noch nicht selbst geöffnet hast, könnte das Secret kompromittiert sein, da jemand anderes den Link geöffnet haben könnte.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Irgendwas ging schief. Entschuldigung&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Secret erstellen!
@@ -332,6 +336,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: Este no es el secreto que buscas&hellip; - Si esperabas que el secreto estuviera aquí, es posible que se haya visto comprometido, ya que otra persona podría haber abierto el enlace en tu lugar.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Algo ha salido mal. Lo sentimos mucho&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: ¡Crea el secreto!
@@ -408,6 +413,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: Ce secret n'est pas celui que vous cherchez&hellip; - Si vous comptiez trouvez ce secret ici, il a pu être compromis car quelqu'un a probablement déjà ouvert le lien.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Un problème est survenu. Nous en sommes désolés&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Créer le secret!
@@ -484,6 +490,7 @@ translations:
         translations:
             alert-insecure-environment: Ezt a kiszolgálót nem biztonságos kapcsolaton keresztül éred el. Nem fogsz tudni bizalmas üzenetet létrehozni vagy olvasni.
             alert-secret-not-found: Ez nem az a bizalmas üzenet, amit keresel… – Ha azt vártad, hogy a bizalmas üzenet itt lesz, előfordulhat, hogy az kompromittálódott, mivel lehet, hogy valaki más már megnyitotta a hivatkozást.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Valami hiba történt. Nagyon sajnálom&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Hozd létre a bizalmas üzeneted!
@@ -560,6 +567,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: Questo non è il secret che stai cercando&hellip; - Se ti aspettavi di vedere il secret allora potrebbe essere stato compromesso poichè qualcun altro potrebbe aver già aperto il link.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Qualcosa non ha funzionato. Mi dispiace davvero&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Crea il secret!
@@ -636,6 +644,7 @@ translations:
         translations:
             alert-insecure-environment: このインスタンスには安全でない接続でアクセスしています。この状態ではシークレットの作成や閲覧を行うことはできません。
             alert-secret-not-found: お探しのシークレットはここにはありません - ここにシークレットがあるはずだと思っていた場合は、すでに誰かがリンクを開いてしまい、漏えいしている可能性があります。
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: 問題が発生しました。ご不便をおかけして申し訳ありません。
             btn-clear-message: Clear Note
             btn-create-secret: シークレットを作成！
@@ -712,6 +721,7 @@ translations:
         translations:
             alert-insecure-environment: Tu piekļūsti šai instancei izmantojot nedrošu savienojumu. Tu nevarēsi veidot vai lasīt ziņas.
             alert-secret-not-found: <strong>Ziņa nav atrasta!</strong>&hellip; - Ja ievadītā saite ir pareiza, tad ir beidzies ziņas glabāšanas laiks, vai arī tā jau vienreiz ir atvērta.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Neparedzēta sistēmas kļūda. Atvainojiet par sagādātajām neērtībām&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Šifrēt ziņu!
@@ -788,6 +798,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: De gegevens die je zocht bestaan niet (meer)&hellip; - Als je hier informatie verwachtte dan is de link mogelijk al door iemand anders bekeken!
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Er ging iets verkeerd, sorry&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Geheim aanmaken!
@@ -864,6 +875,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: De gegevens die je zocht bestaan niet (meer)&hellip; - Als je hier informatie verwachtte dan is de link mogelijk al door iemand anders bekeken!
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Er ging iets verkeerd, sorry&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Nieuwe vertrouwelijke info aanmaken!
@@ -941,6 +953,7 @@ translations:
         translations:
             alert-insecure-environment: Odwiedzasz tę instancję przez niezabezpieczone połączenie. Nie będziesz mógł tworzyć ani odczytywać sekretów.
             alert-secret-not-found: To nie jest sekret, którego szukasz&hellip; - Jeśli spodziewałeś się tu sekretu, to może być on zagrożony, ponieważ ktoś inny mógł już otworzyć ten link.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Coś poszło nie tak. Bardzo mi przykro&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Stwórz sekret!
@@ -1017,6 +1030,7 @@ translations:
         translations:
             alert-insecure-environment: Você está acessando esta instância usando uma conexão insegura. Não será possível criar ou ler segredos.
             alert-secret-not-found: Este não é o segredo que você está procurando&hellip; - Se você esperava que o segredo estivesse aqui, ele pode ter sido comprometido, pois alguém pode já ter aberto o link.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Algo deu errado. Pedimos desculpas por isso&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Criar segredo!
@@ -1094,6 +1108,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: Секрет недоступен&hellip; - Помните, он может быть скомпрометирован. Возможно кто-то другой уже открыл вашу ссылку.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Что-то пошло не так. Приносим свои извинения&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Создать секрет!
@@ -1171,6 +1186,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: Hemlighet hittades inte&hellip; - Om du förväntade dig att hemligheten skulle finnas här kan den vara röjd då någon annan kan ha öppnat denna länk tidigare.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Något gick fel. Jag ber om ursäkt för detta!&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Skapa hemlighet!
@@ -1248,6 +1264,7 @@ translations:
         translations:
             alert-insecure-environment: Bu örneğe güvenli olmayan bir bağlantı üzerinden erişiyorsunuz. Sır oluşturamaz veya okuyamazsınız.
             alert-secret-not-found: Aradığınız sır bu değil&hellip; - Sırrın burada olmasını bekliyorsanız, bu link başkası tarafından açılmış ve sırrınız tehlikede olabilir.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Bir şeyler ters gitti. Bunun için çok üzgünüm&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Sır oluştur!
@@ -1324,6 +1341,7 @@ translations:
         translations:
             alert-insecure-environment: Ви отримуєте доступ до цього екземпляра за допомогою незахищеного з'єднання. Ви не зможете створювати або читати секрети.
             alert-secret-not-found: Це не секрет, який ви шукаєте&hellip; - Якщо ви очікували, що секрет буде тут, він міг бути скомпрометований, оскільки хтось інший міг уже відкрити посилання.
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: Щось пішло не так. Ми дуже шкодуємо про це&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: Створіть секрет!
@@ -1400,6 +1418,7 @@ translations:
         translations:
             alert-insecure-environment: 您正在使用不安全的连接方式访问此实例。在此情况下，您将无法创建或读取机密信息。
             alert-secret-not-found: 没有找到该机密信息……如果您认为它本应出现在这里，那么它很可能已被泄露，因为有其他人访问了这个链接。
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: 出现了一些问题。对此我们深表歉意……
             btn-clear-message: Clear Note
             btn-create-secret: 创建机密信息！
@@ -1475,6 +1494,7 @@ translations:
         translations:
             alert-insecure-environment: This instance is accessed via an insecure connection. As a consequence, creating and reading secrets are both disabled.
             alert-secret-not-found: 這不是您正在尋找的機密&hellip; - 如果您期望機密會出現在這裡，它可能已經被泄漏了，因為可能有其他人已經打開了此連結。
+            alert-invalid-decryption-key: Invalid decryption key — please check the key and try again.
             alert-something-went-wrong: 看樣子出了一些問題，對此我非常抱歉&hellip;
             btn-clear-message: Clear Note
             btn-create-secret: 創建機密！

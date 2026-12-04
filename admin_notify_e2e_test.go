@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -162,6 +163,9 @@ func setupPhase9CEnvironment(t *testing.T) (
 		mailMu.Unlock()
 		return nil
 	})
+	smtpMailer.SetTestConnectionFunc(func(_ context.Context) (string, error) {
+		return "starttls", nil
+	})
 	api.SetSMTPMailer(smtpMailer)
 
 	authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, nil)
@@ -224,11 +228,20 @@ func verifyPhase9CNotifyAndReceipts(t *testing.T, baseURL string, emails *[]capt
 	_ = anonEmail.Body.Close()
 	assert.Equal(t, http.StatusUnauthorized, anonEmail.StatusCode)
 
-	respSmuggle := doBasicAuthRequest(t, http.MethodPost, baseURL+"/api/notify/email", "creator-user", "CreatorSecret!123", `{"recipient_email":"bob@example.com","secret_id":"`+created.SecretID+`|LEAKED_KEY"}`)
+	respSmuggle := doBasicAuthRequest(t, http.MethodPost, baseURL+"/api/notify/email", "creator-user", "CreatorSecret!123", `{"recipient_email":"bob@example.com","secret_id":"`+created.SecretID+`|LEAKED_KEY","notify_token":"`+created.NotifyToken+`"}`)
 	_ = respSmuggle.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, respSmuggle.StatusCode)
 
-	respValid := doBasicAuthRequest(t, http.MethodPost, baseURL+"/api/notify/email", "creator-user", "CreatorSecret!123", `{"recipient_email":"bob@example.com","secret_id":"`+created.SecretID+`"}`)
+	// Missing or cross-scoped receipt_token must be rejected to block fake secret_id spam and token confusion.
+	respMissingTok := doBasicAuthRequest(t, http.MethodPost, baseURL+"/api/notify/email", "creator-user", "CreatorSecret!123", `{"recipient_email":"bob@example.com","secret_id":"`+created.SecretID+`"}`)
+	_ = respMissingTok.Body.Close()
+	assert.Equal(t, http.StatusForbidden, respMissingTok.StatusCode)
+
+	respCrossTok := doBasicAuthRequest(t, http.MethodPost, baseURL+"/api/notify/email", "creator-user", "CreatorSecret!123", `{"recipient_email":"bob@example.com","secret_id":"`+created.SecretID+`","notify_token":"`+created.ReceiptToken+`"}`)
+	_ = respCrossTok.Body.Close()
+	assert.Equal(t, http.StatusForbidden, respCrossTok.StatusCode)
+
+	respValid := doBasicAuthRequest(t, http.MethodPost, baseURL+"/api/notify/email", "creator-user", "CreatorSecret!123", `{"recipient_email":"bob@example.com","secret_id":"`+created.SecretID+`","notify_token":"`+created.NotifyToken+`"}`)
 	_ = respValid.Body.Close()
 	require.Equal(t, http.StatusOK, respValid.StatusCode)
 
@@ -264,6 +277,10 @@ func TestPhase9CWebhooksDualChannelEmailReceiptsAndAdminE2E(t *testing.T) {
 	respNonAdmin := doBasicAuthRequest(t, http.MethodGet, srv.URL+"/api/admin/stats", "creator-user", "CreatorSecret!123", "")
 	_ = respNonAdmin.Body.Close()
 	assert.Equal(t, http.StatusForbidden, respNonAdmin.StatusCode)
+
+	respNonAdminSMTP := doBasicAuthRequest(t, http.MethodPost, srv.URL+"/api/admin/smtp/test", "creator-user", "CreatorSecret!123", `{}`)
+	_ = respNonAdminSMTP.Body.Close()
+	assert.Equal(t, http.StatusForbidden, respNonAdminSMTP.StatusCode)
 
 	verifyAdminE2EOperations(t, srv.URL)
 
@@ -304,6 +321,16 @@ func verifyAdminE2EOperations(t *testing.T, baseURL string) {
 	require.NoError(t, json.NewDecoder(respMeAdmin.Body).Decode(&meAdmin))
 	_ = respMeAdmin.Body.Close()
 	assert.Equal(t, true, meAdmin["isAdmin"])
+	assert.Equal(t, true, meAdmin["canSendEmail"])
+
+	respSMTPTest := doBasicAuthRequest(t, http.MethodPost, baseURL+"/api/admin/smtp/test", "ops-admin", "AdminSecret!123", `{"recipient_email":"ops@example.com"}`)
+	var smtpTestOut map[string]any
+	require.NoError(t, json.NewDecoder(respSMTPTest.Body).Decode(&smtpTestOut))
+	_ = respSMTPTest.Body.Close()
+	require.Equal(t, http.StatusOK, respSMTPTest.StatusCode)
+	assert.Equal(t, true, smtpTestOut["success"])
+	assert.Equal(t, "starttls", smtpTestOut["tls_mode"])
+	assert.Equal(t, true, smtpTestOut["test_email_sent"])
 
 	respStats := doBasicAuthRequest(t, http.MethodGet, baseURL+"/api/admin/stats", "ops-admin", "AdminSecret!123", "")
 	var stats map[string]any
@@ -346,4 +373,160 @@ func verifyAdminE2EOperations(t *testing.T, baseURL string) {
 		_ = json.NewDecoder(respAudit.Body).Decode(&payload)
 		return len(payload.Events) >= 4
 	}, 3*time.Second, 25*time.Millisecond)
+}
+
+func TestPhase9DSubnetRelayUnauthAndSMTPRBACE2E(t *testing.T) {
+	srv, sent := setupPhase9DSubnetRelayServer(t)
+
+	// Settings advertises smtpAllowUnauthenticated when enabled
+	respSettings := mustDoRequest(t, http.MethodGet, srv.URL+"/api/settings", nil, nil)
+	var settings map[string]any
+	require.NoError(t, json.NewDecoder(respSettings.Body).Decode(&settings))
+	_ = respSettings.Body.Close()
+	assert.Equal(t, true, settings["smtpNotificationsEnabled"])
+	assert.Equal(t, true, settings["smtpAllowUnauthenticated"])
+
+	// RBAC featurePolicies["smtp"] checks AllowedUsers vs denied OTS-Creators member
+	respMeBlocked := doBasicAuthRequest(t, http.MethodGet, srv.URL+"/api/auth/me", "no-smtp-user", "BlockedSecret!123", "")
+	var meBlocked map[string]any
+	require.NoError(t, json.NewDecoder(respMeBlocked.Body).Decode(&meBlocked))
+	_ = respMeBlocked.Body.Close()
+	assert.Equal(t, false, meBlocked["canSendEmail"])
+
+	respCreate := doBasicAuthRequest(t, http.MethodPost, srv.URL+"/api/create/raw", "creator-user", "CreatorSecret!123", "subnet-relay-secret")
+	var created apiResponse
+	require.NoError(t, json.NewDecoder(respCreate.Body).Decode(&created))
+	_ = respCreate.Body.Close()
+	require.Equal(t, http.StatusCreated, respCreate.StatusCode)
+	require.NotEmpty(t, created.NotifyToken)
+
+	// Denied by SMTP RBAC even with valid notify_token
+	bodyOK := `{"recipient_email":"bob@example.com","secret_id":"` + created.SecretID + `","notify_token":"` + created.NotifyToken + `"}`
+	respDenied := doBasicAuthRequest(t, http.MethodPost, srv.URL+"/api/notify/email", "no-smtp-user", "BlockedSecret!123", bodyOK)
+	_ = respDenied.Body.Close()
+	assert.Equal(t, http.StatusForbidden, respDenied.StatusCode)
+
+	assert.Equal(t, "/api/admin/smtp/test", audit.SanitizeAuditPath("/admin/smtp/test"))
+
+	// Baseline-unauthorized authenticated caller must NOT bypass SMTP RBAC as anonymous even with AllowUnauthenticated=true
+	respBaselineDenied := doBasicAuthRequest(t, http.MethodPost, srv.URL+"/api/notify/email", "outsider-user", "OutsiderSecret!123", bodyOK)
+	_ = respBaselineDenied.Body.Close()
+	assert.Equal(t, http.StatusForbidden, respBaselineDenied.StatusCode)
+
+	// Allowed anonymously when AllowUnauthenticated is enabled + valid notify_token + allowlisted domain (caps at MaxNotificationsPerSecret = 2)
+	bodyDisplay1 := `{"recipient_email":"Bob One <bob@example.com>","secret_id":"` + created.SecretID + `","notify_token":"` + created.NotifyToken + `"}`
+	bodyDisplay2 := `{"recipient_email":"Bob Two <bob@example.com>","secret_id":"` + created.SecretID + `","notify_token":"` + created.NotifyToken + `"}`
+	r1 := mustDoRequest(t, http.MethodPost, srv.URL+"/api/notify/email", map[string]string{"Content-Type": "application/json"}, strings.NewReader(bodyDisplay1))
+	_ = r1.Body.Close()
+	assert.Equal(t, http.StatusOK, r1.StatusCode)
+
+	r2 := doBasicAuthRequest(t, http.MethodPost, srv.URL+"/api/notify/email", "creator-user", "CreatorSecret!123", bodyDisplay2)
+	_ = r2.Body.Close()
+	assert.Equal(t, http.StatusOK, r2.StatusCode)
+
+	r3 := mustDoRequest(t, http.MethodPost, srv.URL+"/api/notify/email", map[string]string{"Content-Type": "application/json"}, strings.NewReader(bodyOK))
+	_ = r3.Body.Close()
+	assert.Equal(t, http.StatusTooManyRequests, r3.StatusCode)
+
+	// RFC 5322 display-name variations for the same recipient share the normalized recipientRateLimit bucket.
+	respCreate2 := doBasicAuthRequest(t, http.MethodPost, srv.URL+"/api/create/raw", "creator-user", "CreatorSecret!123", "subnet-relay-secret-2")
+	var created2 apiResponse
+	require.NoError(t, json.NewDecoder(respCreate2.Body).Decode(&created2))
+	_ = respCreate2.Body.Close()
+	bodyDisplay3 := `{"recipient_email":"Bob Three <bob@example.com>","secret_id":"` + created2.SecretID + `","notify_token":"` + created2.NotifyToken + `"}`
+	r4 := doBasicAuthRequest(t, http.MethodPost, srv.URL+"/api/notify/email", "creator-user", "CreatorSecret!123", bodyDisplay3)
+	_ = r4.Body.Close()
+	assert.Equal(t, http.StatusTooManyRequests, r4.StatusCode)
+	assert.Equal(t, 2, *sent)
+}
+
+func setupPhase9DSubnetRelayServer(t *testing.T) (*httptest.Server, *int) {
+	t.Helper()
+	store := memory.New()
+	api := NewAPI(store, testCollector)
+
+	usersPath := filepath.Join(t.TempDir(), "users.yaml")
+	localAuth := setupPhase9CLocalAuth(t, usersPath)
+	blockedHash, err := auth.HashPassword("BlockedSecret!123")
+	require.NoError(t, err)
+	require.NoError(t, localAuth.AddUser(auth.UserRecord{
+		Username: "no-smtp-user",
+		Provider: "local",
+		Hash:     blockedHash,
+		Email:    "nosmtp@example.com",
+		Groups:   []string{"OTS-Creators"},
+	}))
+	outsiderHash, err := auth.HashPassword("OutsiderSecret!123")
+	require.NoError(t, err)
+	require.NoError(t, localAuth.AddUser(auth.UserRecord{
+		Username: "outsider-user",
+		Provider: "local",
+		Hash:     outsiderHash,
+		Email:    "outsider@example.com",
+		Groups:   []string{"Guests"},
+	}))
+	require.NoError(t, localAuth.SaveUsers())
+
+	// Unauthenticated /api/notify/email without allowedRecipientDomains must fail closed unless allowOpenRecipients is explicit.
+	errOpen := api.ConfigureNotificationsWithAuth(auth.NotificationsConfig{
+		SMTP: auth.SMTPConfig{
+			Enabled:              true,
+			Host:                 "relay.internal",
+			Port:                 25,
+			From:                 "ots@example.com",
+			AllowUnauthenticated: true,
+		},
+	}, false)
+	require.Error(t, errOpen)
+
+	iamCfg := auth.IAMConfig{
+		Enabled:       true,
+		Connector:     "local",
+		UsersFilePath: usersPath,
+		Policy: auth.IAMPolicy{
+			DefaultPolicy: "deny",
+			AllowedGroups: []string{"OTS-Creators", "OTS-Admins"},
+			AdminGroups:   []string{"OTS-Admins"},
+			FeaturePolicies: map[string]auth.FeaturePolicy{
+				"smtp": {
+					AllowedGroups: []string{"OTS-Admins"},
+					AllowedUsers:  []string{"creator-user"},
+				},
+			},
+		},
+		Notifications: auth.NotificationsConfig{
+			SMTP: auth.SMTPConfig{
+				Enabled:                   true,
+				Host:                      "relay.internal",
+				Port:                      25,
+				From:                      "ots@example.com",
+				ExternalBaseURL:           "https://vault.example.com",
+				AllowedRecipientDomains:   []string{"example.com"},
+				AllowUnauthenticated:      true,
+				RecipientRateLimit:        2,
+				MaxNotificationsPerSecret: 2,
+			},
+		},
+	}
+
+	require.NoError(t, api.ConfigureNotificationsWithAuth(iamCfg.Notifications, iamCfg.Enabled))
+	sent := 0
+	api.smtpMailer.SetTestSendFunc(func(_ string, _ smtp.Auth, _ string, _ []string, _ []byte) error {
+		sent++
+		return nil
+	})
+
+	authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, nil)
+	require.NoError(t, err)
+	api.SetAuthMiddleware(authMW)
+
+	mux := http.NewServeMux()
+	api.MountAPI(mux)
+	srv := httptest.NewServer(authMW.Handler(mux))
+	t.Cleanup(func() {
+		srv.Close()
+		_ = api.Close()
+		_ = store.(io.Closer).Close()
+	})
+	return srv, &sent
 }

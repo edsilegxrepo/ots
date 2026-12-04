@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,13 +20,17 @@ import (
 
 const (
 	maxNotifyBodyBytes     = 4096
+	maxNotifySecretIDLen   = 128
+	notifyPurpose          = "notify"
 	receiptEmailTimeout    = 10 * time.Second
 	defaultReceiptTokenTTL = 24 * time.Hour
+	maxNotifyTrackTTL      = 31 * 24 * time.Hour
 )
 
 type notifyEmailRequest struct {
 	RecipientEmail string     `json:"recipient_email"`
 	SecretID       string     `json:"secret_id"` //#nosec:G117 // Key-free secret UUID only
+	NotifyToken    string     `json:"notify_token,omitempty"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 }
 
@@ -33,62 +38,129 @@ type notifyEmailRequest struct {
 func (a *APIServer) SetSMTPMailer(m *notify.SMTPMailer) {
 	a.notifyMu.Lock()
 	a.smtpMailer = m
+	if m != nil && a.notifySigner == nil {
+		if signer, err := notify.NewReceiptTokenSigner(""); err == nil {
+			a.notifySigner = signer
+		}
+	}
 	a.notifyMu.Unlock()
 }
 
-// handleNotifyEmail sends strictly the key-free Dual-Channel (#secret_id) link via server SMTP for authenticated callers.
+// handleNotifyEmail sends strictly the key-free Dual-Channel (#secret_id) link via server SMTP for permitted callers.
 func (a *APIServer) handleNotifyEmail(res http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	identity := auth.GetUserIdentity(r)
-	if identity == nil || identity.Username == "" {
-		a.jsonResponse(res, http.StatusUnauthorized, map[string]string{"error": "Authentication required for server email delivery"})
+	identity, mailer, signer, ok := a.authorizeAndLoadNotifyDeps(res, r, start)
+	if !ok {
+		return
+	}
+	if !a.enforceEmailRateLimit(res, r, identity) || !a.checkAuditReady(res) {
 		return
 	}
 
-	a.notifyMu.RLock()
-	mailer := a.smtpMailer
-	a.notifyMu.RUnlock()
-	if mailer == nil {
-		a.jsonResponse(res, http.StatusServiceUnavailable, map[string]string{"error": "Server SMTP notifications are not enabled"})
+	req, trimmedSecretID, expectedHash, ok := a.decodeAndValidateNotifyRequest(res, r, signer)
+	if !ok {
+		return
+	}
+	if !a.enforceRecipientRateLimit(res, req.RecipientEmail) {
+		return
+	}
+	if !a.reserveSecretNotifyQuota(expectedHash, req.ExpiresAt) {
+		a.jsonResponse(res, http.StatusTooManyRequests, map[string]string{"error": "Maximum notification email limit reached for this secret"})
 		return
 	}
 
-	if !a.enforceEmailRateLimit(res, identity) || !a.checkAuditReady(res) {
-		return
+	var senderName, senderEmail string
+	if identity != nil {
+		senderName = identity.Username
+		senderEmail = identity.Email
 	}
-
-	var req notifyEmailRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxNotifyBodyBytes)).Decode(&req); err != nil {
-		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "Invalid notification request payload"})
-		return
-	}
-
-	err := mailer.SendDualChannelEmail(r.Context(), notify.DualChannelEmailRequest{
+	if err := mailer.SendDualChannelEmail(r.Context(), notify.DualChannelEmailRequest{
 		RecipientEmail: req.RecipientEmail,
-		SecretID:       req.SecretID,
-		SenderName:     identity.Username,
-		SenderEmail:    identity.Email,
+		SecretID:       trimmedSecretID,
+		SenderName:     senderName,
+		SenderEmail:    senderEmail,
 		RequestBaseURL: a.resolveRequestOriginURL(r),
 		ExpiresAt:      req.ExpiresAt,
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, notify.ErrInvalidSecretID), errors.Is(err, notify.ErrInvalidRecipient), errors.Is(err, notify.ErrInvalidBaseURL):
-			a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		default:
-			a.errorResponse(res, http.StatusBadGateway, err, "sending Dual-Channel notification email")
-		}
+	}); err != nil {
+		a.releaseSecretNotifyQuota(expectedHash)
+		a.respondNotifySendError(res, err)
 		return
 	}
 
 	a.collector.CountNotificationSent()
-	if !a.emitSecretAudit(res, r, audit.EventNotificationSent, req.SecretID, 0, 0, nil, "dual_channel_email", http.StatusOK, start) {
+	if !a.emitSecretAudit(res, r, audit.EventNotificationSent, trimmedSecretID, 0, 0, nil, "dual_channel_email", http.StatusOK, start) {
 		return
 	}
 	a.jsonResponse(res, http.StatusOK, map[string]any{
 		"success": true,
 		"message": "Dual-Channel short link notification dispatched",
 	})
+}
+
+func (a *APIServer) authorizeAndLoadNotifyDeps(
+	res http.ResponseWriter,
+	r *http.Request,
+	start time.Time,
+) (*auth.UserIdentity, *notify.SMTPMailer, *notify.ReceiptTokenSigner, bool) {
+	identity := auth.GetUserIdentity(r)
+	if identity == nil || identity.Username == "" {
+		if !a.allowsUnauthenticatedNotify() {
+			a.jsonResponse(res, http.StatusUnauthorized, map[string]string{"error": "Authentication required for server email delivery"})
+			return nil, nil, nil, false
+		}
+	} else if a.authMW != nil && a.authMW.RBAC() != nil && !a.authMW.RBAC().IsFeatureAllowed(identity, "smtp") {
+		_ = a.emitSecretAudit(nil, r, audit.EventAuthzDenied, "", 0, 0, nil, "dual_channel_email", http.StatusForbidden, start)
+		a.jsonResponse(res, http.StatusForbidden, map[string]string{"error": "Forbidden: SMTP email delivery is restricted by RBAC policy"})
+		return nil, nil, nil, false
+	}
+
+	a.notifyMu.RLock()
+	mailer := a.smtpMailer
+	signer := a.notifySigner
+	a.notifyMu.RUnlock()
+	if mailer == nil {
+		a.jsonResponse(res, http.StatusServiceUnavailable, map[string]string{"error": "Server SMTP notifications are not enabled"})
+		return nil, nil, nil, false
+	}
+	if signer == nil {
+		a.jsonResponse(res, http.StatusServiceUnavailable, map[string]string{"error": "Notification token signer is not initialized"})
+		return nil, nil, nil, false
+	}
+	return identity, mailer, signer, true
+}
+
+func (a *APIServer) decodeAndValidateNotifyRequest(
+	res http.ResponseWriter,
+	r *http.Request,
+	signer *notify.ReceiptTokenSigner,
+) (req notifyEmailRequest, trimmedSecretID, expectedHash string, ok bool) {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxNotifyBodyBytes)).Decode(&req); err != nil {
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "Invalid notification request payload"})
+		return notifyEmailRequest{}, "", "", false
+	}
+
+	trimmedSecretID = strings.TrimSpace(req.SecretID)
+	if trimmedSecretID == "" || len(trimmedSecretID) > maxNotifySecretIDLen || strings.ContainsAny(trimmedSecretID, "|#?/&\\ \t\r\n:") {
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": notify.ErrInvalidSecretID.Error()})
+		return notifyEmailRequest{}, "", "", false
+	}
+
+	expectedHash = audit.HashResourceID(trimmedSecretID)
+	tokenHash, tokenOK := signer.VerifyScoped(req.NotifyToken, notifyPurpose)
+	if !tokenOK || tokenHash == "" || tokenHash != expectedHash {
+		a.jsonResponse(res, http.StatusForbidden, map[string]string{"error": "Invalid, missing, or expired notification token for this secret"})
+		return notifyEmailRequest{}, "", "", false
+	}
+	return req, trimmedSecretID, expectedHash, true
+}
+
+func (a *APIServer) respondNotifySendError(res http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, notify.ErrInvalidSecretID), errors.Is(err, notify.ErrInvalidRecipient), errors.Is(err, notify.ErrInvalidBaseURL):
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		a.errorResponse(res, http.StatusBadGateway, err, "sending Dual-Channel notification email")
+	}
 }
 
 // handleReceiptStatus verifies an HMAC-signed receipt token and returns live secret status without leaking PII or secrets.
@@ -160,20 +232,142 @@ func (a *APIServer) dispatchReceiptEmailAsync(ctx context.Context, rec notify.Re
 	})
 }
 
-func (a *APIServer) enforceEmailRateLimit(res http.ResponseWriter, identity *auth.UserIdentity) bool {
+func (a *APIServer) allowsUnauthenticatedNotify() bool {
+	if a.authMW == nil || !a.authMW.Enabled() {
+		return true
+	}
+	a.notifyMu.RLock()
+	allow := a.smtpAllowUnauth
+	a.notifyMu.RUnlock()
+	return allow
+}
+
+func (a *APIServer) issueNotifyToken(secretID string, expiresAt *time.Time) string {
+	a.notifyMu.RLock()
+	signer := a.notifySigner
+	a.notifyMu.RUnlock()
+	if signer == nil || strings.TrimSpace(secretID) == "" {
+		return ""
+	}
+	exp := time.Now().UTC().Add(defaultReceiptTokenTTL)
+	if expiresAt != nil && !expiresAt.IsZero() {
+		exp = *expiresAt
+	}
+	tok, err := signer.SignScoped(audit.HashResourceID(secretID), notifyPurpose, exp)
+	if err != nil {
+		ensureLogger(a.logger).Warn("signing notification token", "error", err)
+		return ""
+	}
+	return tok
+}
+
+func (a *APIServer) enforceEmailRateLimit(res http.ResponseWriter, r *http.Request, identity *auth.UserIdentity) bool {
 	a.rateMu.RLock()
 	limiter := a.emailLimiter
 	a.rateMu.RUnlock()
-	if limiter == nil || identity == nil {
+	if limiter == nil {
 		return true
 	}
-	key := "email:" + strings.ToLower(identity.Provider) + ":" + strings.ToLower(identity.Username)
+	key := "ip:" + getClientIP(r)
+	if identity != nil && identity.Username != "" {
+		key = "email:" + strings.ToLower(identity.Provider) + ":" + strings.ToLower(identity.Username)
+	}
 	if allowed, retryAfter := limiter.AllowWithRetryAfter(key); !allowed {
 		res.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
 		a.jsonResponse(res, http.StatusTooManyRequests, map[string]string{"error": "Email notification rate limit exceeded"})
 		return false
 	}
 	return true
+}
+
+func (a *APIServer) enforceRecipientRateLimit(res http.ResponseWriter, recipientEmail string) bool {
+	a.rateMu.RLock()
+	limiter := a.recipientLimiter
+	a.rateMu.RUnlock()
+	trimmed := strings.TrimSpace(recipientEmail)
+	if limiter == nil || trimmed == "" {
+		return true
+	}
+	normalized := strings.ToLower(trimmed)
+	if parsed, err := mail.ParseAddress(trimmed); err == nil && parsed.Address != "" {
+		normalized = strings.ToLower(strings.TrimSpace(parsed.Address))
+	}
+	if allowed, retryAfter := limiter.AllowWithRetryAfter("rcpt:" + normalized); !allowed {
+		res.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
+		a.jsonResponse(res, http.StatusTooManyRequests, map[string]string{"error": "Recipient notification cooldown exceeded"})
+		return false
+	}
+	return true
+}
+
+func (a *APIServer) reserveSecretNotifyQuota(secretHash string, expiresAt *time.Time) bool {
+	a.notifyMu.RLock()
+	limit := a.maxNotifyPerSecret
+	a.notifyMu.RUnlock()
+	if limit <= 0 {
+		limit = defaultMaxNotifyPerSecret
+	}
+
+	now := time.Now().UTC()
+	exp := now.Add(defaultReceiptTokenTTL)
+	maxExp := now.Add(maxNotifyTrackTTL)
+	if expiresAt != nil && expiresAt.After(now) {
+		exp = *expiresAt
+		if exp.After(maxExp) {
+			exp = maxExp
+		}
+	}
+
+	a.secretNotifyMu.Lock()
+	defer a.secretNotifyMu.Unlock()
+	if a.secretNotifyCounts == nil {
+		a.secretNotifyCounts = make(map[string]secretNotifyState)
+	}
+	if _, exists := a.secretNotifyCounts[secretHash]; !exists && len(a.secretNotifyCounts) >= maxTrackedNotifySecrets {
+		evictSecretNotifyOverflowLocked(a.secretNotifyCounts, now)
+	}
+	st := a.secretNotifyCounts[secretHash]
+	if !st.expiresAt.IsZero() && now.After(st.expiresAt) {
+		st = secretNotifyState{}
+	}
+	if st.count >= limit {
+		return false
+	}
+	st.count++
+	st.expiresAt = exp
+	a.secretNotifyCounts[secretHash] = st
+	return true
+}
+
+func evictSecretNotifyOverflowLocked(counts map[string]secretNotifyState, now time.Time) {
+	var oldestKey string
+	var oldestExp time.Time
+	for k, st := range counts {
+		if now.After(st.expiresAt) {
+			delete(counts, k)
+			continue
+		}
+		if oldestKey == "" || st.expiresAt.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = st.expiresAt
+		}
+	}
+	if len(counts) >= maxTrackedNotifySecrets && oldestKey != "" {
+		delete(counts, oldestKey)
+	}
+}
+
+func (a *APIServer) releaseSecretNotifyQuota(secretHash string) {
+	a.secretNotifyMu.Lock()
+	defer a.secretNotifyMu.Unlock()
+	if st, ok := a.secretNotifyCounts[secretHash]; ok && st.count > 0 {
+		st.count--
+		if st.count == 0 {
+			delete(a.secretNotifyCounts, secretHash)
+		} else {
+			a.secretNotifyCounts[secretHash] = st
+		}
+	}
 }
 
 func (a *APIServer) hasWebhookDispatcher() bool {

@@ -58,7 +58,7 @@
                     :class="['nav-link', { active: activeTab === tab.id }]"
                     type="button"
                     role="tab"
-                    @click="activeTab = tab.id"
+                    @click="activeTab = tab.id; mailtoFallbackNotice = ''"
                   >
                     <i :class="[tab.iconClass, 'me-1']" /> {{ tab.navLabel }}
                   </button>
@@ -159,6 +159,60 @@
                   v-html="sanitizePreviewHTML(currentTab.content)"
                 />
                 <!-- eslint-enable vue/no-v-html -->
+                <div
+                  v-if="activeTab === 'dual-link' && serverEmailAvailable"
+                  class="card bg-body-tertiary border mb-2"
+                >
+                  <div class="card-body p-2">
+                    <form
+                      class="row g-2 align-items-center"
+                      @submit.prevent="sendModalChannelOneEmail"
+                    >
+                      <div class="col-sm">
+                        <input
+                          id="otsModalDualChannelEmailInput"
+                          v-model.trim="modalRecipientEmail"
+                          class="form-control form-control-sm"
+                          type="email"
+                          placeholder="Send Channel-1 short link via OTS Server Email (key excluded)"
+                          required
+                        >
+                      </div>
+                      <div class="col-sm-auto">
+                        <button
+                          id="otsModalSendDualChannelEmailBtn"
+                          type="submit"
+                          class="btn btn-primary btn-sm"
+                          :disabled="modalEmailSending"
+                        >
+                          <i class="fas fa-paper-plane me-1" />
+                          {{ modalEmailSending ? 'Sending...' : 'Send via Server Email' }}
+                        </button>
+                      </div>
+                    </form>
+                    <div
+                      v-if="modalEmailFeedback"
+                      :class="['small mt-1', modalEmailError ? 'text-danger' : 'text-success']"
+                    >
+                      {{ modalEmailFeedback }}
+                    </div>
+                  </div>
+                </div>
+                <div
+                  v-if="mailtoFallbackNotice"
+                  id="otsMailtoFallbackAlert"
+                  class="alert alert-warning py-2 px-3 small mb-2"
+                  role="alert"
+                >
+                  <i class="fas fa-clipboard-check me-1" /> {{ mailtoFallbackNotice }}
+                </div>
+                <div
+                  v-if="activeTab === 'dual-key' || activeTab === 'dual-combined'"
+                  id="otsMailtoChannelGuardNotice"
+                  class="small text-secondary mb-2"
+                >
+                  <i class="fas fa-shield-halved me-1" /> Share Channel-2 decryption keys via chat, SMS, or copy — email launch is disabled here to protect 2-phase separation.
+                </div>
                 <div class="d-flex flex-wrap justify-content-end gap-2">
                   <button
                     v-if="selectedFormat === 'html'"
@@ -180,13 +234,27 @@
                     <i :class="copyRichSuccess ? 'fas fa-check me-1' : 'fas fa-wand-magic-sparkles me-1'" />
                     {{ copyRichSuccess ? 'Copied Formatted HTML!' : 'Copy Formatted HTML' }}
                   </button>
-                  <a
-                    class="btn btn-outline-primary shadow-sm"
-                    :href="mailtoHref"
-                    title="Open delivery message in default email client"
-                  >
-                    <i class="fas fa-envelope me-1" /> Open Email Client
-                  </a>
+                  <template v-if="mailtoAllowedOnTab">
+                    <a
+                      v-if="!mailtoMeta.tooLong"
+                      id="otsOpenEmailClientBtn"
+                      class="btn btn-outline-primary shadow-sm"
+                      :href="mailtoMeta.href"
+                      title="Open plain-text draft in desktop email app (best-effort; requires OS mail handler)"
+                    >
+                      <i class="fas fa-envelope me-1" /> Open Email Client
+                    </a>
+                    <button
+                      v-else
+                      id="otsOpenEmailClientBtn"
+                      type="button"
+                      class="btn btn-outline-warning shadow-sm"
+                      title="Message exceeds 1,800-character mailto URL limit — click to copy full untruncated message"
+                      @click="copyOversizedMailtoFallback"
+                    >
+                      <i class="fas fa-copy me-1" /> Copy Full Message (Too Long for Email Link)
+                    </button>
+                  </template>
                   <app-clipboard-button
                     :content="currentTab.content"
                     :title="currentTab.copyTitle"
@@ -213,8 +281,10 @@
 </template>
 
 <script lang="ts">
+import { canUseServerEmail, extractSecretIdFromURL, sendChannelOneServerEmail } from '../notify'
 import { escapeHTML, sanitizeURL } from '../helpers'
 import AppClipboardButton from './clipboard-button.vue'
+import { authState } from '../auth'
 import { defineComponent } from 'vue'
 import DOMPurify from 'dompurify'
 
@@ -222,6 +292,10 @@ export default defineComponent({
   components: { AppClipboardButton },
 
   computed: {
+    authState() {
+      return authState
+    },
+
     combinedChatTemplate(): string {
       const expNote = this.burnTime
         ? `Secret expires on ${this.burnTime}.`
@@ -500,28 +574,35 @@ export default defineComponent({
       return 'Configured retention policy'
     },
 
-    mailtoHref(): string {
+    mailtoAllowedOnTab(): boolean {
+      return this.activeTab === 'full-link' || this.activeTab === 'dual-link'
+    },
+
+    mailtoMeta(): { href: string; plainText: string; tooLong: boolean } {
       const subject = `Confidential One-Time Secret [${this.secretId}]`
       const raw = this.currentTab?.content || this.fullLinkTemplate
-      const fullBody = this.selectedFormat === 'html'
+      const plainText = this.selectedFormat === 'html'
         ? this.stripHTMLToPlainText(raw)
         : raw
-      const baseHref = `mailto:?subject=${encodeURIComponent(subject)}&body=`
-      const maxHrefLen = 1800
-      let encodedBody = encodeURIComponent(fullBody)
-      if (baseHref.length + encodedBody.length > maxHrefLen) {
-        let truncated = fullBody.slice(0, 600)
-        while (truncated.length > 0 && baseHref.length + encodeURIComponent(`${truncated}\n\n[Truncated — use Copy button]`).length > maxHrefLen) {
-          truncated = truncated.slice(0, Math.floor(truncated.length * 0.8))
-        }
-        encodedBody = encodeURIComponent(`${truncated}\n\n[Truncated — use Copy button]`)
+      const href = `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(plainText)}`
+      return {
+        href,
+        plainText,
+        tooLong: href.length > 1800,
       }
-      return `${baseHref}${encodedBody}`
+    },
+
+    resolvedSecretId(): string {
+      return this.secretIdProp || extractSecretIdFromURL(this.shortUrl || this.secretUrl)
     },
 
     secretId(): string {
       const match = this.secretUrl.match(/#([a-f0-9-]+)/i)
       return match ? match[1].substring(0, 8) : 'ID'
+    },
+
+    serverEmailAvailable(): boolean {
+      return canUseServerEmail(this.authState)
     },
   },
 
@@ -530,6 +611,11 @@ export default defineComponent({
       activeTab: 'full-link',
       copyRichSuccess: false,
       copyRichTimeout: null as number | null,
+      mailtoFallbackNotice: '',
+      modalEmailError: false,
+      modalEmailFeedback: '',
+      modalEmailSending: false,
+      modalRecipientEmail: '',
       selectedFormat: 'text', // "text", "html", "md", "json"
       showHTMLCode: false,
       showModal: false,
@@ -572,8 +658,42 @@ export default defineComponent({
       }
     },
 
+    async copyOversizedMailtoFallback(): Promise<void> {
+      const text = this.mailtoMeta.plainText
+      try {
+        await navigator.clipboard.writeText(text)
+        this.mailtoFallbackNotice = 'Message exceeds the 1,800-character mailto link limit — full text copied to clipboard so your secret link is not truncated.'
+      } catch {
+        this.mailtoFallbackNotice = 'Message exceeds the 1,800-character mailto link limit — please use the Copy button to avoid truncating your secret link.'
+      }
+    },
+
     sanitizePreviewHTML(html: string): string {
       return DOMPurify.sanitize(html || '')
+    },
+
+    async sendModalChannelOneEmail(): Promise<void> {
+      const targetEmail = this.modalRecipientEmail
+      if (!targetEmail || this.modalEmailSending) {
+        return
+      }
+      this.modalEmailSending = true
+      this.modalEmailFeedback = ''
+      this.modalEmailError = false
+      const result = await sendChannelOneServerEmail({
+        expiresAt: this.expiresAt,
+        notifyToken: this.notifyToken,
+        recipientEmail: targetEmail,
+        secretId: this.resolvedSecretId,
+      })
+      this.modalEmailSending = false
+      if (!result.ok) {
+        this.modalEmailError = true
+        this.modalEmailFeedback = result.error || 'Failed to dispatch Channel-1 notification email'
+        return
+      }
+      this.modalEmailFeedback = `Channel-1 link emailed to ${targetEmail} (key excluded) — share Channel-2 Key separately.`
+      this.modalRecipientEmail = ''
     },
 
     stripHTMLToPlainText(html: string): string {
@@ -602,6 +722,18 @@ export default defineComponent({
       default: null,
       required: false,
       type: Date,
+    },
+
+    notifyToken: {
+      default: '',
+      required: false,
+      type: String,
+    },
+
+    secretIdProp: {
+      default: '',
+      required: false,
+      type: String,
     },
 
     secretUrl: {

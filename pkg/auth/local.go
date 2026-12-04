@@ -163,11 +163,11 @@ func (la *LocalAuthenticator) ListUsers() []UserRecord {
 	return result
 }
 
-// LoadUsers reads and parses users.yaml from disk.
+// LoadUsers reads and parses users.yaml from disk with transient file-operation retries.
 func (la *LocalAuthenticator) LoadUsers() error {
 	la.lock.Lock()
 	defer la.lock.Unlock()
-	return la.loadUsersLocked()
+	return la.loadUsersWithRetryLocked()
 }
 
 // ResolveActiveIdentity reloads users.yaml if modified and returns the current identity if active and local.

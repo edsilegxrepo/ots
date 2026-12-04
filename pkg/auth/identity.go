@@ -32,9 +32,10 @@ type UserDirectory struct {
 	Users []UserRecord `yaml:"users" json:"users"`
 }
 
-// FeaturePolicy defines capability-specific group permissions in iam.yaml.
+// FeaturePolicy defines capability-specific group and user permissions in iam.yaml.
 type FeaturePolicy struct {
 	AllowedGroups []string `yaml:"allowedGroups" json:"allowedGroups"`
+	AllowedUsers  []string `yaml:"allowedUsers,omitempty" json:"allowedUsers,omitempty"`
 	MaxSizeBytes  int64    `yaml:"maxSizeBytes,omitempty" json:"maxSizeBytes,omitempty"`
 }
 
@@ -60,18 +61,25 @@ type WebhookConfig struct {
 
 // SMTPConfig configures server-side Dual-Channel (#secret_id only) notification and Read Receipt emails.
 type SMTPConfig struct {
-	Enabled                 bool     `yaml:"enabled" json:"enabled"`
-	Host                    string   `yaml:"host" json:"host"`
-	Port                    int      `yaml:"port" json:"port"`
-	Username                string   `yaml:"username,omitempty" json:"username,omitempty"`
-	Password                string   `yaml:"password,omitempty" json:"password,omitempty"` //#nosec:G117 // SMTP credential
-	From                    string   `yaml:"from" json:"from"`
-	ExternalBaseURL         string   `yaml:"externalBaseUrl,omitempty" json:"externalBaseUrl,omitempty"`
-	AllowedRecipientDomains []string `yaml:"allowedRecipientDomains,omitempty" json:"allowedRecipientDomains,omitempty"`
-	UserEmailRateLimit      int      `yaml:"userEmailRateLimit,omitempty" json:"userEmailRateLimit,omitempty"`
-	UserEmailWindowSeconds  int      `yaml:"userEmailWindowSeconds,omitempty" json:"userEmailWindowSeconds,omitempty"`
-	ImplicitTLS             bool     `yaml:"implicitTls,omitempty" json:"implicitTls,omitempty"`
-	AllowInsecureTLS        bool     `yaml:"allowInsecureTls,omitempty" json:"allowInsecureTls,omitempty"`
+	Enabled                   bool     `yaml:"enabled" json:"enabled"`
+	Host                      string   `yaml:"host" json:"host"`
+	Port                      int      `yaml:"port" json:"port"`
+	Username                  string   `yaml:"username,omitempty" json:"username,omitempty"`
+	Password                  string   `yaml:"password,omitempty" json:"password,omitempty"` //#nosec:G117 // SMTP credential
+	From                      string   `yaml:"from" json:"from"`
+	ExternalBaseURL           string   `yaml:"externalBaseUrl,omitempty" json:"externalBaseUrl,omitempty"`
+	AllowedRecipientDomains   []string `yaml:"allowedRecipientDomains,omitempty" json:"allowedRecipientDomains,omitempty"`
+	UserEmailRateLimit        int      `yaml:"userEmailRateLimit,omitempty" json:"userEmailRateLimit,omitempty"`
+	UserEmailWindowSeconds    int      `yaml:"userEmailWindowSeconds,omitempty" json:"userEmailWindowSeconds,omitempty"`
+	RecipientRateLimit        int      `yaml:"recipientRateLimit,omitempty" json:"recipientRateLimit,omitempty"`
+	RecipientWindowSeconds    int      `yaml:"recipientWindowSeconds,omitempty" json:"recipientWindowSeconds,omitempty"`
+	MaxNotificationsPerSecret int      `yaml:"maxNotificationsPerSecret,omitempty" json:"maxNotificationsPerSecret,omitempty"`
+	AllowUnauthenticated      bool     `yaml:"allowUnauthenticated,omitempty" json:"allowUnauthenticated,omitempty"`
+	AllowOpenRecipients       bool     `yaml:"allowOpenRecipients,omitempty" json:"allowOpenRecipients,omitempty"`
+	RequireTLS                bool     `yaml:"requireTls,omitempty" json:"requireTls,omitempty"`
+	NotifySigningSecret       string   `yaml:"notifySigningSecret,omitempty" json:"notifySigningSecret,omitempty"` //#nosec:G117 // HMAC signing secret
+	ImplicitTLS               bool     `yaml:"implicitTls,omitempty" json:"implicitTls,omitempty"`
+	AllowInsecureTLS          bool     `yaml:"allowInsecureTls,omitempty" json:"allowInsecureTls,omitempty"`
 }
 
 // ReadReceiptConfig configures signed status tracking and reveal notifications.

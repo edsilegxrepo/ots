@@ -47,20 +47,22 @@ import (
 )
 
 const (
-	scriptNonceSize        = 32
-	defaultLogFileMode     = 0o644
-	defaultSecretExpirySec = 86400
-	serverHeaderTimeout    = 5 * time.Second
-	serverIOTimeout        = 2 * time.Minute
-	serverIdleTimeout      = 120 * time.Second
-	serverShutdownGrace    = 10 * time.Second
-	maxHTTPHeaderBytes     = 1 << 20 // 1 MiB
-	ExitSuccess            = 0
-	ExitConfigError        = 2
-	ExitNetworkError       = 3
-	ExitStorageError       = 4
-	ExitAuthError          = 5
-	ExitFileIOError        = 6
+	scriptNonceSize         = 32
+	defaultLogFileMode      = 0o644
+	defaultSecretExpirySec  = 86400
+	serverHeaderTimeout     = 5 * time.Second
+	serverIOTimeout         = 2 * time.Minute
+	serverIdleTimeout       = 120 * time.Second
+	serverShutdownGrace     = 10 * time.Second
+	smtpStartupProbeTimeout = 5 * time.Second
+	defaultSMTPFlagPort     = 587
+	maxHTTPHeaderBytes      = 1 << 20 // 1 MiB
+	ExitSuccess             = 0
+	ExitConfigError         = 2
+	ExitNetworkError        = 3
+	ExitStorageError        = 4
+	ExitAuthError           = 5
+	ExitFileIOError         = 6
 )
 
 type serverConfig struct {
@@ -81,6 +83,19 @@ type serverConfig struct {
 	KeyFile            string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
 	IAMConfigFile      string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
 	UserRateLimit      int    `flag:"user-rate-limit" default:"0" description:"Maximum secret creations per minute per authenticated user (0 = disabled or IAM policy)"`
+	SMTPEnabled        bool   `flag:"smtp-enabled" default:"false" description:"Enable standalone server-side Dual-Channel (#secret_id only) SMTP notifications"`
+	SMTPHost           string `flag:"smtp-host" default:"" description:"SMTP relay host"`
+	SMTPPort           int    `flag:"smtp-port" default:"587" description:"SMTP relay port"`
+	SMTPUsername       string `flag:"smtp-username" default:"" description:"Optional SMTP AUTH username (omit for subnet-based NO-AUTH relay)"`
+	SMTPPassword       string `flag:"smtp-password" default:"" description:"Optional SMTP AUTH password"` //#nosec:G117 // CLI/env SMTP credential
+	SMTPFrom           string `flag:"smtp-from" default:"" description:"SMTP From sender address"`
+	SMTPBaseURL        string `flag:"smtp-external-base-url" default:"" description:"Canonical HTTPS base URL used in Channel-1 emails"`
+	SMTPAllowedDomains string `flag:"smtp-allowed-domains" default:"" description:"Comma-separated recipient domain allowlist"`
+	SMTPAllowUnauth    bool   `flag:"smtp-allow-unauthenticated" default:"false" description:"Allow /api/notify/email without OTS login when IAM is enabled"`
+	SMTPAllowOpenRcpts bool   `flag:"smtp-allow-open-recipients" default:"false" description:"Allow unauthenticated SMTP without allowedRecipientDomains (open relay risk)"`
+	SMTPRequireTLS     bool   `flag:"smtp-require-tls" default:"false" description:"Require STARTTLS or ImplicitTLS even when SMTP AUTH is disabled"`
+	SMTPImplicitTLS    bool   `flag:"smtp-implicit-tls" default:"false" description:"Connect to SMTP relay over implicit TLS (SMTPS port 465)"`
+	SMTPInsecureTLS    bool   `flag:"smtp-allow-insecure-tls" default:"false" description:"Skip SMTP TLS certificate verification (lab/self-signed relays only)"`
 }
 
 // Server encapsulates runtime HTTP dependencies without relying on implicit package state inside handlers.
@@ -191,6 +206,19 @@ func parseFlags() error {
 	flagSet.StringVar(&cfg.KeyFile, "key-file", getEnvOrDefault("KEY_FILE", ""), "Path to TLS key")
 	flagSet.StringVar(&cfg.IAMConfigFile, "iam-config", getEnvOrDefault("IAM_CONFIG", ""), "Path to IAM config file")
 	flagSet.IntVar(&cfg.UserRateLimit, "user-rate-limit", int(getEnvOrDefaultInt64("OTS_USER_RATE_LIMIT", 0)), "Maximum secret creations per minute per authenticated user")
+	flagSet.BoolVar(&cfg.SMTPEnabled, "smtp-enabled", getEnvOrDefaultBool("SMTP_ENABLED", false), "Enable standalone server-side Dual-Channel SMTP notifications")
+	flagSet.StringVar(&cfg.SMTPHost, "smtp-host", getEnvOrDefault("SMTP_HOST", ""), "SMTP relay host")
+	flagSet.IntVar(&cfg.SMTPPort, "smtp-port", int(getEnvOrDefaultInt64("SMTP_PORT", defaultSMTPFlagPort)), "SMTP relay port")
+	flagSet.StringVar(&cfg.SMTPUsername, "smtp-username", getEnvOrDefault("SMTP_USERNAME", ""), "Optional SMTP AUTH username")
+	flagSet.StringVar(&cfg.SMTPPassword, "smtp-password", getEnvOrDefault("SMTP_PASSWORD", ""), "Optional SMTP AUTH password")
+	flagSet.StringVar(&cfg.SMTPFrom, "smtp-from", getEnvOrDefault("SMTP_FROM", ""), "SMTP From sender address")
+	flagSet.StringVar(&cfg.SMTPBaseURL, "smtp-external-base-url", getEnvOrDefault("SMTP_EXTERNAL_BASE_URL", ""), "Canonical HTTPS base URL for Channel-1 links")
+	flagSet.StringVar(&cfg.SMTPAllowedDomains, "smtp-allowed-domains", getEnvOrDefault("SMTP_ALLOWED_RECIPIENT_DOMAINS", ""), "Comma-separated recipient domain allowlist")
+	flagSet.BoolVar(&cfg.SMTPAllowUnauth, "smtp-allow-unauthenticated", getEnvOrDefaultBool("SMTP_ALLOW_UNAUTHENTICATED", false), "Allow /api/notify/email without OTS user login")
+	flagSet.BoolVar(&cfg.SMTPAllowOpenRcpts, "smtp-allow-open-recipients", getEnvOrDefaultBool("SMTP_ALLOW_OPEN_RECIPIENTS", false), "Allow unauthenticated SMTP without allowedRecipientDomains")
+	flagSet.BoolVar(&cfg.SMTPRequireTLS, "smtp-require-tls", getEnvOrDefaultBool("SMTP_REQUIRE_TLS", false), "Require STARTTLS/ImplicitTLS even without SMTP AUTH")
+	flagSet.BoolVar(&cfg.SMTPImplicitTLS, "smtp-implicit-tls", getEnvOrDefaultBool("SMTP_IMPLICIT_TLS", false), "Use implicit TLS (SMTPS) for SMTP relay")
+	flagSet.BoolVar(&cfg.SMTPInsecureTLS, "smtp-allow-insecure-tls", getEnvOrDefaultBool("SMTP_ALLOW_INSECURE_TLS", false), "Skip SMTP TLS certificate verification")
 
 	if !flag.Parsed() {
 		if err := flagSet.Parse(os.Args[1:]); err != nil {
@@ -410,6 +438,7 @@ func startAndServe(logger *slog.Logger) int {
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
 	var bgWG sync.WaitGroup
+	launchStartupSMTPProbe(rootCtx, api, &bgWG, log)
 	bgWG.Go(func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
@@ -429,6 +458,27 @@ func startAndServe(logger *slog.Logger) int {
 	}()
 
 	return serveAndShutdown(rootCtx, server, stopSignals, log)
+}
+
+func launchStartupSMTPProbe(rootCtx context.Context, api *APIServer, bgWG *sync.WaitGroup, log *slog.Logger) {
+	if api == nil {
+		return
+	}
+	api.notifyMu.RLock()
+	startupMailer := api.smtpMailer
+	api.notifyMu.RUnlock()
+	if startupMailer == nil {
+		return
+	}
+	bgWG.Go(func() {
+		probeCtx, probeCancel := context.WithTimeout(rootCtx, smtpStartupProbeTimeout)
+		defer probeCancel()
+		if res, probeErr := startupMailer.TestConnection(probeCtx, ""); probeErr != nil {
+			log.Warn("SMTP relay startup connectivity check failed", "error", probeErr)
+		} else {
+			log.Info("SMTP relay startup connectivity check succeeded", "host", res.Host, "port", res.Port, "tls_mode", res.TLSMode, "authenticated", res.Authenticated)
+		}
+	})
 }
 
 func serveAndShutdown(rootCtx context.Context, server *http.Server, stopSignals context.CancelFunc, logger *slog.Logger) int {
@@ -667,6 +717,11 @@ func (s *Server) handler() (http.Handler, int, error) {
 			return nil, code, iamErr
 		}
 		hdl = iamHdl
+	} else if s.api != nil && (s.cfg.SMTPEnabled || strings.TrimSpace(s.cfg.SMTPHost) != "") {
+		notifCfg := mergeNotificationsConfig(auth.NotificationsConfig{}, s.cfg)
+		if notifyErr := s.api.ConfigureNotificationsWithAuth(notifCfg, false); notifyErr != nil {
+			return nil, ExitConfigError, fmt.Errorf("configuring standalone SMTP notifications: %w", notifyErr)
+		}
 	}
 
 	hdl = http.NewCrossOriginProtection().Handler(hdl)
@@ -713,7 +768,9 @@ func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
 	authMW.WithCookieSecurity(s.cfg.EnableTLS, isTrustedProxyRequest)
 	if s.api != nil {
 		s.api.SetAdminUserDirectory(localAuth)
-		if notifyErr := s.api.ConfigureNotifications(iamCfg.Notifications); notifyErr != nil {
+		mergedNotif := mergeNotificationsConfig(iamCfg.Notifications, s.cfg)
+		authMW.RBAC().SetAllowUnauthenticatedNotify(mergedNotif.SMTP.AllowUnauthenticated)
+		if notifyErr := s.api.ConfigureNotificationsWithAuth(mergedNotif, iamCfg.Enabled); notifyErr != nil {
 			_ = authMW.Close()
 			return nil, ExitConfigError, fmt.Errorf("configuring IAM notifications: %w", notifyErr)
 		}
@@ -740,4 +797,49 @@ func resolveLocalAuthenticator(iamCfg auth.IAMConfig, logger *slog.Logger) (*aut
 		return nil, nil //nolint:nilnil // Optional users file warning should not abort non-local connector startup
 	}
 	return localAuth, nil
+}
+
+func mergeNotificationsConfig(base auth.NotificationsConfig, sc serverConfig) auth.NotificationsConfig {
+	mergeSMTPStringFields(&base.SMTP, sc)
+	mergeSMTPBoolFields(&base.SMTP, sc)
+	if sc.SMTPPort > 0 && (base.SMTP.Port == 0 || sc.SMTPPort != defaultSMTPFlagPort || os.Getenv("SMTP_PORT") != "") {
+		base.SMTP.Port = sc.SMTPPort
+	}
+	if d := strings.TrimSpace(sc.SMTPAllowedDomains); d != "" {
+		var parsed []string
+		for part := range strings.SplitSeq(d, ",") {
+			if clean := strings.TrimSpace(part); clean != "" {
+				parsed = append(parsed, clean)
+			}
+		}
+		base.SMTP.AllowedRecipientDomains = parsed
+	}
+	return base
+}
+
+func mergeSMTPStringFields(dst *auth.SMTPConfig, sc serverConfig) {
+	if h := strings.TrimSpace(sc.SMTPHost); h != "" {
+		dst.Host = h
+	}
+	if u := strings.TrimSpace(sc.SMTPUsername); u != "" {
+		dst.Username = u
+	}
+	if sc.SMTPPassword != "" {
+		dst.Password = sc.SMTPPassword
+	}
+	if f := strings.TrimSpace(sc.SMTPFrom); f != "" {
+		dst.From = f
+	}
+	if b := strings.TrimSpace(sc.SMTPBaseURL); b != "" {
+		dst.ExternalBaseURL = b
+	}
+}
+
+func mergeSMTPBoolFields(dst *auth.SMTPConfig, sc serverConfig) {
+	dst.Enabled = dst.Enabled || sc.SMTPEnabled
+	dst.AllowUnauthenticated = dst.AllowUnauthenticated || sc.SMTPAllowUnauth
+	dst.AllowOpenRecipients = dst.AllowOpenRecipients || sc.SMTPAllowOpenRcpts
+	dst.RequireTLS = dst.RequireTLS || sc.SMTPRequireTLS
+	dst.ImplicitTLS = dst.ImplicitTLS || sc.SMTPImplicitTLS
+	dst.AllowInsecureTLS = dst.AllowInsecureTLS || sc.SMTPInsecureTLS
 }

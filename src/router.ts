@@ -31,6 +31,7 @@ const routes = [
     path: '/display-secret-url',
     props: (route: RouteLocationNormalized) => ({
       expiresAt: parseExpiresAt(route.query.expiresAt),
+      notifyToken: typeof route.query.notifyToken === 'string' ? route.query.notifyToken : '',
       receiptToken: typeof route.query.receiptToken === 'string' ? route.query.receiptToken : '',
       secretId: route.query.secretId,
       securePassword: route.query.securePassword,

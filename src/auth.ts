@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 
 export interface AuthUser {
+  canSendEmail?: boolean
   email?: string
   groups: string[]
   isAdmin?: boolean
@@ -12,10 +13,12 @@ export const authState = reactive({
   authProvider: '',
   authRequired: false,
   authenticated: false,
+  canSendEmail: true,
   checked: false,
   isAdmin: false,
   receiptsEnabled: false,
   showLoginModal: false,
+  smtpAllowUnauthenticated: false,
   smtpNotificationsEnabled: false,
   user: null as AuthUser | null,
 })
@@ -54,7 +57,9 @@ async function runInitAuthSession(): Promise<void> {
       authState.authProvider = settings.authProvider || ''
       authState.authRequired = Boolean(settings.authRequired)
       authState.receiptsEnabled = Boolean(settings.receiptsEnabled)
+      authState.smtpAllowUnauthenticated = Boolean(settings.smtpAllowUnauthenticated)
       authState.smtpNotificationsEnabled = Boolean(settings.smtpNotificationsEnabled)
+      authState.canSendEmail = Boolean(settings.smtpAllowUnauthenticated || !settings.authRequired)
     }
   } catch {
     authState.checked = true
@@ -88,8 +93,10 @@ export async function loginWithPassword(
     if (resp.ok && data?.user) {
       authState.authenticated = true
       authState.isAdmin = Boolean(data.user.isAdmin)
+      authState.canSendEmail = data.user.canSendEmail === undefined ? true : Boolean(data.user.canSendEmail)
       authState.showLoginModal = false
       authState.user = {
+        canSendEmail: authState.canSendEmail,
         email: data.user.email || '',
         groups: Array.isArray(data.user.groups) ? data.user.groups : [],
         isAdmin: Boolean(data.user.isAdmin),
@@ -116,6 +123,7 @@ export async function logoutSession(): Promise<void> {
     // Clear local session state even if network call fails
   } finally {
     authState.authenticated = false
+    authState.canSendEmail = Boolean(authState.smtpAllowUnauthenticated || !authState.authRequired)
     authState.isAdmin = false
     authState.user = null
   }
@@ -133,6 +141,7 @@ export async function refreshAuthMe(): Promise<boolean> {
     const resp = await fetch('/api/auth/me', { credentials: 'same-origin' })
     if (!resp.ok) {
       authState.authenticated = false
+      authState.canSendEmail = Boolean(authState.smtpAllowUnauthenticated || !authState.authRequired)
       authState.isAdmin = false
       authState.user = null
       return false
@@ -141,7 +150,9 @@ export async function refreshAuthMe(): Promise<boolean> {
     if (data?.authenticated && data?.username) {
       authState.authenticated = true
       authState.isAdmin = Boolean(data.isAdmin)
+      authState.canSendEmail = data.canSendEmail === undefined ? true : Boolean(data.canSendEmail)
       authState.user = {
+        canSendEmail: authState.canSendEmail,
         email: data.email || '',
         groups: Array.isArray(data.groups) ? data.groups : [],
         isAdmin: Boolean(data.isAdmin),
@@ -154,6 +165,7 @@ export async function refreshAuthMe(): Promise<boolean> {
     // Ignore transient probe errors
   }
   authState.authenticated = false
+  authState.canSendEmail = Boolean(authState.smtpAllowUnauthenticated || !authState.authRequired)
   authState.isAdmin = false
   authState.user = null
   return false
@@ -164,10 +176,12 @@ export function resetAuthState(): void {
   authState.authProvider = ''
   authState.authRequired = false
   authState.authenticated = false
+  authState.canSendEmail = true
   authState.checked = false
   authState.isAdmin = false
   authState.receiptsEnabled = false
   authState.showLoginModal = false
+  authState.smtpAllowUnauthenticated = false
   authState.smtpNotificationsEnabled = false
   authState.user = null
 }

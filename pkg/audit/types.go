@@ -138,7 +138,7 @@ func SanitizeAuditPath(reqPath string) string {
 	case clean == "/create", clean == "/create/raw", clean == "/isWritable", clean == "/settings", clean == "/healthz",
 		clean == "/auth/login", clean == "/auth/logout", clean == "/auth/me", clean == "/auth/oidc/login", clean == "/auth/oidc/callback",
 		clean == "/notify/email", clean == "/receipt/status",
-		clean == "/admin/stats", clean == "/admin/users", clean == "/admin/audit", clean == "/admin/purge":
+		clean == "/admin/stats", clean == "/admin/users", clean == "/admin/audit", clean == "/admin/purge", clean == "/admin/smtp/test":
 		return "/api" + clean
 	default:
 		return clean

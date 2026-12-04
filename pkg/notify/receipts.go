@@ -70,6 +70,7 @@ type (
 
 	receiptTokenClaims struct {
 		SecretHash string `json:"h"`
+		Purpose    string `json:"p,omitempty"`
 		ExpiresAt  int64  `json:"e"`
 	}
 
@@ -115,56 +116,83 @@ func NewReceiptTokenSigner(signingSecret string) (*ReceiptTokenSigner, error) {
 
 // Sign encodes an HMAC-SHA256 status token scoped strictly to secretHash and expiresAt.
 func (s *ReceiptTokenSigner) Sign(secretHash string, expiresAt time.Time) (string, error) {
+	return s.SignScoped(secretHash, "receipt", expiresAt)
+}
+
+// SignScoped encodes an HMAC-SHA256 token scoped strictly to secretHash, purpose, and expiresAt.
+func (s *ReceiptTokenSigner) SignScoped(secretHash, purpose string, expiresAt time.Time) (string, error) {
 	if s == nil || len(s.key) == 0 {
 		return "", errors.New("receipt token signer not initialized")
 	}
 	if secretHash == "" {
 		return "", errors.New("secretHash cannot be empty")
 	}
+	purpose = strings.TrimSpace(purpose)
+	if purpose == "" {
+		purpose = "receipt"
+	}
 	if expiresAt.IsZero() {
 		expiresAt = time.Now().UTC().Add(defaultReceiptTTL)
 	}
 	claimsRaw, err := json.Marshal(receiptTokenClaims{
 		SecretHash: secretHash,
+		Purpose:    purpose,
 		ExpiresAt:  expiresAt.UTC().Unix(),
 	})
 	if err != nil {
-		return "", fmt.Errorf("marshaling receipt token claims: %w", err)
+		return "", fmt.Errorf("marshaling token claims: %w", err)
 	}
 	payloadB64 := base64.RawURLEncoding.EncodeToString(claimsRaw)
 	sig := computeReceiptMAC(payloadB64, s.key)
 	return payloadB64 + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-// Verify checks the HMAC signature and expiration timestamp, returning the authenticated secretHash.
+// Verify checks the HMAC signature and expiration timestamp for Read Receipt tokens, returning the authenticated secretHash.
 func (s *ReceiptTokenSigner) Verify(token string) (secretHash string, ok bool) {
-	if s == nil || len(s.key) == 0 {
+	return s.VerifyScoped(token, "receipt")
+}
+
+// VerifyScoped verifies signature, expiry, and expected token purpose to prevent cross-endpoint token confusion.
+func (s *ReceiptTokenSigner) VerifyScoped(token, expectedPurpose string) (secretHash string, ok bool) {
+	claims, decodedOK := s.decodeVerifiedClaims(token)
+	if !decodedOK || claims.SecretHash == "" {
 		return "", false
 	}
-	payloadB64, sigB64, hasDot := strings.Cut(strings.TrimSpace(token), ".")
-	if !hasDot || payloadB64 == "" || sigB64 == "" {
-		return "", false
+	expected := strings.TrimSpace(expectedPurpose)
+	if expected == "" {
+		expected = "receipt"
 	}
-	gotSig, err := base64.RawURLEncoding.DecodeString(sigB64)
-	if err != nil {
-		return "", false
+	actual := strings.TrimSpace(claims.Purpose)
+	if actual == "" {
+		actual = "receipt"
 	}
-	expectedSig := computeReceiptMAC(payloadB64, s.key)
-	if !hmac.Equal(gotSig, expectedSig) {
-		return "", false
-	}
-	claimsRaw, err := base64.RawURLEncoding.DecodeString(payloadB64)
-	if err != nil {
-		return "", false
-	}
-	var claims receiptTokenClaims
-	if err := json.Unmarshal(claimsRaw, &claims); err != nil || claims.SecretHash == "" {
-		return "", false
-	}
-	if claims.ExpiresAt <= 0 || time.Now().UTC().Unix() > claims.ExpiresAt {
+	if actual != expected || claims.ExpiresAt <= 0 || time.Now().UTC().Unix() > claims.ExpiresAt {
 		return "", false
 	}
 	return claims.SecretHash, true
+}
+
+func (s *ReceiptTokenSigner) decodeVerifiedClaims(token string) (receiptTokenClaims, bool) {
+	if s == nil || len(s.key) == 0 {
+		return receiptTokenClaims{}, false
+	}
+	payloadB64, sigB64, hasDot := strings.Cut(strings.TrimSpace(token), ".")
+	if !hasDot || payloadB64 == "" || sigB64 == "" {
+		return receiptTokenClaims{}, false
+	}
+	gotSig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil || !hmac.Equal(gotSig, computeReceiptMAC(payloadB64, s.key)) {
+		return receiptTokenClaims{}, false
+	}
+	claimsRaw, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return receiptTokenClaims{}, false
+	}
+	var claims receiptTokenClaims
+	if err := json.Unmarshal(claimsRaw, &claims); err != nil {
+		return receiptTokenClaims{}, false
+	}
+	return claims, true
 }
 
 // NewReceiptStoreForStorage selects Redis Sentinel/Cluster storage when available, falling back to bounded memory.

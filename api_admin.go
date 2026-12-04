@@ -17,6 +17,7 @@ import (
 
 	"github.com/edsilegxrepo/ots/pkg/audit"
 	"github.com/edsilegxrepo/ots/pkg/auth"
+	"github.com/edsilegxrepo/ots/pkg/notify"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
@@ -43,6 +44,10 @@ type (
 	adminPurgeRequest struct {
 		SecretID     string `json:"secret_id,omitempty"` //#nosec:G117 // Emergency purge target ID
 		RedisKeyHash string `json:"redis_key_hash,omitempty"`
+	}
+
+	adminSMTPTestRequest struct {
+		RecipientEmail string `json:"recipient_email,omitempty"`
 	}
 )
 
@@ -116,9 +121,6 @@ func (a *APIServer) handleAdminPurge(res http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(payload) > 0 {
-		a.releaseStorage(int64(len(payload)))
-	}
 	targetHash := keyHash
 	if secretID != "" {
 		targetHash = audit.HashResourceID(secretID)
@@ -133,6 +135,60 @@ func (a *APIServer) handleAdminPurge(res http.ResponseWriter, r *http.Request) {
 		"success":        true,
 		"purged":         true,
 		"redis_key_hash": targetHash,
+	})
+}
+
+// handleAdminSMTPTest verifies upstream SMTP relay reachability, TLS/STARTTLS, optional AUTH, and optionally dispatches a diagnostic test email.
+func (a *APIServer) handleAdminSMTPTest(res http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	if _, ok := a.requireAdmin(res, r); !ok {
+		return
+	}
+	if !a.checkAuditReady(res) {
+		return
+	}
+
+	a.notifyMu.RLock()
+	mailer := a.smtpMailer
+	a.notifyMu.RUnlock()
+	if mailer == nil {
+		a.jsonResponse(res, http.StatusServiceUnavailable, map[string]string{"error": "Server SMTP notifications are not enabled"})
+		return
+	}
+
+	var req adminSMTPTestRequest
+	if r.Body != nil {
+		err := json.NewDecoder(io.LimitReader(r.Body, maxAdminBodyBytes)).Decode(&req)
+		if err != nil && !errors.Is(err, io.EOF) {
+			a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "Invalid SMTP test request payload"})
+			return
+		}
+	}
+
+	result, err := mailer.TestConnection(r.Context(), req.RecipientEmail)
+	if err != nil {
+		switch {
+		case errors.Is(err, notify.ErrInvalidRecipient):
+			a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			a.errorResponse(res, http.StatusBadGateway, err, "probing SMTP relay connectivity")
+		}
+		return
+	}
+
+	if result.TestEmailSent {
+		a.collector.CountNotificationSent()
+	}
+	if !a.emitSecretAudit(res, r, audit.EventAdminAction, "", 0, 0, nil, "admin_smtp_test", http.StatusOK, start) {
+		return
+	}
+	a.jsonResponse(res, http.StatusOK, map[string]any{
+		"success":         true,
+		"host":            result.Host,
+		"port":            result.Port,
+		"tls_mode":        result.TLSMode,
+		"authenticated":   result.Authenticated,
+		"test_email_sent": result.TestEmailSent,
 	})
 }
 
@@ -323,6 +379,9 @@ func (a *APIServer) executeAdminPurge(res http.ResponseWriter, secretID, keyHash
 		if err != nil {
 			return nil, fmt.Errorf("purging secret by id: %w", err)
 		}
+		if len(payload) > 0 {
+			a.releaseStorage(int64(len(payload)))
+		}
 		return payload, nil
 	}
 	hp, ok := a.store.(storage.HashPurger)
@@ -333,6 +392,9 @@ func (a *APIServer) executeAdminPurge(res http.ResponseWriter, secretID, keyHash
 	payload, err := hp.PurgeByHash(keyHash)
 	if err != nil {
 		return nil, fmt.Errorf("purging secret by hash: %w", err)
+	}
+	if len(payload) > 0 {
+		a.releaseStorage(int64(len(payload)))
 	}
 	return payload, nil
 }

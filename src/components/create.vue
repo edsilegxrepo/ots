@@ -1001,6 +1001,7 @@ export default defineComponent({
                 path: '/display-secret-url',
                 query: {
                   expiresAt: data.expires_at,
+                  notifyToken: data.notify_token || '',
                   receiptToken: data.receipt_token || '',
                   secretId: data.secret_id,
                   securePassword: this.securePassword,

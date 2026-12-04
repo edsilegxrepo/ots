@@ -118,6 +118,53 @@
               <span><strong>Audit Log:</strong> {{ stats.audit_enabled ? 'Enabled' : 'Disabled' }}</span>
             </div>
           </div>
+          <div class="col-12">
+            <div class="p-3 border rounded bg-body-tertiary">
+              <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                <div class="small fw-semibold">
+                  <i class="fas fa-envelope-circle-check me-1" /> SMTP Relay Diagnostics
+                </div>
+                <span :class="['badge', stats.smtp_enabled ? 'bg-success-subtle text-success' : 'bg-secondary-subtle text-secondary-emphasis']">
+                  {{ stats.smtp_enabled ? 'Configured' : 'Disabled' }}
+                </span>
+              </div>
+              <form
+                class="row g-2 align-items-center"
+                @submit.prevent="testSMTPConnection"
+              >
+                <div class="col-sm">
+                  <input
+                    id="otsAdminTestSMTPRecipient"
+                    v-model.trim="smtpTestRecipient"
+                    class="form-control form-control-sm"
+                    type="email"
+                    :disabled="!stats.smtp_enabled || smtpTestLoading"
+                    placeholder="Optional recipient email to also verify relay RCPT TO (leave blank for handshake probe)"
+                  >
+                </div>
+                <div class="col-sm-auto">
+                  <button
+                    id="otsAdminTestSMTPBtn"
+                    type="submit"
+                    class="btn btn-outline-primary btn-sm"
+                    :disabled="!stats.smtp_enabled || smtpTestLoading"
+                  >
+                    <i :class="smtpTestLoading ? 'fas fa-spinner fa-spin me-1' : 'fas fa-plug-circle-check me-1'" />
+                    {{ smtpTestLoading ? 'Probing...' : 'Test SMTP Connection' }}
+                  </button>
+                </div>
+              </form>
+              <div
+                v-if="smtpTestResult"
+                id="otsAdminSMTPTestResult"
+                class="small text-success mt-2"
+              >
+                Relay <code>{{ smtpTestResult.host }}:{{ smtpTestResult.port }}</code> reachable via
+                <strong class="text-uppercase">{{ smtpTestResult.tls_mode }}</strong>
+                ({{ smtpTestResult.authenticated ? 'AUTH verified' : 'NO-AUTH subnet relay' }}{{ smtpTestResult.test_email_sent ? '; diagnostic email delivered' : '' }}).
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -412,6 +459,9 @@ export default defineComponent({
       loading: false,
       purgeHash: '',
       purgeSecretID: '',
+      smtpTestLoading: false,
+      smtpTestRecipient: '',
+      smtpTestResult: null as Record<string, any> | null,
       stats: null as Record<string, any> | null,
       statusIsError: false,
       statusMessage: '',
@@ -621,6 +671,35 @@ export default defineComponent({
         void this.loadUsers()
       } else if (tabId === 'audit') {
         void this.loadAudit()
+      }
+    },
+
+    async testSMTPConnection(): Promise<void> {
+      if (this.smtpTestLoading) {
+        return
+      }
+      this.smtpTestLoading = true
+      this.statusMessage = ''
+      this.smtpTestResult = null
+      try {
+        const resp = await fetch('/api/admin/smtp/test', {
+          body: JSON.stringify({ recipient_email: this.smtpTestRecipient }),
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        })
+        const data = await resp
+          .json()
+          .catch(() => ({}))
+        if (!resp.ok) {
+          this.handleAPIError(resp.status, data.error || 'SMTP relay connection test failed')
+          return
+        }
+        this.smtpTestResult = data
+      } catch {
+        this.setStatus('Network error testing SMTP relay connection', true)
+      } finally {
+        this.smtpTestLoading = false
       }
     },
   },

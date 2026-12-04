@@ -49,7 +49,7 @@
         <!-- eslint-disable-next-line vue/no-v-html -->
         <p v-html="$t('text-pre-reveal-hint')" />
         <div
-          v-if="!securePassword"
+          v-if="!securePassword || forceManualKeyEntry"
           class="mb-3"
         >
           <label
@@ -77,7 +77,7 @@
         </div>
         <button
           class="btn btn-success"
-          :disabled="secretLoading || (!securePassword && !inputPassword)"
+          :disabled="secretLoading || ((!securePassword || forceManualKeyEntry) && !inputPassword)"
           @click="requestSecret"
         >
           <template v-if="!secretLoading">
@@ -330,6 +330,7 @@ export default defineComponent({
       burned: false,
       fetchedCiphertext: null as null | Uint8Array,
       files: [] as FileEntry[],
+      forceManualKeyEntry: false,
       inputPassword: '',
       isBurning: false,
       isGeneratingBundle: false,
@@ -349,6 +350,21 @@ export default defineComponent({
   emits: ['error'],
 
   methods: {
+    clearSensitiveState(): void {
+      this.revokeAllBlobURLs()
+      this.zeroFetchedCiphertext()
+      for (const f of this.files) {
+        if (f.buffer) {
+          new Uint8Array(f.buffer).fill(0)
+        }
+      }
+      this.inputPassword = ''
+      this.forceManualKeyEntry = false
+      this.secret = null
+      this.senderNote = ''
+      this.files = []
+    },
+
     async computeSHA256(data: ArrayBuffer | ArrayBufferView): Promise<string> {
       if (!window.crypto || !window.crypto.subtle) {
         throw new Error('Web Crypto API is unavailable in this browser context')
@@ -377,12 +393,8 @@ export default defineComponent({
         })
         .then(data => {
           if (data && data.success) {
-            this.revokeAllBlobURLs()
+            this.clearSensitiveState()
             this.readsRemaining = 0
-            this.secret = null
-            this.fetchedCiphertext = null
-            this.senderNote = ''
-            this.files = []
             this.showBurnModal = false
             this.burned = true
             return
@@ -418,7 +430,9 @@ export default defineComponent({
       this.senderNote = meta.message
       this.senderMessageFormat = meta.messageFormat || 'text'
       this.files = fileEntries
-      this.fetchedCiphertext = null
+      this.zeroFetchedCiphertext()
+      this.inputPassword = ''
+      this.forceManualKeyEntry = false
       window.history.replaceState({}, '', window.location.href.split('#')[0])
     },
 
@@ -517,44 +531,61 @@ export default defineComponent({
     async requestSecret(): Promise<void> {
       this.secretLoading = true
       this.$emit('error', '')
-      const keyToUse = this.securePassword || this.inputPassword
+      const keyToUse = this.forceManualKeyEntry
+        ? this.inputPassword
+        : this.securePassword || this.inputPassword
 
       try {
-        if (this.fetchedCiphertext !== null) {
+        if (this.fetchedCiphertext === null) {
+          const resp = await fetch(`/api/get/${this.secretId}`, {
+            headers: { Accept: 'application/octet-stream' },
+          })
+          if (resp.status === 404) {
+            this.$emit('error', this.$t('alert-secret-not-found'))
+            return
+          }
+
+          if (resp.status !== 200) {
+            this.$emit('error', this.$t('alert-something-went-wrong'))
+            return
+          }
+
+          this.readsRemaining = Number.parseInt(resp.headers.get('X-Reads-Remaining') || '0', 10) || 0
+          const ciphertext = new Uint8Array(await resp.arrayBuffer())
+
+          if (!keyToUse) {
+            this.secret = new TextDecoder('utf8').decode(ciphertext)
+            window.history.replaceState({}, '', window.location.href.split('#')[0])
+            return
+          }
+
+          // Retain fetchedCiphertext in memory until decryption succeeds so mistyped passphrases can retry locally
+          this.fetchedCiphertext = ciphertext
+        }
+
+        try {
           await this.decryptAndDisplay(this.fetchedCiphertext, keyToUse)
-          return
+        } catch {
+          if (this.securePassword && !this.forceManualKeyEntry) {
+            this.forceManualKeyEntry = true
+          }
+          this.$emit('error', this.$t('alert-invalid-decryption-key'))
         }
-
-        const resp = await fetch(`/api/get/${this.secretId}`, {
-          headers: { Accept: 'application/octet-stream' },
-        })
-        if (resp.status === 404) {
-          this.$emit('error', this.$t('alert-secret-not-found'))
-          return
-        }
-
-        if (resp.status !== 200) {
-          this.$emit('error', this.$t('alert-something-went-wrong'))
-          return
-        }
-
-        this.readsRemaining = Number.parseInt(resp.headers.get('X-Reads-Remaining') || '0', 10) || 0
-        const ciphertext = new Uint8Array(await resp.arrayBuffer())
-
-        if (!keyToUse) {
-          this.secret = new TextDecoder('utf8').decode(ciphertext)
-          window.history.replaceState({}, '', window.location.href.split('#')[0])
-          return
-        }
-
-        // Retain fetchedCiphertext in memory until decryption succeeds so mistyped manual passphrases can retry
-        this.fetchedCiphertext = ciphertext
-        await this.decryptAndDisplay(ciphertext, keyToUse)
       } catch {
         this.$emit('error', this.$t('alert-something-went-wrong'))
       } finally {
         this.secretLoading = false
       }
+    },
+
+    resetOnRouteChange(): void {
+      this.clearSensitiveState()
+      this.burned = false
+      this.isBurning = false
+      this.readsRemaining = 0
+      this.showBurnModal = false
+      this.showDecryptionKey = false
+      this.showRawNote = false
     },
 
     revokeAllBlobURLs(): void {
@@ -566,6 +597,13 @@ export default defineComponent({
         if (f.url) {
           window.URL.revokeObjectURL(f.url)
         }
+      }
+    },
+
+    zeroFetchedCiphertext(): void {
+      if (this.fetchedCiphertext) {
+        this.fetchedCiphertext.fill(0)
+        this.fetchedCiphertext = null
       }
     },
   },
@@ -586,7 +624,7 @@ export default defineComponent({
   },
 
   unmounted(): void {
-    this.revokeAllBlobURLs()
+    this.clearSensitiveState()
   },
 
   watch: {
@@ -597,6 +635,18 @@ export default defineComponent({
       }
       if (to !== null) {
         this.secretContentBlobURL = window.URL.createObjectURL(new Blob([to], { type: 'text/plain' }))
+      }
+    },
+
+    secretId(nextId, prevId) {
+      if (nextId !== prevId) {
+        this.resetOnRouteChange()
+      }
+    },
+
+    securePassword(nextPass, prevPass) {
+      if (nextPass !== prevPass) {
+        this.resetOnRouteChange()
       }
     },
   },

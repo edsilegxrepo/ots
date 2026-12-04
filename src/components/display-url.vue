@@ -24,6 +24,8 @@
         :secure-password="securePassword"
         :burn-time="burnTime"
         :expires-at="expiresAt"
+        :secret-id-prop="secretId"
+        :notify-token="notifyToken"
       />
     </div>
     <div
@@ -42,7 +44,7 @@
             :class="['nav-link', { active: deliveryTab === 'single' }]"
             type="button"
             role="tab"
-            @click="deliveryTab = 'single'"
+            @click="selectDeliveryTab('single')"
           >
             <i class="fas fa-link me-1" /> Single Link
           </button>
@@ -55,9 +57,13 @@
             :class="['nav-link', { active: deliveryTab === 'split' }]"
             type="button"
             role="tab"
-            @click="deliveryTab = 'split'"
+            @click="selectDeliveryTab('split')"
           >
             <i class="fas fa-shield-halved me-1" /> Split-Channel Delivery
+            <span
+              v-if="serverEmailAvailable"
+              class="badge bg-primary-subtle text-primary border border-primary-subtle ms-1"
+            >Email Ready</span>
           </button>
         </li>
       </ul>
@@ -97,7 +103,9 @@
           </p>
           <div class="row g-2">
             <div class="col-md-7">
-              <label class="form-label small mb-1">Short Link (without key):</label>
+              <label class="form-label small fw-semibold mb-1">
+                <span class="badge bg-primary-subtle text-primary me-1">Step 1</span> Short Link (Channel 1 — no key):
+              </label>
               <div class="input-group input-group-sm">
                 <input
                   class="form-control font-monospace"
@@ -111,8 +119,16 @@
                 />
               </div>
             </div>
-            <div class="col-md-5">
-              <label class="form-label small mb-1">Decryption Key:</label>
+            <div
+              :class="[
+                'col-md-5',
+                lastEmailedRecipient ? 'p-2 rounded border border-success bg-success-subtle bg-opacity-10' : '',
+              ]"
+            >
+              <label class="form-label small fw-semibold mb-1">
+                <span :class="['badge me-1', lastEmailedRecipient ? 'bg-success text-white' : 'bg-secondary-subtle text-secondary-emphasis']">Step 2</span>
+                Decryption Key (Channel 2):
+              </label>
               <div class="input-group input-group-sm">
                 <input
                   class="form-control font-monospace"
@@ -125,12 +141,19 @@
                   :title="$t('tooltip-copy-decryption-key')"
                 />
               </div>
+              <div
+                v-if="lastEmailedRecipient"
+                id="otsSplitStep2Prompt"
+                class="small text-success fw-semibold mt-1"
+              >
+                <i class="fas fa-arrow-up me-1" /> Channel 1 emailed to {{ lastEmailedRecipient }} — now share this key separately (chat/SMS/phone).
+              </div>
             </div>
           </div>
 
-          <!-- Optional Authenticated Server-Side Dual-Channel Email (Channel 1 Short Link ONLY) -->
+          <!-- Server-Side Dual-Channel Email (Channel 1 Short Link ONLY) -->
           <div
-            v-if="authState.authenticated && authState.smtpNotificationsEnabled"
+            v-if="serverEmailAvailable"
             class="mt-3 pt-2 border-top"
           >
             <form
@@ -256,6 +279,7 @@
 </template>
 
 <script lang="ts">
+import { canUseServerEmail, sendChannelOneServerEmail } from '../notify'
 import appBurnedDisplay from './burned-display.vue'
 import appBurnModal from './burn-modal.vue'
 import appClipboardButton from './clipboard-button.vue'
@@ -298,6 +322,10 @@ export default defineComponent({
       ].join('#')
     },
 
+    serverEmailAvailable(): boolean {
+      return canUseServerEmail(this.authState)
+    },
+
     shortUrl(): string {
       return [
         window.location.href.split('#')[0],
@@ -311,11 +339,13 @@ export default defineComponent({
       burnRunning: false,
       burned: false,
       countdownText: '',
-      deliveryTab: 'single',
+      deliveryTab: canUseServerEmail(authState) ? 'split' : 'single',
+      deliveryTabTouched: false,
       dualChannelRecipientEmail: '',
       emailError: false,
       emailFeedback: '',
       emailSending: false,
+      lastEmailedRecipient: '',
       receiptAccessedAt: '',
       receiptBurnedAt: '',
       receiptError: '',
@@ -384,48 +414,38 @@ export default defineComponent({
       }
     },
 
+    selectDeliveryTab(tab: 'single' | 'split'): void {
+      this.deliveryTab = tab
+      this.deliveryTabTouched = true
+    },
+
     selectURL(): void {
       (this.$refs.secretUrl as HTMLInputElement | undefined)?.select()
     },
 
     async sendDualChannelServerEmail(): Promise<void> {
-      if (!this.dualChannelRecipientEmail || this.emailSending) {
+      const targetEmail = this.dualChannelRecipientEmail
+      if (!targetEmail || this.emailSending) {
         return
       }
       this.emailSending = true
       this.emailFeedback = ''
       this.emailError = false
-      try {
-        // Explicitly send ONLY secret_id & recipient_email (Channel 1 Short Link; zero decryption key).
-        const resp = await fetch('/api/notify/email', {
-          body: JSON.stringify({
-            expires_at: this.expiresAt ? this.expiresAt.toISOString() : undefined,
-            recipient_email: this.dualChannelRecipientEmail,
-            secret_id: this.secretId,
-          }),
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        })
-        const data = await resp
-          .json()
-          .catch(() => ({}))
-        if (!resp.ok) {
-          this.emailError = true
-          this.emailFeedback =
-            resp.status === 502
-              ? 'SMTP relay rejected or failed to deliver the notification email'
-              : data.error || 'Failed to dispatch Channel-1 notification email'
-          return
-        }
-        this.emailFeedback = 'Channel-1 short link emailed (decryption key excluded).'
-        this.dualChannelRecipientEmail = ''
-      } catch {
+      const result = await sendChannelOneServerEmail({
+        expiresAt: this.expiresAt,
+        notifyToken: this.notifyToken,
+        recipientEmail: targetEmail,
+        secretId: this.secretId,
+      })
+      this.emailSending = false
+      if (!result.ok) {
         this.emailError = true
-        this.emailFeedback = 'Network error dispatching notification email'
-      } finally {
-        this.emailSending = false
+        this.emailFeedback = result.error || 'Failed to dispatch Channel-1 notification email'
+        return
       }
+      this.lastEmailedRecipient = targetEmail
+      this.emailFeedback = `Channel-1 short link emailed to ${targetEmail} (decryption key excluded).`
+      this.dualChannelRecipientEmail = ''
     },
 
     updateCountdown(): void {
@@ -470,6 +490,12 @@ export default defineComponent({
       type: Date,
     },
 
+    notifyToken: {
+      default: '',
+      required: false,
+      type: String,
+    },
+
     receiptToken: {
       default: '',
       required: false,
@@ -491,6 +517,14 @@ export default defineComponent({
     if (this.timerId) {
       window.clearInterval(this.timerId)
     }
+  },
+
+  watch: {
+    serverEmailAvailable(avail: boolean): void {
+      if (avail && !this.deliveryTabTouched) {
+        this.deliveryTab = 'split'
+      }
+    },
   },
 })
 </script>

@@ -1,14 +1,18 @@
 package notify
 
 import (
+	"bufio"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/smtp"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -289,6 +293,147 @@ func TestReceiptTokensAndRedisIsolation(t *testing.T) {
 	require.NoError(t, err)
 	_, zeroOK := signer.Verify(zeroExpTok)
 	assert.False(t, zeroOK)
+
+	// Scoped notify vs receipt tokens must never verify across endpoints.
+	notifyTok, err := signer.SignScoped(hash, "notify", time.Now().UTC().Add(time.Minute))
+	require.NoError(t, err)
+	_, okAsReceipt := signer.Verify(notifyTok)
+	assert.False(t, okAsReceipt)
+	gotNotifyHash, okAsNotify := signer.VerifyScoped(notifyTok, "notify")
+	assert.True(t, okAsNotify)
+	assert.Equal(t, hash, gotNotifyHash)
+}
+
+func startFakePlaintextSMTPServer(t *testing.T) (host string, port int) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go handleFakeSMTPConn(conn)
+		}
+	}()
+
+	h, pStr, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	p, err := strconv.Atoi(pStr)
+	require.NoError(t, err)
+	return h, p
+}
+
+func handleFakeSMTPConn(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	rw := bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c))
+	_, _ = rw.WriteString("220 fake.relay ESMTP\r\n")
+	_ = rw.Flush()
+	for {
+		line, readErr := rw.ReadString('\n')
+		if readErr != nil {
+			return
+		}
+		if !processFakeSMTPCommand(rw, line) {
+			return
+		}
+	}
+}
+
+func processFakeSMTPCommand(rw *bufio.ReadWriter, line string) bool {
+	cmd := strings.ToUpper(strings.TrimSpace(line))
+	switch {
+	case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
+		_, _ = rw.WriteString("250 fake.relay\r\n")
+	case cmd == "DATA":
+		_, _ = rw.WriteString("354 End data with <CR><LF>.<CR><LF>\r\n")
+		_ = rw.Flush()
+		consumeFakeSMTPData(rw)
+		_, _ = rw.WriteString("250 queued\r\n")
+	case cmd == "QUIT":
+		_, _ = rw.WriteString("221 Bye\r\n")
+		_ = rw.Flush()
+		return false
+	default:
+		_, _ = rw.WriteString("250 OK\r\n")
+	}
+	_ = rw.Flush()
+	return true
+}
+
+func consumeFakeSMTPData(rw *bufio.ReadWriter) {
+	for {
+		dline, derr := rw.ReadString('\n')
+		if derr != nil || strings.TrimSpace(dline) == "." {
+			return
+		}
+	}
+}
+
+func TestSMTPSubnetRelayAndAuthTLSPolicy(t *testing.T) {
+	// Open-relay guard rejects unauthenticated SMTP without allowedRecipientDomains unless explicitly overridden.
+	_, err := NewSMTPMailer(SMTPConfig{
+		Enabled:              true,
+		Host:                 "127.0.0.1",
+		Port:                 25,
+		From:                 "ots@example.com",
+		AllowUnauthenticated: true,
+	})
+	require.Error(t, err)
+
+	host, port := startFakePlaintextSMTPServer(t)
+
+	// Rule 1: NO AUTH (username == "") permits subnet plaintext relay when STARTTLS is absent.
+	subnetMailer, err := NewSMTPMailer(SMTPConfig{
+		Enabled:                 true,
+		Host:                    host,
+		Port:                    port,
+		From:                    "ots@example.com",
+		ExternalBaseURL:         "https://vault.example.com",
+		AllowedRecipientDomains: []string{"example.com"},
+		AllowUnauthenticated:    true,
+	})
+	require.NoError(t, err)
+
+	res, err := subnetMailer.TestConnection(t.Context(), "ops@example.com")
+	require.NoError(t, err)
+	assert.Equal(t, "plaintext", res.TLSMode)
+	assert.False(t, res.Authenticated)
+	assert.True(t, res.TestEmailSent)
+
+	// Disallowed recipient in TestConnection is rejected before dialing.
+	_, badRcptErr := subnetMailer.TestConnection(t.Context(), "evil@outside.org")
+	require.ErrorIs(t, badRcptErr, ErrInvalidRecipient)
+
+	// RequireTLS override rejects plaintext even without AUTH.
+	strictNoAuth, err := NewSMTPMailer(SMTPConfig{
+		Enabled:    true,
+		Host:       host,
+		Port:       port,
+		From:       "ots@example.com",
+		RequireTLS: true,
+	})
+	require.NoError(t, err)
+	_, tlsErr := strictNoAuth.TestConnection(t.Context(), "")
+	require.Error(t, tlsErr)
+	assert.Contains(t, tlsErr.Error(), "STARTTLS")
+
+	// Rule 2: When SMTP AUTH is configured (username != ""), STARTTLS or ImplicitTLS is strictly required.
+	authMailer, err := NewSMTPMailer(SMTPConfig{
+		Enabled:  true,
+		Host:     host,
+		Port:     port,
+		Username: "smtp-svc",
+		Password: "secret",
+		From:     "ots@example.com",
+	})
+	require.NoError(t, err)
+	_, authTLSErr := authMailer.TestConnection(t.Context(), "")
+	require.Error(t, authTLSErr)
+	assert.Contains(t, authTLSErr.Error(), "STARTTLS")
 }
 
 func TestWebhookRejects3xxRedirectAndBaseURLSecurity(t *testing.T) {

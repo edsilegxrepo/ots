@@ -198,6 +198,7 @@ describe("AppSecretDisplay two-phase retry & ZIP bundle", () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(wrapper.emitted("error")?.length).toBeGreaterThanOrEqual(2);
       }, { timeout: 5000 });
+      expect(wrapper.emitted("error")?.at(-1)).toEqual(["alert-invalid-decryption-key"]);
 
       // Attempt 2 with right key reuses cached ciphertext (still only 1 fetch call!)
       await wrapper.find("#decryptionKeyInput").setValue("RightPass99!");
@@ -206,6 +207,8 @@ describe("AppSecretDisplay two-phase retry & ZIP bundle", () => {
         expect(wrapper.vm.$data.secret).toBe("two-phase-decrypted");
       }, { timeout: 5000 });
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(wrapper.vm.$data.fetchedCiphertext).toBeNull();
+      expect(wrapper.vm.$data.inputPassword).toBe("");
 
       // Test downloadBundle produces ZIP with sanitized entry + SHA256SUMS
       let capturedBlob: Blob | null = null;
@@ -223,10 +226,134 @@ describe("AppSecretDisplay two-phase retry & ZIP bundle", () => {
       expect(Object.keys(loadedZip.files).some((n) => n.includes(".."))).toBe(false);
 
       wrapper.unmount();
+      expect(wrapper.vm.$data.secret).toBeNull();
     } finally {
       window.URL.createObjectURL = origCreate;
       window.URL.revokeObjectURL = origRevoke;
     }
+  });
+
+  it("recovers from corrupted 1-phase fragment key manually and zeros cached ciphertext on unmount", async () => {
+    const rawMeta = new OTSMeta();
+    rawMeta.secret = "one-phase-recovered";
+    const cipherBytes = await appCrypto.encBytes(await rawMeta.serializeBytes(), "FullRightKey1!");
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      arrayBuffer: async () => cipherBytes.buffer.slice(cipherBytes.byteOffset, cipherBytes.byteOffset + cipherBytes.byteLength),
+      headers: new Headers({ "Content-Type": "application/octet-stream", "X-Reads-Remaining": "0" }),
+      status: 200,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const origCreate = window.URL.createObjectURL;
+    const origRevoke = window.URL.revokeObjectURL;
+    window.URL.createObjectURL = () => "blob:mock-item";
+    window.URL.revokeObjectURL = vi.fn();
+
+    try {
+      const wrapper = mount(AppSecretDisplay, {
+        global: {
+          mocks: { $t: (k: string) => k },
+          stubs: {
+            "app-burn-modal": true,
+            "app-burned-display": true,
+            "app-clipboard-button": true,
+            "app-qr-button": true,
+            FilesDisplay: true,
+            GrowArea: true,
+          },
+        },
+        props: {
+          secretId: "sec-bad-fragment",
+          securePassword: "TruncatedBadKey",
+        },
+      });
+
+      expect(wrapper.find("#decryptionKeyInput").exists()).toBe(false);
+      await wrapper.find("button.btn-success").trigger("click");
+      await vi.waitFor(() => {
+        expect(wrapper.emitted("error")?.at(-1)).toEqual(["alert-invalid-decryption-key"]);
+      }, { timeout: 5000 });
+
+      // Manual key entry fallback is now unlocked while ciphertext stays cached
+      expect(wrapper.find("#decryptionKeyInput").exists()).toBe(true);
+      const cachedRef = wrapper.vm.$data.fetchedCiphertext as Uint8Array;
+      expect(cachedRef).toBeInstanceOf(Uint8Array);
+      expect(cachedRef.length).toBeGreaterThan(0);
+
+      // Unmount zeros buffer and clears cached secret/key state
+      wrapper.unmount();
+      expect(Array.from(cachedRef).every((b) => b === 0)).toBe(true);
+      expect(wrapper.vm.$data.fetchedCiphertext).toBeNull();
+      expect(wrapper.vm.$data.inputPassword).toBe("");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Remount and verify full manual recovery succeeds without re-fetch after initial bad key
+      const wrapper2 = mount(AppSecretDisplay, {
+        global: {
+          mocks: { $t: (k: string) => k },
+          stubs: {
+            "app-burn-modal": true,
+            "app-burned-display": true,
+            "app-clipboard-button": true,
+            "app-qr-button": true,
+            FilesDisplay: true,
+            GrowArea: true,
+          },
+        },
+        props: {
+          secretId: "sec-bad-fragment-2",
+          securePassword: "TruncatedBadKey",
+        },
+      });
+      await wrapper2.find("button.btn-success").trigger("click");
+      await vi.waitFor(() => {
+        expect(wrapper2.find("#decryptionKeyInput").exists()).toBe(true);
+      }, { timeout: 5000 });
+      await wrapper2.find("#decryptionKeyInput").setValue("FullRightKey1!");
+      await wrapper2.find("button.btn-success").trigger("click");
+      await vi.waitFor(() => {
+        expect(wrapper2.vm.$data.secret).toBe("one-phase-recovered");
+      }, { timeout: 5000 });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      wrapper2.unmount();
+    } finally {
+      window.URL.createObjectURL = origCreate;
+      window.URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it("clears revealed secret and ciphertext cache when route props change in-place", async () => {
+    const wrapper = mount(AppSecretDisplay, {
+      global: {
+        mocks: {
+          $t: (key: string) => key,
+        },
+        stubs: {
+          "app-burn-modal": true,
+          "app-burned-display": true,
+          "app-clipboard-button": true,
+          "app-qr-button": true,
+          FilesDisplay: true,
+          GrowArea: true,
+        },
+      },
+      props: {
+        secretId: "sec-first-1",
+        securePassword: "FirstPassword!",
+      },
+    });
+    wrapper.vm.$data.fetchedCiphertext = new Uint8Array([1, 2, 3, 4]);
+    wrapper.vm.$data.secret = "sensitive-text";
+    wrapper.vm.$data.forceManualKeyEntry = true;
+    wrapper.vm.$data.burned = true;
+
+    await wrapper.setProps({ secretId: "sec-second-2", securePassword: "SecondPassword!" });
+    expect(wrapper.vm.$data.fetchedCiphertext).toBeNull();
+    expect(wrapper.vm.$data.secret).toBeNull();
+    expect(wrapper.vm.$data.forceManualKeyEntry).toBe(false);
+    expect(wrapper.vm.$data.burned).toBe(false);
+    wrapper.unmount();
   });
 });
 
@@ -746,6 +873,20 @@ describe("Phase 9C Admin Console and Dual-Channel Server Email", () => {
           status: 200,
         });
       }
+      if (url === "/api/admin/smtp/test" && init?.method === "POST") {
+        return Promise.resolve({
+          json: () => Promise.resolve({
+            authenticated: false,
+            host: "smtp.internal",
+            port: 25,
+            success: true,
+            test_email_sent: true,
+            tls_mode: "plaintext",
+          }),
+          ok: true,
+          status: 200,
+        });
+      }
       if (url === "/api/admin/users") {
         return Promise.resolve({
           json: () => Promise.resolve({ count: 1, users: [{ disabled: false, provider: "local", username: "admin-u" }] }),
@@ -777,6 +918,12 @@ describe("Phase 9C Admin Console and Dual-Channel Server Email", () => {
       await flushPromises();
       expect(adminWrapper.text()).toContain("redis");
       expect(adminWrapper.text()).toContain("Healthy");
+
+      await adminWrapper.find("#otsAdminTestSMTPRecipient").setValue("ops@example.com");
+      await adminWrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(adminWrapper.find("#otsAdminSMTPTestResult").text()).toContain("smtp.internal:25");
+      expect(adminWrapper.find("#otsAdminSMTPTestResult").text()).toContain("NO-AUTH subnet relay");
 
       await adminWrapper.find("#otsAdminTab-users").trigger("click");
       await flushPromises();
@@ -836,22 +983,26 @@ describe("Phase 9C Admin Console and Dual-Channel Server Email", () => {
         },
       },
       props: {
+        notifyToken: "signed.notify-token",
         receiptToken: "signed.receipt-token",
         secretId: "sec-channel1-only",
         securePassword: "DO_NOT_LEAK_THIS_KEY",
       },
     });
     try {
-      const splitBtn = wrapper.findAll("button").find(b => b.text().includes("Split-Channel Delivery"));
-      expect(splitBtn).toBeDefined();
-      await splitBtn!.trigger("click");
+      // Phase 9D-3 defaults deliveryTab to 'split' with Email Ready badge when SMTP is available
+      expect(wrapper.find("#otsDualChannelEmailInput").exists()).toBe(true);
+      expect(wrapper.text()).toContain("Email Ready");
+
       await wrapper.find("#otsDualChannelEmailInput").setValue("bob@example.com");
       await wrapper.find("form").trigger("submit.prevent");
       await flushPromises();
 
       expect(sentEmailBody).toContain("sec-channel1-only");
+      expect(sentEmailBody).toContain("signed.notify-token");
       expect(sentEmailBody).toContain("bob@example.com");
       expect(sentEmailBody).not.toContain("DO_NOT_LEAK_THIS_KEY");
+      expect(wrapper.find("#otsSplitStep2Prompt").text()).toContain("bob@example.com");
 
       await wrapper.find("#otsRefreshReceiptStatusBtn").trigger("click");
       await flushPromises();
@@ -889,6 +1040,89 @@ describe("Phase 9C Admin Console and Dual-Channel Server Email", () => {
       expect(wrapper.text()).toContain("Invalid or expired receipt token");
     } finally {
       wrapper.unmount();
+      resetAuthState();
+    }
+  });
+
+  it("supports authless subnet-relay SMTP, RBAC gating, and Dual-Link modal dispatch + router notifyToken", async () => {
+    const router = (await import("../../../src/router")).default;
+    await router.push({
+      path: "/display-secret-url",
+      query: {
+        notifyToken: "router.notify.tok",
+        receiptToken: "router.receipt.tok",
+        secretId: "sec-router-1",
+        securePassword: "SECRET_KEY_NEVER_SENT",
+      },
+    });
+    const matched = router.currentRoute.value.matched[0];
+    const mappedProps = (matched.props as { default: (r: unknown) => Record<string, unknown> }).default(router.currentRoute.value);
+    expect(mappedProps.notifyToken).toBe("router.notify.tok");
+
+    // 1. Authless deployment (authRequired=false, authenticated=false, smtpNotificationsEnabled=true): Server Email enabled
+    authState.authRequired = false;
+    authState.authenticated = false;
+    authState.smtpNotificationsEnabled = true;
+
+    const AppMessageModalButton = (await import("../../../src/components/message-modal.vue")).default;
+    let modalPayload = "";
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      modalPayload = String(init?.body || "");
+      return Promise.resolve({ json: () => Promise.resolve({ success: true }), ok: true, status: 200 });
+    }));
+
+    const modalWrapper = mount(AppMessageModalButton, {
+      global: { mocks: { $t: (k: string) => k } },
+      props: {
+        notifyToken: "router.notify.tok",
+        secretIdProp: "sec-router-1",
+        secretUrl: "https://vault.example.com/#sec-router-1|SECRET_KEY_NEVER_SENT",
+        securePassword: "SECRET_KEY_NEVER_SENT",
+        shortUrl: "https://vault.example.com/#sec-router-1",
+      },
+    });
+    try {
+      await modalWrapper.find("button.btn-success").trigger("click");
+      await modalWrapper.findAll("button.nav-link")[1].trigger("click"); // dual-link tab
+      expect(modalWrapper.find("#otsModalDualChannelEmailInput").exists()).toBe(true);
+
+      await modalWrapper.find("#otsModalDualChannelEmailInput").setValue("alice@example.com");
+      await modalWrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(modalPayload).toContain("sec-router-1");
+      expect(modalPayload).toContain("router.notify.tok");
+      expect(modalPayload).toContain("alice@example.com");
+      expect(modalPayload).not.toContain("SECRET_KEY_NEVER_SENT");
+    } finally {
+      modalWrapper.unmount();
+    }
+
+    // 2. Authenticated user denied by RBAC (canSendEmail=false): hides Server Email controls
+    authState.authRequired = true;
+    authState.authenticated = true;
+    authState.canSendEmail = false;
+    const deniedWrapper = mount(AppDisplayURL, {
+      global: {
+        mocks: { $t: (k: string) => k },
+        stubs: {
+          "app-burn-modal": true,
+          "app-burned-display": true,
+          "app-clipboard-button": true,
+          "app-message-modal-button": true,
+          "app-qr-button": true,
+        },
+      },
+      props: {
+        secretId: "sec-denied",
+        securePassword: "SECRET_KEY_NEVER_SENT",
+      },
+    });
+    try {
+      const splitBtn = deniedWrapper.findAll("button").find(b => b.text().includes("Split-Channel Delivery"));
+      await splitBtn!.trigger("click");
+      expect(deniedWrapper.find("#otsDualChannelEmailInput").exists()).toBe(false);
+    } finally {
+      deniedWrapper.unmount();
       resetAuthState();
     }
   });

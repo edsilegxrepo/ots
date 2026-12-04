@@ -47,6 +47,7 @@ type Storage struct {
 	countTracker atomic.Int64
 	db           *badgerdb.DB
 	closeOnce    sync.Once
+	closeErr     error
 	stopChan     chan struct{}
 	wg           sync.WaitGroup
 }
@@ -90,18 +91,19 @@ func New(connStr string) (*Storage, error) {
 func (s *Storage) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.stopChan)
-	})
-	s.wg.Wait()
-	if !s.db.Opts().InMemory && !s.db.IsClosed() {
-		if err := s.db.Sync(); err != nil {
-			_ = s.db.Close()
-			return fmt.Errorf("badger sync db: %w", err)
+		s.wg.Wait()
+		if !s.db.Opts().InMemory && !s.db.IsClosed() {
+			if err := s.db.Sync(); err != nil {
+				_ = s.db.Close()
+				s.closeErr = fmt.Errorf("badger sync db: %w", err)
+				return
+			}
 		}
-	}
-	if err := s.db.Close(); err != nil {
-		return fmt.Errorf("badger close db: %w", err)
-	}
-	return nil
+		if err := s.db.Close(); err != nil {
+			s.closeErr = fmt.Errorf("badger close db: %w", err)
+		}
+	})
+	return s.closeErr
 }
 
 // Count returns the accurate number of live non-expired secrets in BadgerDB.

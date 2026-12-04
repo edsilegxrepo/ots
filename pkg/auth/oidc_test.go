@@ -431,6 +431,10 @@ func TestRBACEvaluateFeatureAndIsFeatureAllowed(t *testing.T) {
 				AllowedGroups: []string{"DevOps"},
 				MaxSizeBytes:  65536,
 			},
+			"smtp": {
+				AllowedGroups: []string{"OTS-Admins"},
+				AllowedUsers:  []string{"eve"},
+			},
 		},
 	}, []string{"/api/create"})
 
@@ -445,6 +449,11 @@ func TestRBACEvaluateFeatureAndIsFeatureAllowed(t *testing.T) {
 	assert.True(t, rbac.IsFeatureAllowed(creator, "CREATE"))
 	assert.False(t, rbac.IsFeatureAllowed(creator, "create_raw"))
 	assert.True(t, rbac.IsFeatureAllowed(creator, "unrestricted_feature"))
+	assert.False(t, rbac.IsFeatureAllowed(creator, "smtp"))
+	assert.True(t, rbac.IsFeatureAllowed(guest, "smtp"))
+	assert.True(t, rbac.IsProtectedEndpoint("/api/notify/email"))
+	rbac.SetAllowUnauthenticatedNotify(true)
+	assert.False(t, rbac.IsProtectedEndpoint("/api/notify/email"))
 
 	decRaw := rbac.EvaluateFeature(devops, "create_raw")
 	assert.True(t, decRaw.Allowed)
@@ -879,4 +888,21 @@ func TestAuthFailoverClientSessionAndOIDCTx(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, "sent-st", fTx.State)
+}
+
+func TestRBACAdminAllowedUsersFeaturePolicy(t *testing.T) {
+	r := NewRBACEvaluator(IAMPolicy{
+		DefaultPolicy: "deny",
+		AllowedGroups: []string{"OTS-Creators"},
+		FeaturePolicies: map[string]FeaturePolicy{
+			"admin": {
+				AllowedGroups: []string{"OTS-Admins"},
+				AllowedUsers:  []string{"solo-admin"},
+			},
+		},
+	}, nil)
+
+	assert.True(t, r.IsAdmin(&UserIdentity{Username: "solo-admin", Groups: []string{"OTS-Creators"}}))
+	assert.True(t, r.IsAdmin(&UserIdentity{Username: "ops", Groups: []string{"OTS-Admins"}}))
+	assert.False(t, r.IsAdmin(&UserIdentity{Username: "other", Groups: []string{"OTS-Creators"}}))
 }

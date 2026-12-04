@@ -81,6 +81,11 @@ describe("Frontend security helpers & Phase 1.5 fixes", () => {
     expect(preview.html()).not.toContain("<img");
     expect(preview.html()).not.toContain("<script");
     expect(preview.find("a").attributes("href")).toBe("#");
+
+    // Verify mailto button is only present on full-link / dual-link and suppressed on dual-key
+    expect(wrapper.find("#otsOpenEmailClientBtn").exists()).toBe(true);
+    await wrapper.findAll("button.nav-link")[2].trigger("click");
+    expect(wrapper.find("#otsOpenEmailClientBtn").exists()).toBe(false);
   });
 
   it("handles malformed URI encoding and '=' inside cookies cleanly in i18n parser", async () => {

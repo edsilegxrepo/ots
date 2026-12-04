@@ -14,8 +14,9 @@ type (
 
 	// RBACEvaluator handles group-based authorization checks against IAMPolicy.
 	RBACEvaluator struct {
-		policy             IAMPolicy
-		protectedEndpoints map[string]bool
+		policy                     IAMPolicy
+		protectedEndpoints         map[string]bool
+		allowUnauthenticatedNotify bool
 	}
 )
 
@@ -49,13 +50,13 @@ func (r *RBACEvaluator) EvaluateFeature(user *UserIdentity, feature string) Feat
 		return FeatureDecision{Allowed: true}
 	}
 
-	if len(fp.AllowedGroups) == 0 {
+	if len(fp.AllowedGroups) == 0 && len(fp.AllowedUsers) == 0 {
 		return FeatureDecision{
 			Allowed:      true,
 			MaxSizeBytes: fp.MaxSizeBytes,
 		}
 	}
-	if user == nil || !userHasAnyGroup(user.Groups, fp.AllowedGroups) {
+	if user == nil || (!userHasAnyGroup(user.Groups, fp.AllowedGroups) && !userInAllowedUsers(user.Username, fp.AllowedUsers)) {
 		return FeatureDecision{Allowed: false}
 	}
 	return FeatureDecision{
@@ -74,7 +75,7 @@ func (r *RBACEvaluator) HasFeaturePolicy(feature string) bool {
 }
 
 // IsAdmin reports whether user holds explicit administrative privileges via policy.AdminGroups
-// or featurePolicies["admin"]. Fails closed when no admin group policy is configured.
+// or featurePolicies["admin"] (AllowedGroups / AllowedUsers). Fails closed when neither is configured.
 func (r *RBACEvaluator) IsAdmin(user *UserIdentity) bool {
 	if r == nil || user == nil {
 		return false
@@ -82,8 +83,8 @@ func (r *RBACEvaluator) IsAdmin(user *UserIdentity) bool {
 	if len(r.policy.AdminGroups) > 0 {
 		return userHasAnyGroup(user.Groups, r.policy.AdminGroups)
 	}
-	if fp, defined := r.lookupFeaturePolicy("admin"); defined && len(fp.AllowedGroups) > 0 {
-		return userHasAnyGroup(user.Groups, fp.AllowedGroups)
+	if fp, defined := r.lookupFeaturePolicy("admin"); defined && (len(fp.AllowedGroups) > 0 || len(fp.AllowedUsers) > 0) {
+		return userHasAnyGroup(user.Groups, fp.AllowedGroups) || userInAllowedUsers(user.Username, fp.AllowedUsers)
 	}
 	return false
 }
@@ -118,9 +119,12 @@ func (r *RBACEvaluator) IsProtectedEndpoint(reqPath string) bool {
 		return false
 	}
 
-	// Admin ops and outbound notification endpoints always enforce authentication when IAM is enabled.
-	if reqPath == "/api/admin" || strings.HasPrefix(reqPath, "/api/admin/") || reqPath == "/api/notify" || strings.HasPrefix(reqPath, "/api/notify/") {
+	// Admin ops always enforce authentication when IAM is enabled; outbound notifications enforce auth unless explicitly bypassed.
+	if reqPath == "/api/admin" || strings.HasPrefix(reqPath, "/api/admin/") {
 		return true
+	}
+	if reqPath == "/api/notify" || strings.HasPrefix(reqPath, "/api/notify/") {
+		return !r.allowUnauthenticatedNotify
 	}
 
 	// Match configured endpoints by exact path or segment prefix (e.g. /api/burn protects /api/burn/{id}),
@@ -138,6 +142,13 @@ func (r *RBACEvaluator) IsProtectedEndpoint(reqPath string) bool {
 
 	// Default protection for secret creation
 	return reqPath == "/api/create" || strings.HasPrefix(reqPath, "/api/create/")
+}
+
+// SetAllowUnauthenticatedNotify controls whether /api/notify/* bypasses mandatory authentication middleware.
+func (r *RBACEvaluator) SetAllowUnauthenticatedNotify(allow bool) {
+	if r != nil {
+		r.allowUnauthenticatedNotify = allow
+	}
 }
 
 func isPublicEndpoint(reqPath string) bool {
@@ -183,13 +194,24 @@ func cleanPath(p string) string {
 }
 
 func userHasAnyGroup(userGroups, allowedGroups []string) bool {
-	for _, userGroup := range userGroups {
-		trimmedUser := strings.TrimSpace(userGroup)
-		if trimmedUser == "" {
+	return matchNormalizedEntry(userGroups, allowedGroups)
+}
+
+func userInAllowedUsers(username string, allowedUsers []string) bool {
+	if strings.TrimSpace(username) == "" {
+		return false
+	}
+	return matchNormalizedEntry([]string{username}, allowedUsers)
+}
+
+func matchNormalizedEntry(candidates, allowed []string) bool {
+	for _, candidate := range candidates {
+		trimmedCandidate := strings.TrimSpace(candidate)
+		if trimmedCandidate == "" {
 			continue
 		}
-		for _, allowedGroup := range allowedGroups {
-			if trimmedAllowed := strings.TrimSpace(allowedGroup); trimmedAllowed != "" && strings.EqualFold(trimmedUser, trimmedAllowed) {
+		for _, entry := range allowed {
+			if trimmedAllowed := strings.TrimSpace(entry); trimmedAllowed != "" && strings.EqualFold(trimmedCandidate, trimmedAllowed) {
 				return true
 			}
 		}

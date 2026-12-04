@@ -3,6 +3,26 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.4] - 2026-12-01
+
+### Added
+- **Subnet-Relay SMTP, Standalone Config & Relay Diagnostics (`pkg/notify/smtp.go`, `api_admin.go`, `api.go`, `main.go`, `src/components/admin.vue`):**
+  - Enabled credential-free subnet-relay SMTP (`smtp.username == ""`: `ImplicitTLS`, opportunistic `STARTTLS`, or port-25 plaintext fallback unless `smtp.requireTls: true`) while strictly requiring `STARTTLS` or `ImplicitTLS` whenever SMTP `AUTH` credentials are configured (`TestSMTPSubnetRelayAndAuthTLSPolicy`).
+  - Added standalone `--smtp-*` / `SMTP_*` CLI flags and environment configuration via `mergeNotificationsConfig` (no `--iam-config` required), a non-fatal startup SMTP probe (`launchStartupSMTPProbe`), startup warning when `smtp.externalBaseUrl` is unset (`logSMTPConfigWarnings`), and `SMTPMailer.TestConnection` backed by admin-only `POST /api/admin/smtp/test` (`handleAdminSMTPTest`) and the `/admin` **Test SMTP Connection** UI action (`#otsAdminTestSMTPBtn`).
+- **SMTP Feature RBAC & Creation-Bound `notify_token` Anti-Abuse (`pkg/auth/`, `pkg/notify/receipts.go`, `api_notify.go`, `api.go`):**
+  - Extended `FeaturePolicy` with per-user `AllowedUsers`, enforced `featurePolicies["smtp"]` inside `handleNotifyEmail` (`403` + `authz_denied`), supported `IsAdmin` via `featurePolicies["admin"].AllowedUsers`, and exposed `canSendEmail` and `smtpAllowUnauthenticated` in `/api/auth/me`, `/api/auth/login`, and `/api/settings`.
+  - Enabled authless / subnet-relay callers (`smtp.allowUnauthenticated: true` / IAM-disabled mode) protected by mandatory `allowedRecipientDomains` (unless explicitly overridden via `smtp.allowOpenRecipients`), IP-fallback + RFC 5322 address-normalized recipient rate limits, per-secret quota caps (`MaxNotificationsPerSecret` with bounded `maxNotifyTrackTTL` / eviction), and dedicated HMAC-SHA256 creation-bound `notify_token` signing/verification (`SignScoped` / `VerifyScoped` isolated from `"receipt"` tokens).
+- **Guided Channel Delivery UI & Decryption Recovery (`src/components/`, `src/notify.ts`, `src/auth.ts`, `src/router.ts`, `i18n.yaml`):**
+  - Exposed shared `canUseServerEmail` / `sendChannelOneServerEmail` helpers (`src/notify.ts`), propagated `notifyToken` from secret creation via router query props, defaulted `display-url.vue` to **Split-Channel Delivery** (`'split'`) with an `Email Ready` badge and Step 1 → Step 2 confirmation (`#otsSplitStep2Prompt`), and added Server Email support on the `Dual Link` (`Channel 1`) tab of `message-modal.vue`.
+  - Added `alert-invalid-decryption-key` across all locales, 1-phase bad-fragment manual recovery (`forceManualKeyEntry`) on cached `fetchedCiphertext`, full buffer-zeroing `clearSensitiveState()` (on burn, `unmounted()`, and in-place route prop changes) in `secret-display.vue`, per-tab `mailto:` channel guardrails (`full-link`/`dual-link` only with `#otsMailtoChannelGuardNotice`), and full-text clipboard fallback (`#otsMailtoFallbackAlert`) for `mailto:` URLs over `1,800` characters.
+
+### Changed
+- **Cross-Phase 9 Audit & Concurrency Hardening (`pkg/auth/`, `pkg/audit/types.go`, `pkg/storage/badger/badger.go`, `api.go`, `api_admin.go`):**
+  - Fixed unauthorized authenticated-caller pass-through on `/api/notify/*` in `AuthMiddleware.Handler`, normalized `isAuthSessionRoute` paths, enforced `email_verified` when `usernameClaim: "email"`, added `/admin/smtp/test` normalization to `SanitizeAuditPath`, moved admin purge `releaseStorage` under `byteSyncMu.RLock()`, wrapped BadgerDB `Sync()` + `Close()` inside `closeOnce.Do`, checked `enforceCreateFeaturePolicy` before consuming rate limits, and added form-urlencoded `receipt` creation parity.
+  - Synchronized [docs/REVIEW.md](docs/REVIEW.md) Section 9 (`G1`–`G10`, Phases `9D-1`–`9D-4` complete) and verified `golangci-lint` (`0 issues` across root, `--build-tags=e2e`, and `cmd/ots-cli`), `go test -race` across all packages + `cmd/ots-cli`, `TestPhase9*` E2E (`10/10`), `eslint src` (`0` errors), Vitest (`29/29`), `node ci/build.mjs`, and Playwright Chromium E2E (`8/8`).
+
+---
+
 ## [v1.60.2] - 2026-11-30
 
 ### Added

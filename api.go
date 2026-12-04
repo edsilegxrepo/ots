@@ -48,11 +48,14 @@ const (
 	errorReasonSecretSize     = "secret_size"
 	errorReasonStorageError   = "storage_error"
 
-	defaultMaxSecretBytes int64   = 64 * 1024 * 1024
-	defaultEmailRateLimit         = 10
-	envelopeOverheadBytes int64   = 1 << 20 // 1 MiB for JSON/form keys & framing
-	maxExpirySeconds              = int64(1<<63-1) / int64(time.Second)
-	microsPerMillis       float64 = 1000.0
+	defaultMaxSecretBytes     int64   = 64 * 1024 * 1024
+	defaultEmailRateLimit             = 10
+	defaultRecipientRateLimit         = 5
+	defaultMaxNotifyPerSecret         = 3
+	maxTrackedNotifySecrets           = 50000
+	envelopeOverheadBytes     int64   = 1 << 20 // 1 MiB for JSON/form keys & framing
+	maxExpirySeconds                  = int64(1<<63-1) / int64(time.Second)
+	microsPerMillis           float64 = 1000.0
 )
 
 // APIServer encapsulates storage backends, rate limiting engines, atomic storage tracking, and Prometheus metrics.
@@ -66,12 +69,18 @@ type APIServer struct {
 	collector          *metrics.Collector
 	emailLimiter       *ipRateLimiter
 	logger             *slog.Logger
+	maxNotifyPerSecret int
 	notifyMu           sync.RWMutex
+	notifySigner       *notify.ReceiptTokenSigner
 	rateMu             sync.RWMutex
 	rateLimiter        *ipRateLimiter
 	receiptEmailReveal bool
 	receiptSigner      *notify.ReceiptTokenSigner
 	receiptStore       notify.ReceiptStore
+	recipientLimiter   *ipRateLimiter
+	secretNotifyMu     sync.Mutex
+	secretNotifyCounts map[string]secretNotifyState
+	smtpAllowUnauth    bool
 	smtpMailer         *notify.SMTPMailer
 	startedAt          time.Time
 	store              storage.Storage
@@ -80,11 +89,17 @@ type APIServer struct {
 	webhooks           *notify.WebhookDispatcher
 }
 
+type secretNotifyState struct {
+	count     int
+	expiresAt time.Time
+}
+
 // apiResponse standardizes JSON responses returned by the API.
 type apiResponse struct {
 	Success        bool       `json:"success"`
 	Error          string     `json:"error,omitempty"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	NotifyToken    string     `json:"notify_token,omitempty"`
 	ReceiptToken   string     `json:"receipt_token,omitempty"`
 	ReadsRemaining int        `json:"reads_remaining,omitempty"`
 	Secret         string     `json:"secret,omitempty"` //#nosec:G117 // This application works with secrets
@@ -104,6 +119,7 @@ type settingsResponse struct {
 	AuthRequired             bool   `json:"authRequired"`
 	AuthProvider             string `json:"authProvider,omitempty"`
 	SMTPNotificationsEnabled bool   `json:"smtpNotificationsEnabled,omitempty"`
+	SMTPAllowUnauthenticated bool   `json:"smtpAllowUnauthenticated,omitempty"`
 	ReceiptsEnabled          bool   `json:"receiptsEnabled,omitempty"`
 }
 
@@ -143,6 +159,10 @@ func (a *APIServer) Close() error {
 		a.emailLimiter.Close()
 		a.emailLimiter = nil
 	}
+	if a.recipientLimiter != nil {
+		a.recipientLimiter.Close()
+		a.recipientLimiter = nil
+	}
 	a.rateMu.Unlock()
 
 	a.notifyMu.Lock()
@@ -152,6 +172,8 @@ func (a *APIServer) Close() error {
 	a.receiptStore = nil
 	a.smtpMailer = nil
 	a.receiptSigner = nil
+	a.notifySigner = nil
+	a.smtpAllowUnauth = false
 	a.notifyMu.Unlock()
 
 	if webhooks != nil {
@@ -166,20 +188,15 @@ func (a *APIServer) Close() error {
 	return nil
 }
 
-// ConfigureNotifications initializes Phase 9C webhooks, TLS-enforced Dual-Channel SMTP, and Read Receipt tracking.
+// ConfigureNotifications initializes Phase 9C webhooks, TLS-enforced/subnet-relay Dual-Channel SMTP, and Read Receipt tracking.
 func (a *APIServer) ConfigureNotifications(cfg auth.NotificationsConfig) error {
-	epConfigs := make([]notify.WebhookEndpoint, 0, len(cfg.Webhooks))
-	for _, w := range cfg.Webhooks {
-		epConfigs = append(epConfigs, notify.WebhookEndpoint{
-			Name:              w.Name,
-			URL:               w.URL,
-			Secret:            w.Secret,
-			Events:            w.Events,
-			Format:            w.Format,
-			AllowInsecureHTTP: w.AllowInsecureHTTP,
-		})
-	}
-	dispatcher, err := notify.NewWebhookDispatcher(epConfigs, notify.WebhookOptions{
+	iamEnabled := a.authMW != nil && a.authMW.Enabled()
+	return a.ConfigureNotificationsWithAuth(cfg, iamEnabled)
+}
+
+// ConfigureNotificationsWithAuth initializes notifications with explicit IAM enforcement context.
+func (a *APIServer) ConfigureNotificationsWithAuth(cfg auth.NotificationsConfig, iamEnabled bool) error {
+	dispatcher, err := notify.NewWebhookDispatcher(buildWebhookEndpoints(cfg.Webhooks), notify.WebhookOptions{
 		Logger:       a.logger,
 		OnDispatched: a.collector.CountWebhookDispatched,
 		OnDropped:    a.collector.CountWebhookDropped,
@@ -188,23 +205,12 @@ func (a *APIServer) ConfigureNotifications(cfg auth.NotificationsConfig) error {
 		return fmt.Errorf("configuring webhooks: %w", err)
 	}
 
-	mailer, err := notify.NewSMTPMailer(notify.SMTPConfig{
-		Enabled:                 cfg.SMTP.Enabled,
-		Host:                    cfg.SMTP.Host,
-		Port:                    cfg.SMTP.Port,
-		Username:                cfg.SMTP.Username,
-		Password:                cfg.SMTP.Password,
-		From:                    cfg.SMTP.From,
-		ExternalBaseURL:         cfg.SMTP.ExternalBaseURL,
-		AllowedRecipientDomains: cfg.SMTP.AllowedRecipientDomains,
-		ImplicitTLS:             cfg.SMTP.ImplicitTLS,
-		AllowInsecureTLS:        cfg.SMTP.AllowInsecureTLS,
-	})
+	mailer, notifySigner, effectiveAllowUnauth, err := a.initNotificationSMTP(cfg, iamEnabled)
 	if err != nil {
 		if dispatcher != nil {
 			_ = dispatcher.Close()
 		}
-		return fmt.Errorf("configuring SMTP mailer: %w", err)
+		return err
 	}
 
 	receiptStore, receiptSigner, err := a.initReceiptSubsystem(cfg.ReadReceipts)
@@ -215,25 +221,16 @@ func (a *APIServer) ConfigureNotifications(cfg auth.NotificationsConfig) error {
 		return err
 	}
 
-	emailLimit := cfg.SMTP.UserEmailRateLimit
-	if emailLimit <= 0 && mailer != nil {
-		emailLimit = defaultEmailRateLimit
+	emailDefaultLimit, rcptDefaultLimit := 0, 0
+	if mailer != nil {
+		emailDefaultLimit = defaultEmailRateLimit
+		rcptDefaultLimit = defaultRecipientRateLimit
 	}
-	emailWindow := time.Hour
-	if cfg.SMTP.UserEmailWindowSeconds > 0 {
-		emailWindow = time.Duration(cfg.SMTP.UserEmailWindowSeconds) * time.Second
-	}
-	var nextEmailLimiter *ipRateLimiter
-	if emailLimit > 0 {
-		nextEmailLimiter = newIPRateLimiter(emailLimit, emailWindow)
-	}
+	a.swapNotificationLimiters(cfg.SMTP, emailDefaultLimit, rcptDefaultLimit)
 
-	a.rateMu.Lock()
-	prevEmailLimiter := a.emailLimiter
-	a.emailLimiter = nextEmailLimiter
-	a.rateMu.Unlock()
-	if prevEmailLimiter != nil {
-		prevEmailLimiter.Close()
+	maxPerSecret := max(cfg.SMTP.MaxNotificationsPerSecret, 0)
+	if maxPerSecret == 0 {
+		maxPerSecret = defaultMaxNotifyPerSecret
 	}
 
 	a.notifyMu.Lock()
@@ -241,6 +238,9 @@ func (a *APIServer) ConfigureNotifications(cfg auth.NotificationsConfig) error {
 	prevReceipts := a.receiptStore
 	a.webhooks = dispatcher
 	a.smtpMailer = mailer
+	a.notifySigner = notifySigner
+	a.smtpAllowUnauth = effectiveAllowUnauth
+	a.maxNotifyPerSecret = maxPerSecret
 	a.receiptStore = receiptStore
 	a.receiptSigner = receiptSigner
 	a.receiptEmailReveal = cfg.ReadReceipts.EmailOnReveal
@@ -299,6 +299,7 @@ func (a *APIServer) Register(r *http.ServeMux) {
 	r.HandleFunc("DELETE /admin/users/{username}", a.handleAdminUsersDelete)
 	r.HandleFunc("GET /admin/audit", a.handleAdminAudit)
 	r.HandleFunc("POST /admin/purge", a.handleAdminPurge)
+	r.HandleFunc("POST /admin/smtp/test", a.handleAdminSMTPTest)
 	r.HandleFunc("/isWritable", a.handleIsWritable)
 	r.HandleFunc("GET /settings", a.handleSettings)
 	r.HandleFunc("/healthz", a.handleHealthz)
@@ -361,9 +362,11 @@ func (a *APIServer) completeCreate(res http.ResponseWriter, r *http.Request, id 
 	}
 
 	receiptToken := a.maybeRegisterReceipt(r, id, requestedReads, expiry, expiresAt)
+	notifyToken := a.issueNotifyToken(id, expiresAt)
 	a.collector.CountSecretCreated()
 	a.jsonResponse(res, http.StatusCreated, apiResponse{
 		ExpiresAt:      expiresAt,
+		NotifyToken:    notifyToken,
 		ReceiptToken:   receiptToken,
 		ReadsRemaining: requestedReads,
 		Success:        true,
@@ -419,6 +422,9 @@ func (a *APIServer) decodeCreatePayload(res http.ResponseWriter, r *http.Request
 			return "", 0, false
 		}
 		requestedReads = parsed
+	}
+	if receiptVal := strings.TrimSpace(r.FormValue("receipt")); strings.EqualFold(receiptVal, "true") || receiptVal == "1" {
+		r.Header.Set("X-Ots-Internal-Receipt", "true")
 	}
 	return secret, requestedReads, true
 }
@@ -679,10 +685,10 @@ func (a *APIServer) handleBurn(res http.ResponseWriter, r *http.Request) {
 // storage caps, maximum secret payload boundaries, and expiration lifetimes.
 func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
+	if !a.enforceCreateFeaturePolicy(res, r, "create", -1, start) {
 		return
 	}
-	if !a.enforceCreateFeaturePolicy(res, r, "create", -1, start) {
+	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
 		return
 	}
 
@@ -730,10 +736,10 @@ func (a *APIServer) handleCreate(res http.ResponseWriter, r *http.Request) {
 // handleCreateRaw processes raw binary payload submissions (application/octet-stream) directly into storage.
 func (a *APIServer) handleCreateRaw(res http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
+	if !a.enforceCreateFeaturePolicy(res, r, "create_raw", -1, start) {
 		return
 	}
-	if !a.enforceCreateFeaturePolicy(res, r, "create_raw", -1, start) {
+	if !a.enforceRateLimit(res, r) || !a.checkAuditReady(res) {
 		return
 	}
 
@@ -874,19 +880,60 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 func (a *APIServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
 	a.notifyMu.RLock()
 	smtpEnabled := a.smtpMailer != nil
+	smtpAllowUnauth := a.smtpAllowUnauth
 	receiptsEnabled := a.receiptStore != nil
 	a.notifyMu.RUnlock()
 
+	authEnabled := a.authMW != nil && a.authMW.Enabled()
 	resp := settingsResponse{
 		Customize:                cust,
 		SMTPNotificationsEnabled: smtpEnabled,
+		SMTPAllowUnauthenticated: smtpEnabled && (!authEnabled || smtpAllowUnauth),
 		ReceiptsEnabled:          receiptsEnabled,
 	}
-	if a.authMW != nil && a.authMW.Enabled() {
+	if authEnabled {
 		resp.AuthRequired = true
 		resp.AuthProvider = a.authMW.ActiveConnector()
 	}
 	a.jsonResponse(w, http.StatusOK, resp)
+}
+
+func (a *APIServer) initNotificationSMTP(cfg auth.NotificationsConfig, iamEnabled bool) (*notify.SMTPMailer, *notify.ReceiptTokenSigner, bool, error) {
+	effectiveAllowUnauth := !iamEnabled || cfg.SMTP.AllowUnauthenticated
+	mailer, err := notify.NewSMTPMailer(notify.SMTPConfig{
+		Enabled:                 cfg.SMTP.Enabled,
+		Host:                    cfg.SMTP.Host,
+		Port:                    cfg.SMTP.Port,
+		Username:                cfg.SMTP.Username,
+		Password:                cfg.SMTP.Password,
+		From:                    cfg.SMTP.From,
+		ExternalBaseURL:         cfg.SMTP.ExternalBaseURL,
+		AllowedRecipientDomains: cfg.SMTP.AllowedRecipientDomains,
+		AllowUnauthenticated:    effectiveAllowUnauth,
+		AllowOpenRecipients:     cfg.SMTP.AllowOpenRecipients,
+		RequireTLS:              cfg.SMTP.RequireTLS,
+		ImplicitTLS:             cfg.SMTP.ImplicitTLS,
+		AllowInsecureTLS:        cfg.SMTP.AllowInsecureTLS,
+	})
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("configuring SMTP mailer: %w", err)
+	}
+	if mailer == nil {
+		return nil, nil, effectiveAllowUnauth, nil
+	}
+
+	notifySecret := strings.TrimSpace(cfg.SMTP.NotifySigningSecret)
+	if notifySecret == "" {
+		notifySecret = strings.TrimSpace(cfg.ReadReceipts.SigningSecret)
+	}
+	notifySigner, err := notify.NewReceiptTokenSigner(notifySecret)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("configuring notification token signer: %w", err)
+	}
+	smtpForWarnings := cfg.SMTP
+	smtpForWarnings.AllowUnauthenticated = effectiveAllowUnauth
+	a.logSMTPConfigWarnings(smtpForWarnings, notifySecret)
+	return mailer, notifySigner, effectiveAllowUnauth, nil
 }
 
 // jsonResponse helper writes JSON encoded responses with no-store cache headers.
@@ -903,6 +950,18 @@ func (a *APIServer) jsonResponse(res http.ResponseWriter, status int, response a
 	res.WriteHeader(status)
 	if _, err := buf.WriteTo(res); err != nil {
 		ensureLogger(a.logger).Error("writing JSON response", "error", err)
+	}
+}
+
+func (a *APIServer) logSMTPConfigWarnings(smtpCfg auth.SMTPConfig, notifySecret string) {
+	if notifySecret == "" && a.store != nil && a.store.Type() == "redis" {
+		ensureLogger(a.logger).Warn("notifications.smtp.notifySigningSecret is unset on Redis storage; multi-node active-active pods will reject notify tokens signed by peer pods")
+	}
+	if strings.TrimSpace(smtpCfg.ExternalBaseURL) == "" {
+		ensureLogger(a.logger).Warn("notifications.smtp.externalBaseUrl is unset; short links fall back to request Host headers — set externalBaseUrl in production")
+	}
+	if smtpCfg.AllowOpenRecipients && smtpCfg.AllowUnauthenticated {
+		ensureLogger(a.logger).Warn("notifications.smtp.allowOpenRecipients is enabled without OTS caller authentication; restrict allowedRecipientDomains or enable IAM to prevent relay abuse")
 	}
 }
 
@@ -1066,6 +1125,24 @@ func (a *APIServer) rollbackCreatedSecret(id string, payloadSize int64) {
 	a.releaseStorage(payloadSize)
 }
 
+func (a *APIServer) swapNotificationLimiters(smtpCfg auth.SMTPConfig, emailDefaultLimit, rcptDefaultLimit int) {
+	nextEmailLimiter := buildWindowLimiter(smtpCfg.UserEmailRateLimit, smtpCfg.UserEmailWindowSeconds, emailDefaultLimit)
+	nextRcptLimiter := buildWindowLimiter(smtpCfg.RecipientRateLimit, smtpCfg.RecipientWindowSeconds, rcptDefaultLimit)
+
+	a.rateMu.Lock()
+	prevEmailLimiter := a.emailLimiter
+	prevRcptLimiter := a.recipientLimiter
+	a.emailLimiter = nextEmailLimiter
+	a.recipientLimiter = nextRcptLimiter
+	a.rateMu.Unlock()
+	if prevEmailLimiter != nil {
+		prevEmailLimiter.Close()
+	}
+	if prevRcptLimiter != nil {
+		prevRcptLimiter.Close()
+	}
+}
+
 func (a *APIServer) validateCreateConstraints(res http.ResponseWriter, secret string, requestedReads int) bool {
 	if !a.validateRequestedReads(res, requestedReads) {
 		return false
@@ -1101,6 +1178,35 @@ func (a *APIServer) validateRequestedReads(res http.ResponseWriter, requestedRea
 		return false
 	}
 	return true
+}
+
+func buildWebhookEndpoints(hooks []auth.WebhookConfig) []notify.WebhookEndpoint {
+	eps := make([]notify.WebhookEndpoint, 0, len(hooks))
+	for _, w := range hooks {
+		eps = append(eps, notify.WebhookEndpoint{
+			Name:              w.Name,
+			URL:               w.URL,
+			Secret:            w.Secret,
+			Events:            w.Events,
+			Format:            w.Format,
+			AllowInsecureHTTP: w.AllowInsecureHTTP,
+		})
+	}
+	return eps
+}
+
+func buildWindowLimiter(limit, windowSec, fallbackLimit int) *ipRateLimiter {
+	if limit <= 0 {
+		limit = fallbackLimit
+	}
+	if limit <= 0 {
+		return nil
+	}
+	window := time.Hour
+	if windowSec > 0 {
+		window = time.Duration(windowSec) * time.Second
+	}
+	return newIPRateLimiter(limit, window)
 }
 
 func readRawBodyBounded(body io.Reader, contentLength, maxBytes int64) ([]byte, error) {

@@ -100,17 +100,45 @@ test.describe('OTS UI E2E Browser Testing', () => {
     expect(shortUrl).toContain('/#');
     expect(decKey.length).toBeGreaterThanOrEqual(20);
 
+    // Verify Generate Message modal restricts mailto strictly to Full Link & Dual Link tabs
+    await page.locator('button[title*="Generate Enterprise Delivery"]').click();
+    await expect(page.locator('#otsOpenEmailClientBtn')).toBeVisible();
+    await page.locator('.modal button.nav-link').nth(1).click(); // Dual Link
+    await expect(page.locator('#otsOpenEmailClientBtn')).toBeVisible();
+    await page.locator('.modal button.nav-link').nth(2).click(); // Dual Key
+    await expect(page.locator('#otsOpenEmailClientBtn')).toHaveCount(0);
+    await expect(page.locator('#otsMailtoChannelGuardNotice')).toBeVisible();
+    await page.locator('.modal-header button.btn-close').click();
+
     await page.goto(shortUrl);
     const keyInput = page.locator('#decryptionKeyInput');
     await expect(keyInput).toBeVisible();
 
-    // Wrong key -> shows error alert, retains cached ciphertext
+    // Wrong key -> shows specific invalid-key error alert, retains cached ciphertext
     await keyInput.fill('WrongDecryptionKey!');
     await page.locator('button.btn-success').click();
-    await expect(page.locator('.alert.alert-danger')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.alert.alert-danger')).toContainText(/Invalid decryption key/i, { timeout: 10000 });
 
     // Right key -> succeeds locally from cached ciphertext
     await keyInput.fill(decKey);
+    await page.locator('button.btn-success').click();
+    await expect(page.locator('textarea[readonly]').first()).toHaveValue(payload, { timeout: 10000 });
+  });
+
+  test('1-phase corrupted fragment key unlocks manual recovery without losing ciphertext', async ({ page }) => {
+    const payload = `Bad Fragment Recovery Secret ${Date.now()}`;
+    const fullUrl = await createSecretInBrowser(page, payload);
+    const [baseHash, decKey] = decodeURIComponent(fullUrl).split('|');
+    expect(decKey.length).toBeGreaterThanOrEqual(20);
+
+    await page.goto(`${baseHash}|CorruptedTruncatedKey`);
+    await expect(page.locator('#decryptionKeyInput')).toHaveCount(0);
+    await page.locator('button.btn-success').click();
+    await expect(page.locator('.alert.alert-danger')).toContainText(/Invalid decryption key/i, { timeout: 10000 });
+
+    const recoveryInput = page.locator('#decryptionKeyInput');
+    await expect(recoveryInput).toBeVisible();
+    await recoveryInput.fill(decKey);
     await page.locator('button.btn-success').click();
     await expect(page.locator('textarea[readonly]').first()).toHaveValue(payload, { timeout: 10000 });
   });

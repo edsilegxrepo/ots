@@ -59,11 +59,12 @@ type (
 	}
 
 	userIdentityJSON struct {
-		Username string          `json:"username"`
-		Email    string          `json:"email,omitempty"`
-		Groups   json.RawMessage `json:"groups"`
-		Provider string          `json:"provider"`
-		IsAdmin  bool            `json:"isAdmin"`
+		Username     string          `json:"username"`
+		Email        string          `json:"email,omitempty"`
+		Groups       json.RawMessage `json:"groups"`
+		Provider     string          `json:"provider"`
+		IsAdmin      bool            `json:"isAdmin"`
+		CanSendEmail bool            `json:"canSendEmail"`
 	}
 
 	authResolution struct {
@@ -93,6 +94,7 @@ func NewAuthMiddlewareWithLogger(cfg IAMConfig, localAuth *LocalAuthenticator, l
 		logger:    logger,
 		rbac:      NewRBACEvaluator(cfg.Policy, cfg.ProtectedEndpoints),
 	}
+	am.rbac.SetAllowUnauthenticatedNotify(cfg.Notifications.SMTP.AllowUnauthenticated)
 
 	if err := am.initConnector(cfg); err != nil {
 		return nil, err
@@ -230,10 +232,12 @@ func (am *AuthMiddleware) HandleMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isAdmin := am.rbac.IsAdmin(res.identity)
-	wire := toIdentityJSON(res.identity, isAdmin)
+	canSendEmail := am.rbac.IsFeatureAllowed(res.identity, "smtp")
+	wire := toIdentityJSON(res.identity, isAdmin, canSendEmail)
 	am.writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"authorized":    am.rbac.IsAuthorized(res.identity),
+		"canSendEmail":  wire.CanSendEmail,
 		"isAdmin":       isAdmin,
 		"username":      wire.Username,
 		"email":         wire.Email,
@@ -327,8 +331,6 @@ func (am *AuthMiddleware) HandleOIDCLogin(w http.ResponseWriter, r *http.Request
 		switch {
 		case errors.Is(err, errOIDCRedirectURL):
 			am.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Could not safely resolve OIDC callback redirect URL"})
-		case errors.Is(err, ErrTooManyAttempts):
-			am.respondTooManyAttempts(w, r, "unknown", "oidc", "oidc_login", time.Minute, start)
 		default:
 			ensureLogger(am.logger).Error("starting OIDC PKCE transaction", "error", err)
 			am.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not initiate OIDC login"})
@@ -353,6 +355,11 @@ func (am *AuthMiddleware) HandleOIDCLogin(w http.ResponseWriter, r *http.Request
 func (am *AuthMiddleware) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !am.config.Enabled || isAuthSessionRoute(r.URL.Path) || !am.rbac.IsProtectedEndpoint(r.URL.Path) {
+			if am.config.Enabled && strings.HasPrefix(cleanPath(r.URL.Path), "/api/notify/") {
+				if res := am.resolveProtectedIdentity(r); res.identity != nil {
+					r = r.WithContext(context.WithValue(r.Context(), UserIdentityContextKey, res.identity))
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -787,7 +794,7 @@ func (am *AuthMiddleware) issueLoginSession(w http.ResponseWriter, r *http.Reque
 	am.writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "success",
 		"message": "Authenticated successfully",
-		"user":    toIdentityJSON(identity, am.rbac.IsAdmin(identity)),
+		"user":    toIdentityJSON(identity, am.rbac.IsAdmin(identity), am.rbac.IsFeatureAllowed(identity, "smtp")),
 	})
 }
 
@@ -912,7 +919,7 @@ func firstCommaToken(v string) string {
 }
 
 func isAuthSessionRoute(path string) bool {
-	switch path {
+	switch cleanPath(path) {
 	case "/api/auth/login", "/api/auth/logout", "/api/auth/me",
 		"/api/auth/oidc/login", "/api/auth/oidc/callback",
 		"/auth/login", "/auth/logout", "/auth/me",
@@ -935,7 +942,7 @@ func isValidRedirectHost(host string) bool {
 	return err == nil && u.User == nil && u.Path == "" && u.Host == host
 }
 
-func toIdentityJSON(ident *UserIdentity, isAdmin bool) userIdentityJSON {
+func toIdentityJSON(ident *UserIdentity, isAdmin, canSendEmail bool) userIdentityJSON {
 	groupsJSON := json.RawMessage("[]")
 	if len(ident.Groups) > 0 {
 		if encoded, err := json.Marshal(ident.Groups); err == nil {
@@ -943,10 +950,11 @@ func toIdentityJSON(ident *UserIdentity, isAdmin bool) userIdentityJSON {
 		}
 	}
 	return userIdentityJSON{
-		Username: ident.Username,
-		Email:    ident.Email,
-		Groups:   groupsJSON,
-		Provider: ident.Provider,
-		IsAdmin:  isAdmin,
+		Username:     ident.Username,
+		Email:        ident.Email,
+		Groups:       groupsJSON,
+		Provider:     ident.Provider,
+		IsAdmin:      isAdmin,
+		CanSendEmail: canSendEmail,
 	}
 }
