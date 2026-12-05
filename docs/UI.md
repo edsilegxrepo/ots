@@ -1,7 +1,7 @@
 # Detailed UI / UX Analysis & Enhancement Recommendations (UI.md)
 
-Target Release: v1.50.x  
-Implementation Status (`v1.50.x`): **Implemented** *(All workspace, copy, key-gen, Zip/SHA-256, Burn, QR, Rich Note, conditional expiry pills `<= 5`, and mobile UX refinements shipped across `v1.50.2`–`v1.50.x`; pre-reveal countdown intentionally omitted to avoid an unauthenticated ID/TTL probe oracle).*
+Target Release: v1.60.x  
+Implementation Status (`v1.60.x`): **Implemented** *(All workspace, copy, key-gen, Zip/SHA-256, Burn, QR, Rich Note, conditional expiry pills `<= 5`, mobile UX refinements, and Phase B multi-provider discovery UI shipped across `v1.50.2`–`v1.60.x`; pre-reveal countdown intentionally omitted to avoid an unauthenticated ID/TTL probe oracle).*
 
 This document details the user interface, accessibility, visual presentation, and user experience enhancement recommendations for the Vue 3 Single Page Application (src/app.vue, src/components/create.vue, src/components/display-url.vue, src/components/secret-display.vue, src/components/navbar.vue).
 
@@ -108,3 +108,10 @@ Upon inspecting src/components/secret-display.vue (lines 18-24), a full Zip bund
 ### C. Receiver Note Display & Raw Source Toggle (`src/components/secret-display.vue`)
 - **Current Behavior:** Decrypted notes are automatically rendered as XSS-sanitized HTML (`v-html`) for HTML/MD notes, pretty-printed code for JSON notes, and monospaced text for plain text notes.
 - **Enhancement:** Add a **"Rendered / Raw Source"** toggle button on the receiver note display card, allowing receivers to seamlessly switch between viewing the rendered HTML/Markdown visual card and inspecting the un-rendered raw source code text.
+
+---
+
+## 9. Multi-Provider Auth & Concurrent UI Controls (`src/auth.ts`, `navbar.vue`, `create.vue`)
+- **Capability Discovery (`authProviders`):** `/api/settings` returns `authProviders` (array of enabled connector names alongside `authProvider`, e.g. `["local", "oidc", "forwardauth"]` when `authProvider === "multi"`). `hasAuthProvider(provider)` falls back cleanly to `[authProvider]` when `authProviders` is absent.
+- **Concurrent Lock Overlays & Navbar Controls:** Unauthenticated UI views evaluate `hasAuthProvider(...)` independently so Local Sign-In (`#otsAuthLockCard` / `#otsLoginBtn`) and OIDC SSO (`#otsAuthOIDCCard` / `#otsOIDCLoginBtn`) appear concurrently without muting each other (`#otsAuthForwardCard` renders when ForwardAuth is the sole proxy prompt).
+- **Provider-Aware Sign Out:** `#otsLogoutBtn` renders for cookie-backed sessions (`local`, `oidc`, `ldap`) and hides automatically when `authState.user.provider === "forwardauth"`, preventing ineffective local logout actions under reverse-proxy SSO even in multi-auth setups.

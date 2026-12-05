@@ -46,7 +46,10 @@ func TestOIDCUsernameEmailVerifiedGuardAndEdgeCases(t *testing.T) {
 			},
 		},
 	}
-	am, err := NewAuthMiddleware(cfg, nil)
+	la, err := NewLocalAuthenticator("")
+	require.NoError(t, err)
+	require.NoError(t, la.AddUser(UserRecord{Username: "sub-verified-fallback", Provider: "oidc"}))
+	am, err := NewAuthMiddleware(cfg, la)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = am.Close() })
 
@@ -107,7 +110,7 @@ func TestOIDCDisabledAndForwardedHostRedirectURL(t *testing.T) {
 			ForwardAuth: ForwardAuthConfig{TrustedProxies: []string{"10.0.0.0/8"}},
 			OIDC:        OIDCConfig{Enabled: true, Issuer: idp.server.URL, ClientID: "ots-web"},
 		},
-	}, nil)
+	}, laTmp)
 	require.NoError(t, err)
 	defer func() { _ = amTrusted.Close() }()
 	amTrusted.WithCookieSecurity(false, func(req *http.Request) bool {

@@ -261,7 +261,12 @@ func TestAuthMiddleware(t *testing.T) {
 		},
 	}
 
-	am, err := NewAuthMiddleware(cfg, nil)
+	la, err := NewLocalAuthenticator("")
+	require.NoError(t, err)
+	require.NoError(t, la.AddUser(UserRecord{Username: "alice", Provider: "forwardauth"}))
+	require.NoError(t, la.AddUser(UserRecord{Username: "charlie", Provider: "forwardauth"}))
+
+	am, err := NewAuthMiddleware(cfg, la)
 	require.NoError(t, err)
 
 	handler := am.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

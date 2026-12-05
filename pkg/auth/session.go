@@ -331,11 +331,12 @@ func (r *RedisSessionStore) keyPrefix() string {
 
 func cloneUserIdentity(src *UserIdentity) UserIdentity {
 	return UserIdentity{
-		Username: src.Username,
-		Email:    src.Email,
-		Groups:   slices.Clone(src.Groups),
-		Provider: src.Provider,
-		AuthTime: src.AuthTime,
+		Username:            src.Username,
+		Email:               src.Email,
+		Groups:              slices.Clone(src.Groups),
+		GroupsFromDirectory: src.GroupsFromDirectory,
+		Provider:            src.Provider,
+		AuthTime:            src.AuthTime,
 	}
 }
 

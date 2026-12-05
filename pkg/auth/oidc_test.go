@@ -242,6 +242,19 @@ func (m *mockOIDCServer) signIDToken(nonce, aud string, exp time.Time) string {
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
+func newTestOIDCDirectory(t *testing.T, usernames ...string) *LocalAuthenticator {
+	t.Helper()
+	la, err := NewLocalAuthenticator("")
+	require.NoError(t, err)
+	for _, u := range usernames {
+		require.NoError(t, la.AddUser(UserRecord{
+			Username: u,
+			Provider: "oidc",
+		}))
+	}
+	return la
+}
+
 func setupOIDCTestMiddleware(t *testing.T, idp *mockOIDCServer) *AuthMiddleware {
 	t.Helper()
 	cfg := IAMConfig{
@@ -261,7 +274,7 @@ func setupOIDCTestMiddleware(t *testing.T, idp *mockOIDCServer) *AuthMiddleware 
 		},
 	}
 
-	am, err := NewAuthMiddlewareWithLogger(cfg, nil, nil)
+	am, err := NewAuthMiddlewareWithLogger(cfg, newTestOIDCDirectory(t, "alice", "sub-fallback-user"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = am.Close() })
 	return am
@@ -391,7 +404,7 @@ func TestOIDCCallbackAuditRollbackOnFailClosed(t *testing.T) {
 		},
 	}
 
-	am, err := NewAuthMiddlewareWithLogger(cfg, nil, nil)
+	am, err := NewAuthMiddlewareWithLogger(cfg, newTestOIDCDirectory(t, "alice"), nil)
 	require.NoError(t, err)
 	defer func() { _ = am.Close() }()
 	am.WithAuditLogger(auditLog, nil)
@@ -598,7 +611,7 @@ func TestOIDCEmptyConnectorAndCustomAudience(t *testing.T) {
 			},
 		},
 	}
-	customAM, err := NewAuthMiddlewareWithLogger(cfg, nil, nil)
+	customAM, err := NewAuthMiddlewareWithLogger(cfg, newTestOIDCDirectory(t, "alice"), nil)
 	require.NoError(t, err)
 	defer func() { _ = customAM.Close() }()
 	assert.Equal(t, "oidc", customAM.ActiveConnector())
@@ -634,7 +647,7 @@ func setupRedisBackedOIDCMiddleware(t *testing.T, idp *mockOIDCServer, rc *gored
 			},
 		},
 	}
-	am, err := NewAuthMiddlewareWithLogger(cfg, nil, nil)
+	am, err := NewAuthMiddlewareWithLogger(cfg, newTestOIDCDirectory(t, "alice"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = am.Close() })
 	am.WithOIDCTxStore(NewOIDCTxStoreForStorage(rc))

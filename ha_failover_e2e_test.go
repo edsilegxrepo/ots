@@ -84,7 +84,11 @@ func startPhase9BOIDCClusterNode(t *testing.T, store storage.Storage, issuerURL 
 			},
 		},
 	}
-	authMW, err := auth.NewAuthMiddlewareWithLogger(cfg, nil, nil)
+	localAuth, err := auth.NewLocalAuthenticator("")
+	require.NoError(t, err)
+	require.NoError(t, localAuth.AddUser(auth.UserRecord{Username: "oidc-alice", Provider: "oidc"}))
+
+	authMW, err := auth.NewAuthMiddlewareWithLogger(cfg, localAuth, nil)
 	require.NoError(t, err)
 	authMW.WithSessionStore(auth.NewSessionStoreForStorage(store, auth.DefaultSessionTTL))
 	authMW.WithOIDCTxStore(auth.NewOIDCTxStoreForStorage(store))

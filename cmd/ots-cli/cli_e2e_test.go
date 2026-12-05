@@ -653,10 +653,14 @@ roles:
 	require.Equal(t, ExitSuccess, code)
 	assert.NotEmpty(t, extractSecretURL(out))
 
+	_, _, code = runCLI(t, cliBin, "", "user", "add", "--username", "carol", "--provider", "forwardauth", "--groups", "OTS-Creators", "--users-file", usersFile)
+	require.Equal(t, ExitSuccess, code)
+
 	iamFwd := filepath.Join(tmpDir, "iam-fwd.yaml")
-	require.NoError(t, os.WriteFile(iamFwd, []byte(`
+	require.NoError(t, os.WriteFile(iamFwd, fmt.Appendf(nil, `
 enabled: true
 connector: "forwardauth"
+usersFilePath: %q
 connectors:
   forwardauth:
     enabled: true
@@ -668,7 +672,7 @@ roles:
   - name: "creator"
     groups: ["OTS-Creators"]
     permissions: ["secret:create"]
-`), 0o600))
+`, usersFile), 0o600))
 
 	fwdURL, stopFwd := startOTSSubprocess(t, otsBin, customFile, iamFwd)
 	defer stopFwd()
@@ -676,6 +680,52 @@ roles:
 	out, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: carol", "-H", "Remote-Groups: OTS-Creators", "--instance", fwdURL, "header-auth-ok")
 	require.Equal(t, ExitSuccess, code)
 	assert.NotEmpty(t, extractSecretURL(out))
+
+	testSubprocessMultiAuthIsolation(t, tmpDir, otsBin, cliBin, customFile, usersFile)
+}
+
+func testSubprocessMultiAuthIsolation(t *testing.T, tmpDir, otsBin, cliBin, customFile, usersFile string) {
+	t.Helper()
+	// Phase B multi-auth + --provider oidc subprocess isolation check
+	_, _, code := runCLI(t, cliBin, "", "user", "add", "--username", "oidc-dave", "--provider", "oidc", "--groups", "OTS-Creators", "--users-file", usersFile)
+	require.Equal(t, ExitSuccess, code)
+	iamMulti := filepath.Join(tmpDir, "iam-multi.yaml")
+	require.NoError(t, os.WriteFile(iamMulti, fmt.Appendf(nil, `
+enabled: true
+connector: "multi"
+usersFilePath: %q
+connectors:
+  local:
+    enabled: true
+  forwardauth:
+    enabled: true
+    userHeader: "Remote-User"
+    groupsHeader: "Remote-Groups"
+    headerDelimiter: ","
+    trustedProxies: ["127.0.0.1"]
+roles:
+  - name: "creator"
+    groups: ["OTS-Creators"]
+    permissions: ["secret:create"]
+`, usersFile), 0o600))
+	multiURL, stopMulti := startOTSSubprocess(t, otsBin, customFile, iamMulti)
+	defer stopMulti()
+
+	out, _, code := runCLI(t, cliBin, "", "create", "-u", "alice:alice-pass-123", "--instance", multiURL, "multi-local-ok")
+	require.Equal(t, ExitSuccess, code)
+	assert.NotEmpty(t, extractSecretURL(out))
+
+	_, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: alice", "-H", "Remote-Groups: OTS-Creators", "--instance", multiURL, "wrong-provider")
+	assert.Equal(t, ExitAuthError, code)
+
+	_, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: oidc-dave", "-H", "Remote-Groups: OTS-Creators", "--instance", multiURL, "oidc-via-fwd-denied")
+	assert.Equal(t, ExitAuthError, code)
+
+	_, _, code = runCLI(t, cliBin, "", "create", "-u", "oidc-dave:anypass", "--instance", multiURL, "oidc-via-basic-denied")
+	assert.Equal(t, ExitAuthError, code)
+
+	_, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: unknown", "-H", "Remote-Groups: OTS-Creators", "--instance", multiURL, "unknown-denied")
+	assert.Equal(t, ExitAuthError, code)
 }
 
 func testSubprocessExitCodes(t *testing.T, cliBin string) {

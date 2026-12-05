@@ -640,6 +640,11 @@ func TestForwardAuthIntegrationE2E(t *testing.T) {
 		TrustedProxies:  []string{"127.0.0.1"},
 	}
 
+	la, err := auth.NewLocalAuthenticator("")
+	require.NoError(t, err)
+	require.NoError(t, la.AddUser(auth.UserRecord{Username: "alice@company.com", Provider: "forwardauth"}))
+	require.NoError(t, la.AddUser(auth.UserRecord{Username: "guest@company.com", Provider: "forwardauth"}))
+
 	am, err := auth.NewAuthMiddleware(auth.IAMConfig{
 		Enabled:   true,
 		Connector: "forwardauth",
@@ -649,7 +654,7 @@ func TestForwardAuthIntegrationE2E(t *testing.T) {
 		Connectors: auth.IAMConnectors{
 			ForwardAuth: cfg,
 		},
-	}, nil)
+	}, la)
 	require.NoError(t, err)
 
 	handler := am.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

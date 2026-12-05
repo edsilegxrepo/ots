@@ -2,7 +2,7 @@
 
 **Document Version:** 1.1.0  
 **Target Audience:** Frontend Engineers, Backend Architects, Security Engineers  
-**Status:** Implemented (`v1.50.8+` / Phase 8 — Local Login UI, stateful CSPRNG `SessionStore` for in-memory & Redis, dynamic `Secure` `HttpOnly; SameSite=Lax` cookies, dual IP+account rate limiting, `CrossOriginProtection` CSRF safety, and non-breaking `/api/settings` additive fields while preserving HTTP Basic Auth for CLI/API automation).  
+**Status:** Implemented (`v1.50.8+` / Phase 8 & Phase B `v1.60.5+` — Local/Multi-Auth Login UI, stateful CSPRNG `SessionStore` for in-memory & Redis, dynamic `Secure` `HttpOnly; SameSite=Lax` cookies, dual IP+account rate limiting, `CrossOriginProtection` CSRF safety, `/api/settings` `authProviders` discovery, and optional `provider` binding hint alongside HTTP Basic Auth).  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -45,7 +45,7 @@ sequenceDiagram
 
     User->>App: Opens OTS Web App
     App->>API: GET /api/settings
-    API-->>App: { "authRequired": true, "authProvider": "local" }
+    API-->>App: { "authRequired": true, "authProvider": "local", "authProviders": ["local"] }
     
     App->>API: GET /api/auth/me
     API-->>App: 401 Unauthorized (No active session)
@@ -71,7 +71,7 @@ sequenceDiagram
 ## 3. Backend REST API Endpoint Specification
 
 ### Endpoint 1: Query Auth Status (`GET /api/settings`)
-Exposes customization settings alongside non-breaking additive IAM status metadata (`authRequired`, `authProvider`) while preserving all `customization.Customize` keys verbatim:
+Exposes customization settings alongside non-breaking additive IAM status metadata (`authRequired`, `authProvider`, `authProviders`) while preserving all `customization.Customize` keys verbatim:
 
 * **Request**: `GET /api/settings`
 * **Response `200 OK`**:
@@ -83,9 +83,11 @@ Exposes customization settings alongside non-breaking additive IAM status metada
   "maxAttachmentSizeTotal": 0,
   "maxSecretSize": 119304647,
   "authRequired": true,
-  "authProvider": "local"
+  "authProvider": "local",
+  "authProviders": ["local"]
 }
 ```
+*(In concurrent multi-auth mode, `authProvider` reports `"multi"` and `authProviders` lists all enabled connectors, e.g. `["local", "oidc", "forwardauth"]`.)*
 
 ---
 
@@ -98,9 +100,11 @@ Authenticates local username and password against `users.yaml` (Argon2id).
 ```json
 {
   "username": "bob",
-  "password": "UserSecurePassword123!"
+  "password": "UserSecurePassword123!",
+  "provider": "local"
 }
 ```
+*(Optional `provider` hint, when supplied, must match the user's enrolled `provider` binding in `users.yaml`.)*
 * **Response `200 OK`**:
 ```json
 {
@@ -175,13 +179,14 @@ Terminates active user session and clears authentication cookies.
 
 2. **`src/components/navbar.vue` Integration**:
    - Displays user identity status on the top right navigation bar.
-   - Unauthenticated: Displays **"Sign In"** button.
-   - Authenticated: Displays user badge (`bob`) with up to 2 role pills (`DevOps`) and a **"Sign Out"** button (local connector only).
+   - Unauthenticated: Renders **Sign In** (`#otsLoginBtn` when `"local"`/`"ldap"` active) and **Sign In SSO** (`#otsOIDCLoginBtn` when `"oidc"` active) concurrently if multiple providers are enabled via `hasAuthProvider(...)`.
+   - Authenticated: Displays user badge (`bob`) with up to 2 role pills (`DevOps`) and a **"Sign Out"** button (`#otsLogoutBtn`, automatically hidden when the active session's `provider === "forwardauth"`).
 
 3. **`src/components/create.vue` Guard**:
    - Waits for `authState.checked` + `/api/isWritable` before rendering the form (avoiding lock/form flicker on initial load).
-   - If `authRequired: true` and `authProvider === "local"` while unauthenticated, displays an inline lock card (`#otsAuthLockCard`) with a direct button to trigger the Login Modal (or `#otsAuthForbiddenCard` on `403` RBAC denial).
-   - If a `POST /api/create/raw` request encounters `401 Unauthorized` (local auth) or `403 Forbidden`, wipes/locks cleanly and opens `login-modal.vue` (or displays the insufficient-permissions card on `403`).
+   - Evaluates `hasAuthProvider('local' | 'oidc' | 'forwardauth')` independently so `#otsAuthLockCard` (Local Login Modal trigger) and `#otsAuthOIDCCard` (SSO redirect) render side-by-side in concurrent multi-auth mode (`#otsAuthForwardCard` appears only in proxy-only ForwardAuth 401 state), plus `#otsAuthForbiddenCard` on `403` RBAC denial.
+   - All `ots_session` cookies (`local` and `oidc`) are re-checked live against `users.yaml` (`ResolveActiveIdentity` + provider match) on `/api/auth/me` and protected routes, revoking immediately when a user is disabled, deleted, or rebound to another provider.
+   - If a `POST /api/create/raw` request encounters `401 Unauthorized` or `403 Forbidden`, wipes/locks cleanly and opens `login-modal.vue` (or emits SSO expiry / renders `#otsAuthForbiddenCard` on `403`).
 
 ---
 

@@ -441,6 +441,10 @@ func (a *APIServer) parseAdminUserUpsert(res http.ResponseWriter, r *http.Reques
 
 	var newHash string
 	if req.Password != "" {
+		if req.Provider != "local" {
+			a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "password is only permitted for local provider accounts"})
+			return req, "", false
+		}
 		if strings.TrimSpace(req.Password) == "" {
 			a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "password must not be whitespace-only"})
 			return req, "", false

@@ -116,11 +116,12 @@ type apiRequest struct {
 
 type settingsResponse struct {
 	customization.Customize
-	AuthRequired             bool   `json:"authRequired"`
-	AuthProvider             string `json:"authProvider,omitempty"`
-	SMTPNotificationsEnabled bool   `json:"smtpNotificationsEnabled,omitempty"`
-	SMTPAllowUnauthenticated bool   `json:"smtpAllowUnauthenticated,omitempty"`
-	ReceiptsEnabled          bool   `json:"receiptsEnabled,omitempty"`
+	AuthRequired             bool     `json:"authRequired"`
+	AuthProvider             string   `json:"authProvider,omitempty"`
+	AuthProviders            []string `json:"authProviders,omitempty"`
+	SMTPNotificationsEnabled bool     `json:"smtpNotificationsEnabled,omitempty"`
+	SMTPAllowUnauthenticated bool     `json:"smtpAllowUnauthenticated,omitempty"`
+	ReceiptsEnabled          bool     `json:"receiptsEnabled,omitempty"`
 }
 
 // errStorageLimitReached is returned internally when instance storage quota is exceeded.
@@ -894,6 +895,7 @@ func (a *APIServer) handleSettings(w http.ResponseWriter, _ *http.Request) {
 	if authEnabled {
 		resp.AuthRequired = true
 		resp.AuthProvider = a.authMW.ActiveConnector()
+		resp.AuthProviders = a.authMW.ActiveConnectors()
 	}
 	a.jsonResponse(w, http.StatusOK, resp)
 }

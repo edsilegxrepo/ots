@@ -16,7 +16,10 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/client"
 )
 
-const generatedUserPassLength = 32
+const (
+	generatedUserPassLength = 32
+	asciiDEL                = 0x7f
+)
 
 var (
 	userCmd = &cobra.Command{
@@ -68,7 +71,7 @@ func init() {
 	userAddCmd.Flags().String("username", "", "Username for the new account (required)")
 	userAddCmd.Flags().String("email", "", "Email address for the user")
 	userAddCmd.Flags().String("groups", "", "Comma-separated list of RBAC groups (e.g. 'DevOps,OTS-Creators')")
-	userAddCmd.Flags().String("provider", "local", "Authentication provider ('local' or 'forwardauth')")
+	userAddCmd.Flags().String("provider", "local", "Authentication provider ('local', 'oidc', or 'forwardauth')")
 	userAddCmd.Flags().String("users-file", "/etc/ots/users.yaml", "Path to users.yaml file")
 	userAddCmd.Flags().Bool("password-stdin", false, "Read explicit password from STDIN")
 	userAddCmd.Flags().Bool("create-ots-link", false, "Generate single-use OTS secret link containing onboarding credentials")
@@ -97,29 +100,20 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 	username, _ := cmd.Flags().GetString("username")
 	email, _ := cmd.Flags().GetString("email")
 	groupsStr, _ := cmd.Flags().GetString("groups")
-	provider, _ := cmd.Flags().GetString("provider")
+	providerRaw, _ := cmd.Flags().GetString("provider")
 	usersFile, _ := cmd.Flags().GetString("users-file")
 	passwordStdin, _ := cmd.Flags().GetBool("password-stdin")
 	createOTSLink, _ := cmd.Flags().GetBool("create-ots-link")
 	otsURL, _ := cmd.Flags().GetString("ots-url")
 
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if provider == "" {
-		provider = "local"
+	provider, err := validateUserAddProvider(username, providerRaw)
+	if err != nil {
+		return err
 	}
-	if provider != "local" && provider != "forwardauth" {
-		return fmt.Errorf("invalid provider %q: must be 'local' or 'forwardauth'", provider)
+	if passwordStdin && provider != "local" {
+		return fmt.Errorf("--password-stdin is only permitted when --provider is 'local' (got %q)", provider)
 	}
-
-	var groups []string
-	if groupsStr != "" {
-		for g := range strings.SplitSeq(groupsStr, ",") {
-			clean := strings.TrimSpace(g)
-			if clean != "" {
-				groups = append(groups, clean)
-			}
-		}
-	}
+	groups := parseUserGroups(groupsStr)
 
 	var passwordReader io.Reader
 	if passwordStdin {
@@ -163,6 +157,47 @@ func runUserAdd(cmd *cobra.Command, _ []string) error {
 	}
 
 	return nil
+}
+
+func validateUserAddProvider(username, provider string) (string, error) {
+	if !isValidCLIUsername(username) {
+		return "", fmt.Errorf("invalid username %q: must be non-empty and must not contain colons, whitespace, or control characters", username)
+	}
+	normalized := strings.ToLower(strings.TrimSpace(provider))
+	if normalized == "" {
+		normalized = "local"
+	}
+	switch normalized {
+	case "local", "forwardauth", "oidc":
+	default:
+		return "", fmt.Errorf("invalid provider %q: must be 'local', 'oidc', or 'forwardauth'", normalized)
+	}
+	return normalized, nil
+}
+
+func parseUserGroups(groupsStr string) []string {
+	var groups []string
+	if groupsStr == "" {
+		return nil
+	}
+	for g := range strings.SplitSeq(groupsStr, ",") {
+		if clean := strings.TrimSpace(g); clean != "" {
+			groups = append(groups, clean)
+		}
+	}
+	return groups
+}
+
+func isValidCLIUsername(username string) bool {
+	if username == "" {
+		return false
+	}
+	for _, r := range username {
+		if r == ':' || r <= ' ' || r == asciiDEL {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveUserCredentials(provider string, passwordReader io.Reader) (password, hash string, err error) {

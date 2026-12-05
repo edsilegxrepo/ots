@@ -159,14 +159,14 @@ Emitted on `POST /api/burn/{id}` (`secret_burned`) and on missing/error lookups 
 ```
 
 ### Event 4: Authentication & Authorization (`auth_success`, `auth_failure`, `authz_denied`)
-Emitted by `pkg/auth.AuthMiddleware` on protected endpoints: `auth_success` (`200`), `auth_failure` (`401`), and `authz_denied` (`403` RBAC group mismatch):
+Emitted by `pkg/auth.AuthMiddleware` on protected endpoints: `auth_success` (`200`), `auth_failure` (`401`), and `authz_denied` (`403` RBAC group mismatch). Under both single-connector and concurrent `multi` authentication (`local`, `oidc`, `forwardauth`), `actor.auth_provider` records the specific resolved connector (or `"anonymous"` for unauthenticated public endpoints) for every audit event:
 
 ```json
 {"timestamp":"2026-08-11T21:48:00.012Z","event_id":"evt_7e8f9a0b","event_type":"auth_failure","actor":{"ip":"203.0.113.88","user":"unknown","groups":[],"auth_provider":"local","user_agent":"curl/7.68.0"},"resource":{},"access":{"type":"auth_check","http_method":"POST","path":"/api/create","status_code":401,"duration_ms":1.4}}
 ```
 
 ### Event 5: Dual-Channel Notification & Admin Actions (`notification_sent`, `admin_action`)
-Emitted when an authenticated caller dispatches a key-free Dual-Channel email (`POST /api/notify/email`) or Read Receipt alert (`EventNotificationSent`), or when an administrator executes privileged operations under `/api/admin/{users,purge}` (`EventAdminAction`). All audit events also drive non-blocking HMAC-SHA256 webhook dispatchers (`pkg/notify`).
+Emitted when an authenticated caller dispatches a key-free Dual-Channel email (`POST /api/notify/email`) or Read Receipt alert (`EventNotificationSent`), or when an administrator executes privileged operations under `/api/admin/{smtp/test,users,purge}` (`EventAdminAction`). All audit events also drive non-blocking HMAC-SHA256 webhook dispatchers (`pkg/notify`).
 
 ---
 

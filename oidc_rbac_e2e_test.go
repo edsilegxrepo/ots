@@ -38,6 +38,7 @@ type (
 		lastChallenge string
 		lastNonce     string
 		nextGroups    []string
+		nextUser      string
 	}
 
 	phase9ASyncWriter struct {
@@ -143,11 +144,19 @@ func (m *e2eMockOIDC) setAuthState(challenge, nonce string) {
 func (m *e2eMockOIDC) signJWT(nonce, aud string) string {
 	m.mu.Lock()
 	groups := append([]string(nil), m.nextGroups...)
+	user := m.nextUser
 	m.mu.Unlock()
-	return m.signJWTWithGroups(nonce, aud, groups)
+	return m.signJWTWithGroupsAndUser(nonce, aud, groups, user)
 }
 
 func (m *e2eMockOIDC) signJWTWithGroups(nonce, aud string, groups []string) string {
+	return m.signJWTWithGroupsAndUser(nonce, aud, groups, "")
+}
+
+func (m *e2eMockOIDC) signJWTWithGroupsAndUser(nonce, aud string, groups []string, user string) string {
+	if user == "" {
+		user = "oidc-alice"
+	}
 	hdr, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "e2e-k1"})
 	if err != nil {
 		panic(err)
@@ -165,12 +174,12 @@ func (m *e2eMockOIDC) signJWTWithGroups(nonce, aud string, groups []string) stri
 	}
 	payload, err := json.Marshal(e2eClaims{
 		Iss:               m.server.URL,
-		Sub:               "oidc-alice",
+		Sub:               user,
 		Aud:               aud,
 		Exp:               time.Now().Add(time.Hour).Unix(),
 		Iat:               time.Now().Unix(),
-		PreferredUsername: "oidc-alice",
-		Email:             "oidc-alice@example.com",
+		PreferredUsername: user,
+		Email:             user + "@example.com",
 		Groups:            groups,
 		Nonce:             nonce,
 	})
@@ -312,8 +321,13 @@ func setupPhase9AOIDCServer(t *testing.T, idp *e2eMockOIDC) *httptest.Server {
 			},
 		},
 	}
-	authMW, err := auth.NewAuthMiddlewareWithLogger(cfg, nil, nil)
+	localAuth, err := auth.NewLocalAuthenticator("")
 	require.NoError(t, err)
+	require.NoError(t, localAuth.AddUser(auth.UserRecord{Username: "oidc-alice", Provider: "oidc"}))
+
+	authMW, err := auth.NewAuthMiddlewareWithLogger(cfg, localAuth, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = authMW.Close() })
 	api.SetAuthMiddleware(authMW)
 
 	mux := http.NewServeMux()
@@ -586,7 +600,9 @@ func completeE2EOIDCPKCE(t *testing.T, idp *e2eMockOIDC, srvURL string) *http.Co
 func TestPhase9AOIDCSetupHTTPHandlerFullIntegration(t *testing.T) {
 	idp := startE2EMockOIDC(t)
 	iamPath := filepath.Join(t.TempDir(), "iam.yaml")
-	yamlContent := fmt.Sprintf("iam:\n  enabled: true\n  connector: \"\"\n  protectedEndpoints:\n    - \"/api/create\"\n    - \"/api/create/raw\"\n  policy:\n    defaultPolicy: \"deny\"\n    allowedGroups:\n      - \"OTS-Creators\"\n  connectors:\n    oidc:\n      enabled: true\n      issuer: %q\n      clientId: \"ots-e2e\"\n", idp.server.URL)
+	usersPath := filepath.Join(t.TempDir(), "users.yaml")
+	require.NoError(t, os.WriteFile(usersPath, []byte("users:\n  - username: oidc-alice\n    provider: oidc\n"), 0o600))
+	yamlContent := fmt.Sprintf("iam:\n  enabled: true\n  connector: \"\"\n  usersFilePath: %q\n  protectedEndpoints:\n    - \"/api/create\"\n    - \"/api/create/raw\"\n  policy:\n    defaultPolicy: \"deny\"\n    allowedGroups:\n      - \"OTS-Creators\"\n  connectors:\n    oidc:\n      enabled: true\n      issuer: %q\n      clientId: \"ots-e2e\"\n", usersPath, idp.server.URL)
 	require.NoError(t, os.WriteFile(iamPath, []byte(yamlContent), 0o600))
 
 	prevCfg, prevCust := cfg, cust

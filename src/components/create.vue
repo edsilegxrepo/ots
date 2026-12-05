@@ -32,66 +32,69 @@
     </div>
   </div>
 
-  <!-- Authentication required lock overlay -->
+  <!-- Multi-auth / Authentication required lock overlays -->
   <div
-    v-else-if="requiresLocalLogin"
-    id="otsAuthLockCard"
-    class="card border-primary-subtle shadow-sm mb-3"
+    v-else-if="requiresLocalLogin || requiresOIDCLogin || requiresForwardAuth"
+    class="mb-3"
   >
-    <div class="card-header bg-primary-subtle text-primary-emphasis fw-semibold d-flex align-items-center">
-      <i class="fas fa-lock me-2" /> Authentication Required
+    <div
+      v-if="requiresLocalLogin"
+      id="otsAuthLockCard"
+      class="card border-primary-subtle shadow-sm mb-3"
+    >
+      <div class="card-header bg-primary-subtle text-primary-emphasis fw-semibold d-flex align-items-center">
+        <i class="fas fa-lock me-2" /> Authentication Required
+      </div>
+      <div class="card-body py-4 text-center">
+        <p class="mb-3 text-secondary">
+          Sign in with your OTS account credentials to encrypt and create one-time secrets. Zero-knowledge client-side encryption stays intact.
+        </p>
+        <button
+          id="otsLockSignInBtn"
+          type="button"
+          class="btn btn-primary"
+          @click="openLoginModal"
+        >
+          <i class="fas fa-right-to-bracket me-1" /> Sign In
+        </button>
+      </div>
     </div>
-    <div class="card-body py-4 text-center">
-      <p class="mb-3 text-secondary">
-        Sign in with your local OTS account to encrypt and create one-time secrets. Zero-knowledge client-side encryption stays intact.
-      </p>
-      <button
-        id="otsLockSignInBtn"
-        type="button"
-        class="btn btn-primary"
-        @click="openLoginModal"
-      >
-        <i class="fas fa-right-to-bracket me-1" /> Sign In
-      </button>
-    </div>
-  </div>
 
-  <!-- OIDC Single Sign-On lock overlay -->
-  <div
-    v-else-if="requiresOIDCLogin"
-    id="otsAuthOIDCCard"
-    class="card border-primary-subtle shadow-sm mb-3"
-  >
-    <div class="card-header bg-primary-subtle text-primary-emphasis fw-semibold d-flex align-items-center">
-      <i class="fas fa-id-card me-2" /> Single Sign-On Required
+    <div
+      v-if="requiresOIDCLogin"
+      id="otsAuthOIDCCard"
+      class="card border-primary-subtle shadow-sm mb-3"
+    >
+      <div class="card-header bg-primary-subtle text-primary-emphasis fw-semibold d-flex align-items-center">
+        <i class="fas fa-id-card me-2" /> Single Sign-On Required
+      </div>
+      <div class="card-body py-4 text-center">
+        <p class="mb-3 text-secondary">
+          Sign in with your organization Identity Provider (OIDC) to encrypt and create one-time secrets. Zero-knowledge client-side encryption stays intact.
+        </p>
+        <a
+          id="otsOIDCSignInBtn"
+          class="btn btn-primary"
+          href="/api/auth/oidc/login"
+        >
+          <i class="fas fa-right-to-bracket me-1" /> Sign In with SSO
+        </a>
+      </div>
     </div>
-    <div class="card-body py-4 text-center">
-      <p class="mb-3 text-secondary">
-        Sign in with your organization Identity Provider (OIDC) to encrypt and create one-time secrets. Zero-knowledge client-side encryption stays intact.
-      </p>
-      <a
-        id="otsOIDCSignInBtn"
-        class="btn btn-primary"
-        href="/api/auth/oidc/login"
-      >
-        <i class="fas fa-right-to-bracket me-1" /> Sign In with SSO
-      </a>
-    </div>
-  </div>
 
-  <!-- ForwardAuth / SSO Unauthenticated notice -->
-  <div
-    v-else-if="requiresForwardAuth"
-    id="otsAuthForwardCard"
-    class="card border-warning-subtle mb-3"
-  >
-    <div class="card-header bg-warning-subtle text-warning-emphasis fw-semibold d-flex align-items-center">
-      <i class="fas fa-id-badge me-2" /> Single Sign-On Required
-    </div>
-    <div class="card-body">
-      <p class="mb-0 text-secondary">
-        Your identity proxy session could not be verified. Please refresh the page to re-authenticate through your SSO portal.
-      </p>
+    <div
+      v-if="requiresForwardAuth && !requiresLocalLogin && !requiresOIDCLogin"
+      id="otsAuthForwardCard"
+      class="card border-warning-subtle mb-3"
+    >
+      <div class="card-header bg-warning-subtle text-warning-emphasis fw-semibold d-flex align-items-center">
+        <i class="fas fa-id-badge me-2" /> Single Sign-On Required
+      </div>
+      <div class="card-body">
+        <p class="mb-0 text-secondary">
+          Your identity proxy session could not be verified. Please refresh the page to re-authenticate through your SSO portal.
+        </p>
+      </div>
     </div>
   </div>
 
@@ -568,7 +571,7 @@
 </template>
 
 <script lang="ts">
-import { authState, initAuthSession, openLoginModal } from '../auth'
+import { authState, hasAuthProvider, initAuthSession, openLoginModal } from '../auth'
 import { bytesToHuman, generatePassphrase } from '../helpers'
 import appCrypto from '../crypto.ts'
 import { defineComponent } from 'vue'
@@ -760,18 +763,23 @@ export default defineComponent({
     },
 
     requiresForwardAuth(): boolean {
-      return Boolean(this.writeDeniedStatus === 401 && this.authState.authRequired && this.authState.authProvider !== 'local' && this.authState.authProvider !== 'oidc')
+      return Boolean(this.writeDeniedStatus === 401
+        && this.authState.authRequired
+        && !hasAuthProvider('local')
+        && !hasAuthProvider('oidc')
+        && !hasAuthProvider('ldap'))
     },
 
     requiresLocalLogin(): boolean {
-      if (this.writeDeniedStatus === 401 && (!this.authState.authRequired || this.authState.authProvider === 'local')) {
+      const hasPasswordProvider = hasAuthProvider('local') || hasAuthProvider('ldap')
+      if (this.writeDeniedStatus === 401 && (!this.authState.authRequired || hasPasswordProvider)) {
         return !this.authState.authenticated
       }
-      return Boolean(this.authState.authRequired && this.authState.authProvider === 'local' && !this.authState.authenticated)
+      return Boolean(this.authState.authRequired && hasPasswordProvider && !this.authState.authenticated)
     },
 
     requiresOIDCLogin(): boolean {
-      return Boolean(this.authState.authRequired && this.authState.authProvider === 'oidc' && !this.authState.authenticated)
+      return Boolean(this.authState.authRequired && hasAuthProvider('oidc') && !this.authState.authenticated)
     },
 
     sanitizedCustomBannerHTML(): string {
@@ -959,14 +967,17 @@ export default defineComponent({
             method: 'POST',
           }).then(resp => {
             if (resp.status === 401) {
+              const expiredProvider = authState.user?.provider
               this.canWrite = false
               this.writeDeniedStatus = 401
               authState.authenticated = false
               authState.isAdmin = false
               authState.user = null
-              if (!this.authState.authRequired || this.authState.authProvider === 'local') {
+              if (expiredProvider === 'oidc') {
+                this.$emit('error', 'Your SSO session expired. Please sign in again via SSO.')
+              } else if (!this.authState.authRequired || hasAuthProvider('local') || hasAuthProvider('ldap')) {
                 openLoginModal()
-              } else if (this.authState.authProvider === 'oidc') {
+              } else if (hasAuthProvider('oidc')) {
                 this.$emit('error', 'Your SSO session expired. Please sign in again via SSO.')
               } else {
                 this.$emit('error', 'Your single sign-on session expired. Please refresh and sign in again.')

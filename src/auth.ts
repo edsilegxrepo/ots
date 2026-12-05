@@ -11,6 +11,7 @@ export interface AuthUser {
 
 export const authState = reactive({
   authProvider: '',
+  authProviders: [] as string[],
   authRequired: false,
   authenticated: false,
   canSendEmail: true,
@@ -22,6 +23,13 @@ export const authState = reactive({
   smtpNotificationsEnabled: false,
   user: null as AuthUser | null,
 })
+
+export function hasAuthProvider(provider: string): boolean {
+  if (!provider) {
+    return false
+  }
+  return authState.authProviders.includes(provider) || authState.authProvider === provider
+}
 
 export function closeLoginModal(): void {
   authState.showLoginModal = false
@@ -54,7 +62,15 @@ async function runInitAuthSession(): Promise<void> {
       const settings = await resp
         .json()
         .catch(() => ({}))
+      const parsedProviders = Array.isArray(settings.authProviders)
+        ? settings.authProviders.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0)
+        : []
       authState.authProvider = settings.authProvider || ''
+      authState.authProviders = parsedProviders.length > 0
+        ? parsedProviders
+        : authState.authProvider && authState.authProvider !== 'multi'
+          ? [authState.authProvider]
+          : []
       authState.authRequired = Boolean(settings.authRequired)
       authState.receiptsEnabled = Boolean(settings.receiptsEnabled)
       authState.smtpAllowUnauthenticated = Boolean(settings.smtpAllowUnauthenticated)
@@ -156,7 +172,7 @@ export async function refreshAuthMe(): Promise<boolean> {
         email: data.email || '',
         groups: Array.isArray(data.groups) ? data.groups : [],
         isAdmin: Boolean(data.isAdmin),
-        provider: data.provider || authState.authProvider || 'local',
+        provider: data.provider || (authState.authProvider && authState.authProvider !== 'multi' ? authState.authProvider : authState.authProviders[0]) || 'local',
         username: data.username,
       }
       return true
@@ -174,6 +190,7 @@ export async function refreshAuthMe(): Promise<boolean> {
 export function resetAuthState(): void {
   pendingInit = null
   authState.authProvider = ''
+  authState.authProviders = []
   authState.authRequired = false
   authState.authenticated = false
   authState.canSendEmail = true

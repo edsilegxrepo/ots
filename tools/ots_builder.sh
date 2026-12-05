@@ -449,6 +449,10 @@ cleanup_validation() {
     rm -f "${AUTHELIA_IAM_CFG}" 2> /dev/null || true
     AUTHELIA_IAM_CFG=""
   fi
+  if [ -n "${AUTHELIA_USERS_CFG:-}" ] && [ -f "${AUTHELIA_USERS_CFG}" ]; then
+    rm -f "${AUTHELIA_USERS_CFG}" 2> /dev/null || true
+    AUTHELIA_USERS_CFG=""
+  fi
 }
 
 # Launch a detached Redis instance on the given TCP port ($1, default 6379) for validation/daemon mode.
@@ -1222,13 +1226,23 @@ if [ "${BUILD_VALIDATE}" = "true" ]; then
     echo "==> Running Live ForwardAuth Validation with Authelia..."
     start_authelia_server 9091
     AUTHELIA_IAM_CFG="$(mktemp)"
+    AUTHELIA_USERS_CFG="$(mktemp)"
     if command -v cygpath &> /dev/null; then
       AUTHELIA_IAM_CFG="$(cygpath -m "${AUTHELIA_IAM_CFG}")"
+      AUTHELIA_USERS_CFG="$(cygpath -m "${AUTHELIA_USERS_CFG}")"
     fi
+    cat > "${AUTHELIA_USERS_CFG}" << EOF
+users:
+  - username: "alice"
+    provider: "forwardauth"
+    groups:
+      - "OTS-Creators"
+EOF
     cat > "${AUTHELIA_IAM_CFG}" << EOF
 iam:
   enabled: true
   connector: "forwardauth"
+  usersFilePath: "${AUTHELIA_USERS_CFG}"
   protectedEndpoints:
     - "/api/create"
     - "/api/create/raw"
@@ -1308,8 +1322,9 @@ EOF
       fi
       echo "    Live Authelia ForwardAuth Validation PASSED 100%!"
     fi
-    rm -f "${AUTHELIA_IAM_CFG}"
+    rm -f "${AUTHELIA_IAM_CFG}" "${AUTHELIA_USERS_CFG:-}"
     AUTHELIA_IAM_CFG=""
+    AUTHELIA_USERS_CFG=""
     stop_authelia_server
   fi
 

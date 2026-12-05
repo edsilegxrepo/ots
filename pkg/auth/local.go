@@ -59,6 +59,8 @@ type LocalAuthenticator struct {
 var (
 	// ErrInvalidCredentials is returned when username or password authentication fails.
 	ErrInvalidCredentials = errors.New("invalid username or password")
+	// ErrNonLocalUserHash is returned when a non-local users.yaml account stores a local password hash.
+	ErrNonLocalUserHash = errors.New("non-local user account must not carry a local password hash")
 	// ErrUserDisabled is returned when the user account is flagged as disabled.
 	ErrUserDisabled = errors.New("user account is disabled")
 	// ErrUserNotFound is returned when the specified user account does not exist.
@@ -170,12 +172,31 @@ func (la *LocalAuthenticator) LoadUsers() error {
 	return la.loadUsersWithRetryLocked()
 }
 
-// ResolveActiveIdentity reloads users.yaml if modified and returns the current identity if active and local.
+// LookupActiveUser reloads users.yaml if modified and returns the enrolled account record
+// across all configured providers if it exists and is not disabled.
+func (la *LocalAuthenticator) LookupActiveUser(username string) (UserRecord, error) {
+	if strings.TrimSpace(username) == "" {
+		return UserRecord{}, ErrInvalidCredentials
+	}
+	if err := la.reloadIfNeeded(); err != nil {
+		return UserRecord{}, fmt.Errorf("reloading users directory: %w", err)
+	}
+	u, found := la.lookupUserCopy(username)
+	if !found {
+		return UserRecord{}, ErrUserNotFound
+	}
+	if u.Disabled {
+		return UserRecord{}, ErrUserDisabled
+	}
+	return u, nil
+}
+
+// ResolveActiveIdentity reloads users.yaml if modified and returns the current active identity across all providers.
 func (la *LocalAuthenticator) ResolveActiveIdentity(username string) (*UserIdentity, error) {
 	if username == "" {
 		return nil, ErrInvalidCredentials
 	}
-	u, err := la.lookupActiveLocalUser(username)
+	u, err := la.LookupActiveUser(username)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +205,7 @@ func (la *LocalAuthenticator) ResolveActiveIdentity(username string) (*UserIdent
 		Username: u.Username,
 		Email:    u.Email,
 		Groups:   u.Groups,
-		Provider: "local",
+		Provider: NormalizeProvider(u.Provider),
 		AuthTime: time.Now(),
 	}, nil
 }
@@ -257,6 +278,17 @@ func (la *LocalAuthenticator) loadUsersLocked() error {
 		return fmt.Errorf("yaml parse error in users file: %w", err)
 	}
 
+	for i := range dir.Users {
+		provider := NormalizeProvider(dir.Users[i].Provider)
+		if !IsValidProvider(provider) {
+			return fmt.Errorf("invalid provider %q for user %q in users file", dir.Users[i].Provider, dir.Users[i].Username)
+		}
+		if provider != "local" && strings.TrimSpace(dir.Users[i].Hash) != "" {
+			return fmt.Errorf("%w: user %q (%s)", ErrNonLocalUserHash, dir.Users[i].Username, provider)
+		}
+		dir.Users[i].Provider = provider
+	}
+
 	la.directory = dir
 	la.lastModTime = info.ModTime()
 	la.lastSize = info.Size()
@@ -268,18 +300,11 @@ func (la *LocalAuthenticator) loadUsersWithRetryLocked() error {
 }
 
 func (la *LocalAuthenticator) lookupActiveLocalUser(username string) (UserRecord, error) {
-	if err := la.reloadIfNeeded(); err != nil {
-		return UserRecord{}, fmt.Errorf("reloading users directory: %w", err)
+	u, err := la.LookupActiveUser(username)
+	if err != nil {
+		return UserRecord{}, err
 	}
-
-	u, found := la.lookupUserCopy(username)
-	if !found {
-		return UserRecord{}, ErrUserNotFound
-	}
-	if u.Disabled {
-		return UserRecord{}, ErrUserDisabled
-	}
-	if u.Provider != "" && !strings.EqualFold(u.Provider, "local") {
+	if NormalizeProvider(u.Provider) != "local" {
 		return UserRecord{}, ErrInvalidCredentials
 	}
 	return u, nil
@@ -413,6 +438,14 @@ func (la *LocalAuthenticator) withUserFileLock(fn func() error) error {
 	return fn()
 }
 
+// EqualizePasswordTiming performs constant-time dummy Argon2id work when non-local or missing accounts
+// are submitted over password login endpoints so response latency does not leak account existence.
+func EqualizePasswordTiming(password string) {
+	if password != "" {
+		_ = VerifyPassword(password, dummyArgon2idHash)
+	}
+}
+
 // HashPassword generates an OWASP-compliant Argon2id hash string for a plaintext password.
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, argonSaltLen)
@@ -429,6 +462,25 @@ func HashPassword(password string) (string, error) {
 		argon2.Version, argonMemory, argonIterations, argonParallelism, b64Salt, b64Hash)
 
 	return encoded, nil
+}
+
+// IsValidProvider reports whether p is a supported OTS authentication provider name.
+func IsValidProvider(p string) bool {
+	switch NormalizeProvider(p) {
+	case "local", "forwardauth", "oidc", "ldap":
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeProvider trims, lowercases, and defaults empty provider values to "local".
+func NormalizeProvider(p string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(p))
+	if trimmed == "" {
+		return "local"
+	}
+	return trimmed
 }
 
 // UpsertUser inserts or updates a UserRecord inside dir (case-insensitive username match).

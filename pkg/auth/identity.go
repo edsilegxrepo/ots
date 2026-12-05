@@ -9,11 +9,12 @@ import (
 
 // UserIdentity represents a normalized authenticated caller in the OTS engine.
 type UserIdentity struct {
-	Username string    `json:"username"`
-	Email    string    `json:"email,omitempty"`
-	Groups   []string  `json:"groups"`
-	Provider string    `json:"provider"` // "forwardauth", "local", "oidc"
-	AuthTime time.Time `json:"authTime"`
+	Username            string    `json:"username"`
+	Email               string    `json:"email,omitempty"`
+	Groups              []string  `json:"groups"`
+	GroupsFromDirectory bool      `json:"groupsFromDirectory,omitempty"`
+	Provider            string    `json:"provider"` // "forwardauth", "local", "oidc"
+	AuthTime            time.Time `json:"authTime"`
 }
 
 // UserRecord represents an account stored in /etc/ots/users.yaml.

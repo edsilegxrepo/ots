@@ -10,6 +10,12 @@ OTS supports encrypting local server credentials and HMAC signing keys at rest w
 - **Strict Enforcement:** Enable `--require-encrypted-secrets` (`SECRETPROTECTOR_STRICT=true` or `iam.requireEncryptedSecrets: true`) to fail closed on any non-empty plaintext secret at startup (including inline plaintext passwords inside `REDIS_URL`). `v1:gcm:` ciphertexts embedded directly inside `REDIS_URL` strings are unconditionally rejected.
 - **Memory & Log Hygiene:** Decrypted credentials are never written back to process environment variables, `--help` defaults, or logs, and temporary key/plaintext buffers are scrubbed with `ZeroBuffer`.
 
+## Mandatory User Pre-Enrollment & Multi-Auth Isolation
+
+- **Fail-Closed Directory Requirement:** When IAM is enabled (`iam.enabled: true`), `iam.usersFilePath` must point to a valid `users.yaml` directory (startup fails with `ExitAuthError = 5` otherwise). Unregistered users fail closed across all connectors (`local`, `oidc`, `forwardauth`), eliminating unvetted auto-provisioning from trusted proxies or IdP logins.
+- **1-to-1 Provider Binding & Empty Non-Local Hashes:** Each enrolled account is bound to a single `provider` (`local`, `oidc`, `forwardauth`, or `ldap`). Accounts configured with `local` cannot log in through `oidc` or `forwardauth`, and non-`local` records are prohibited from storing password hashes (`ErrNonLocalUserHash` on YAML load and `400 Bad Request` via `POST /api/admin/users`).
+- **Immediate Session Revocation:** Interactive `ots_session` cookies are re-verified against live `users.yaml` state on every protected check and `/api/auth/me`, immediately invalidating active sessions when an account is disabled, deleted, or reassigned to a different `provider`.
+
 ## Supported Versions
 
 We recommend always using the latest commit from the `main` branch, as we currently do not have a formal versioning scheme with designated security support.

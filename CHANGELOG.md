@@ -3,6 +3,18 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.6] - 2026-12-01
+
+### Added
+- **Mandatory User Pre-Enrollment & Concurrent Multi-Auth (`pkg/auth/`, `api_admin.go`, `api.go`, `main.go`, `cmd/ots-cli/`, `src/`):**
+  - Enforced mandatory `users.yaml` pre-enrollment across all IAM connectors (`local`, `oidc`, `forwardauth`), failing closed on startup when `iam.enabled: true` lacks `iam.usersFilePath` or a non-nil `LocalAuthenticator` directory, rejecting unregistered external users unconditionally, and preserving attempted OIDC usernames on `EventAuthFailure` audit records.
+  - Enforced strict 1-to-1 per-user `provider` binding, optional `loginRequest.provider` validation, `MaxPasswordBytes` fast rejection on oversized Basic Auth passwords, and empty `hash` invariant for non-`local` accounts (`ErrNonLocalUserHash` on `users.yaml` reload, `400 Bad Request` on `POST /api/admin/users` non-local passwords, `--provider oidc`, username validation, and non-`local` `--password-stdin` guard in `ots-cli user add`).
+  - Enabled concurrent multi-connector dispatch (`connector: "multi"` or `""` activating enabled `local`, `oidc`, and `forwardauth` connectors together), deterministic credential priority (`Bearer` → `ots_session` → trusted-proxy `ForwardAuth` → `Basic`, allowing direct Basic/Bearer callers without `ErrUntrustedProxy`), separate `loginLimiter` / `oidcStartLimiter` lifecycle cleanup in `Close()`, and unified cross-provider `ots_session` validation with live revocation on user disable, delete, provider change, or OIDC fallback directory group changes.
+  - Exposed `authProviders` in `/api/settings` alongside `authProvider`, updated `src/auth.ts` (`hasAuthProvider`), `src/components/create.vue`, and `src/components/navbar.vue` to render concurrent Local/OIDC overlays, handle OIDC `401` expiry in multi-auth mode, and hide `#otsLogoutBtn` for ForwardAuth sessions.
+  - Added Phase B unit, CLI, server, Go E2E (`multi_auth_e2e_test.go`), Vitest (`tests/ui/unit/multi-auth.test.ts`), and Playwright Chromium coverage and updated OpenAPI/docs ([docs/openapi.yaml](docs/openapi.yaml), [docs/AUTH.md](docs/AUTH.md), [docs/LOGIN_FORM_LOCALAUTH.md](docs/LOGIN_FORM_LOCALAUTH.md), [docs/UI.md](docs/UI.md), [docs/AUDIT.md](docs/AUDIT.md), [README.md](README.md), [SECURITY.md](SECURITY.md), [docs/TODO.md](docs/TODO.md)).
+
+---
+
 ## [v1.60.5] - 2026-12-01
 
 ### Added

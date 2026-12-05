@@ -31,7 +31,7 @@ This document provides complete operational, deployment, security assessment, us
 - **Background Expiration Pruning:** Unread secrets expire automatically according to configured TTL timers (default: 24 hours) via active background ticker routines.
 
 ### Authentication Configuration & RBAC
-- **Frictionless Client Submission:** Secret creation (`POST /api/create`) and secret retrieval (`GET /api/get/{id}`) operate unauthenticated to allow seamless secret sharing.
+- **Public Default & Optional Enterprise IAM:** By default, secret creation (`POST /api/create`) and secret retrieval (`GET /api/get/{id}`) operate unauthenticated for seamless sharing. With `--iam-config` (`iam.enabled: true`), creation/burn/admin routes require pre-enrolled accounts in `users.yaml` across `local`, `oidc`, `forwardauth`, or concurrent `multi` authentication while keeping public secret retrieval (`GET /api/get/{id}`) anonymous.
 - **Metrics Endpoint RBAC (`metricsAllowedSubnets`):** Access to Prometheus telemetry (`GET /metrics`) is restricted using CIDR IP subnet whitelist filtering (`metricsAllowedSubnets: ["10.0.0.0/8", "127.0.0.1/32"]`).
 - **Unprivileged Runtime Context:** The server binary runs in an unprivileged user execution context. It does not require root privileges or raw socket access.
 
@@ -190,9 +190,15 @@ ots-cli genpass --length 32
 
 ### 5.4 User Directory Provisioning (`ots-cli user`)
 
+All enabled IAM connectors (`local`, `oidc`, `forwardauth`) require pre-enrolling accounts in `users.yaml` (`iam.usersFilePath`) with a strict 1-to-1 `provider` binding and empty password hashes on non-`local` accounts.
+
 ```bash
-# Provision user with auto-generated password & Argon2id hash
-ots-cli user add --username alice --groups DevOps,SecOps --users-file /etc/ots/users.yaml
+# Provision local user with auto-generated password & Argon2id hash
+ots-cli user add --username alice --provider local --groups DevOps,SecOps --users-file /etc/ots/users.yaml
+
+# Provision passwordless OIDC or ForwardAuth user
+ots-cli user add --username carol --provider oidc --groups OTS-Creators --users-file /etc/ots/users.yaml
+ots-cli user add --username dave --provider forwardauth --groups OTS-Creators --users-file /etc/ots/users.yaml
 
 # List user records and active status
 ots-cli user list --users-file /etc/ots/users.yaml

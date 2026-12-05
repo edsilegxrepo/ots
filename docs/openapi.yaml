@@ -297,7 +297,7 @@ paths:
                 $ref: '#/components/schemas/Error'
   /auth/login:
     post:
-      summary: Authenticate a local user and establish an opaque session cookie
+      summary: Authenticate a user with password credentials and establish an opaque session cookie
       operationId: authLogin
       requestBody:
         required: true
@@ -314,6 +314,10 @@ paths:
                 password:
                   type: string
                   format: password
+                provider:
+                  type: string
+                  enum: [local]
+                  description: Optional expected authentication provider hint validated against the user's pre-enrolled binding.
       responses:
         '200':
           description: Authenticated successfully; sets `ots_session` HttpOnly SameSite=Lax cookie.
@@ -330,7 +334,7 @@ paths:
                   user:
                     $ref: '#/components/schemas/AuthUser'
         '400':
-          description: Local authentication is not enabled.
+          description: Password authentication is not enabled or request JSON is malformed.
         '401':
           description: Invalid username or password.
         '429':
@@ -613,7 +617,7 @@ paths:
                   user:
                     $ref: '#/components/schemas/AdminUserRecord'
         '400':
-          description: Validation error (e.g. missing password for new local user, invalid username, or directory unconfigured).
+          description: Validation error (e.g. missing password for new local user, non-empty password supplied for oidc/forwardauth provider, invalid username, or directory unconfigured).
         '401':
           description: Authentication required.
         '403':
@@ -771,9 +775,17 @@ paths:
                     type: boolean
                   authProvider:
                     type: string
-                    enum: [local, forwardauth, oidc]
+                    enum: [local, forwardauth, oidc, multi]
                     example: local
+                  authProviders:
+                    type: array
+                    items:
+                      type: string
+                      enum: [local, forwardauth, oidc]
+                    example: [local, oidc]
                   smtpNotificationsEnabled:
+                    type: boolean
+                  smtpAllowUnauthenticated:
                     type: boolean
                   receiptsEnabled:
                     type: boolean

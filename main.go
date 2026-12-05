@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -759,9 +760,10 @@ func (s *Server) configureAPIAuth(authMW *auth.AuthMiddleware, iamCfg auth.IAMCo
 		s.api.SetAuthMiddleware(authMW)
 		return
 	}
-	if activeConn := authMW.ActiveConnector(); activeConn == "local" || activeConn == "oidc" {
+	active := authMW.ActiveConnectors()
+	if slices.Contains(active, "local") || slices.Contains(active, "oidc") {
 		authMW.WithSessionStore(auth.NewSessionStoreForStorage(s.api.store, auth.DefaultSessionTTL))
-		if activeConn == "oidc" {
+		if slices.Contains(active, "oidc") {
 			authMW.WithOIDCTxStore(auth.NewOIDCTxStoreForStorage(s.api.store))
 		}
 	}
@@ -946,22 +948,22 @@ func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
 	ensureLogger(s.logger).Info("IAM Authentication middleware enabled",
 		"iam_config", s.cfg.IAMConfigFile,
 		"connector", iamCfg.Connector,
+		"active_connectors", authMW.ActiveConnectors(),
 	)
 	return authMW.Handler(next), ExitSuccess, nil
 }
 
-func resolveLocalAuthenticator(iamCfg auth.IAMConfig, logger *slog.Logger) (*auth.LocalAuthenticator, error) {
-	connector := strings.ToLower(strings.TrimSpace(iamCfg.Connector))
-	if connector != "local" && iamCfg.UsersFilePath == "" {
-		return nil, nil //nolint:nilnil // Non-local connectors do not require a users file
+func resolveLocalAuthenticator(iamCfg auth.IAMConfig, _ *slog.Logger) (*auth.LocalAuthenticator, error) {
+	if !iamCfg.Enabled {
+		if strings.TrimSpace(iamCfg.UsersFilePath) == "" {
+			return nil, nil //nolint:nilnil // Disabled IAM does not require a users directory
+		}
+	} else if strings.TrimSpace(iamCfg.UsersFilePath) == "" {
+		return nil, errors.New("IAM authentication requires iam.usersFilePath for mandatory user pre-enrollment")
 	}
 	localAuth, err := auth.NewLocalAuthenticator(iamCfg.UsersFilePath)
 	if err != nil {
-		if connector == "local" {
-			return nil, fmt.Errorf("loading local users file '%s': %w", iamCfg.UsersFilePath, err)
-		}
-		ensureLogger(logger).Warn("failed to load local users file", "path", iamCfg.UsersFilePath, "error", err)
-		return nil, nil //nolint:nilnil // Optional users file warning should not abort non-local connector startup
+		return nil, fmt.Errorf("loading users directory '%s': %w", iamCfg.UsersFilePath, err)
 	}
 	return localAuth, nil
 }

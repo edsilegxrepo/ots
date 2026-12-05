@@ -151,7 +151,7 @@
               </span>
             </span>
             <button
-              v-if="authState.authProvider === 'local' || authState.authProvider === 'oidc'"
+              v-if="authState.user?.provider ? authState.user.provider !== 'forwardauth' : (hasAuthProvider('local') || hasAuthProvider('oidc') || hasAuthProvider('ldap'))"
               id="otsLogoutBtn"
               type="button"
               class="btn btn-outline-danger btn-sm"
@@ -160,24 +160,26 @@
               <i class="fas fa-right-from-bracket me-1" /> Sign Out
             </button>
           </template>
-          <button
-            v-else-if="authState.authProvider === 'local'"
-            id="otsLoginBtn"
-            type="button"
-            class="btn btn-primary btn-sm"
-            @click="handleOpenLogin"
-          >
-            <i class="fas fa-right-to-bracket me-1" /> Sign In
-          </button>
-          <a
-            v-else-if="authState.authProvider === 'oidc'"
-            id="otsOIDCLoginBtn"
-            class="btn btn-primary btn-sm"
-            href="/api/auth/oidc/login"
-            @click="closeNav"
-          >
-            <i class="fas fa-right-to-bracket me-1" /> Sign In
-          </a>
+          <template v-else>
+            <button
+              v-if="hasAuthProvider('local') || hasAuthProvider('ldap')"
+              id="otsLoginBtn"
+              type="button"
+              class="btn btn-primary btn-sm"
+              @click="handleOpenLogin"
+            >
+              <i class="fas fa-right-to-bracket me-1" /> Sign In
+            </button>
+            <a
+              v-if="hasAuthProvider('oidc')"
+              id="otsOIDCLoginBtn"
+              class="btn btn-primary btn-sm"
+              href="/api/auth/oidc/login"
+              @click="closeNav"
+            >
+              <i class="fas fa-right-to-bracket me-1" /> Sign In SSO
+            </a>
+          </template>
         </div>
       </div>
     </div>
@@ -185,7 +187,7 @@
 </template>
 
 <script lang="ts">
-import { authState, logoutSession, openLoginModal } from '../auth'
+import { authState, hasAuthProvider, logoutSession, openLoginModal } from '../auth'
 import { defineComponent } from 'vue'
 
 export default defineComponent({
@@ -244,6 +246,10 @@ export default defineComponent({
     handleOpenLogin(): void {
       this.closeNav()
       openLoginModal()
+    },
+
+    hasAuthProvider(provider: string): boolean {
+      return hasAuthProvider(provider)
     },
   },
 

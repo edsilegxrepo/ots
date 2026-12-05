@@ -2,7 +2,7 @@
 
 **Document Version:** 1.1.0  
 **Target Audience:** Senior Software Architects, Security Engineers, Enterprise Platform Administrators  
-**Status:** Local, ForwardAuth & OIDC Implemented (`v1.50.9+`: two-file `iam.yaml` + `users.yaml`, `ForwardAuth`, `LocalAuthenticator` with `mtime` reload & cross-process file locking in `SaveUsers`/`UpdateUsers`, Argon2id + `ots-cli user hash-password`, interactive `SessionStore` cookies alongside HTTP Basic Auth, `OIDC` PKCE + Bearer JWKS verification, `RBACEvaluator` with `IsFeatureAllowed` / `EvaluateFeature`, dual-tier IP + per-user rate limiting, `ots-cli user add/list/disable/delete`. Deferred to future phase: `LDAP`.)  
+**Status:** Local, ForwardAuth & OIDC Implemented with Mandatory Pre-Enrollment & Concurrent Multi-Auth (`v1.60.5+` / Phase B: fail-closed `users.yaml` pre-enrollment across all connectors, strict 1-to-1 per-user `provider` binding, non-`local` empty `hash` enforcement, concurrent `connector: "multi"` / `""` dispatch, `AuthProviders` discovery in `/api/settings`, independent login & OIDC PKCE rate limiters, cross-provider `ots_session` revocation on disable/delete/rebind, `ots-cli user add --provider local|oidc|forwardauth`. Deferred to Phase C: `LDAP`.)  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -16,8 +16,8 @@ The OTS Authentication Subsystem decouples **Identity Verification (Authenticati
 |                            DECOUPLING PRINCIPLE                                    |
 |                                                                                   |
 |  1. WHO IS CREATING THE SECRET?  ==>  Authentication & Authorization (AUTH.md)   |
-|     Verified via Local UI Session / HTTP Basic (users.yaml) or ForwardAuth Proxy  |
-|     (Authelia, Authentik, OAuth2-Proxy, Pomerium, Okta).                         |
+|     Verified via Local UI Session / Basic (users.yaml), OIDC PKCE / Bearer JWT,   |
+|     or trusted ForwardAuth Proxy (Authelia, Authentik, OAuth2-Proxy, Pomerium).   |
 |                                                                                   |
 |  2. WHAT IS INSIDE THE SECRET?   ==>  Zero-Knowledge Encryption (Client-Side)     |
 |     Encrypted in browser via AES-256-GCM before transport. Key in URL hash (#).   |
@@ -27,7 +27,7 @@ The OTS Authentication Subsystem decouples **Identity Verification (Authenticati
 ### Core Security Guarantees
 1. **Zero-Knowledge Isolation:** Authentication verifies caller identity on protected endpoints (`POST /api/create`, `POST /api/create/raw`). The backend server never receives, parses, or decrypts secret payloads or decryption keys.
 2. **Endpoint-Specific Authorization:** Secret creation endpoints are protected by the Authentication Pipeline. Secret redemption endpoints (`GET /secret`, `GET /api/get/:id`) remain public and anonymous to preserve frictionless one-time secret burning.
-3. **Dual Client Parity:** Native support for both **headless CLI/API clients** (`ots-cli`, `curl`, automated CI scripts) via HTTP Basic or Proxy headers, and **interactive web browsers** via the Vue 3 Login Modal (`ots_session` opaque cookie) or ForwardAuth reverse proxies (Authelia, Authentik, Okta, Pomerium).
+3. **Dual Client Parity:** Native support for both **headless CLI/API clients** (`ots-cli`, `curl`, automated CI scripts) via HTTP Basic, OIDC `Bearer` JWTs, or ForwardAuth Proxy headers, and **interactive web browsers** via the Vue 3 Login Modal (`ots_session` opaque cookie), OIDC PKCE SSO, or ForwardAuth reverse proxies (Authelia, Authentik, Okta, Pomerium).
 
 ---
 
@@ -86,12 +86,14 @@ flowchart TD
 OTS enforces a strict **Two-File Architecture** for Identity & Access Management:
 
 1. **`iam.yaml` (System Policy & Connector Configuration):**
-   * Configures protected endpoints (`/api/create`, `/api/create/raw`, `/api/burn`, `/api/isWritable`), global and per-feature authorization rules (`allowedGroups`, `featurePolicies`), per-user rate limits (`userRateLimit`, `userRateWindowSeconds`), and active identity connector (`connector: "local"|"forwardauth"|"oidc"`; `"ldap"` planned in a future phase).
-   * Defines `usersFilePath: "/etc/ots/users.yaml"`.
+   * Configures protected endpoints (`/api/create`, `/api/create/raw`, `/api/burn`, `/api/isWritable`), global and per-feature authorization rules (`allowedGroups`, `featurePolicies`), per-user rate limits (`userRateLimit`, `userRateWindowSeconds`), and active identity connectors (`connector: "local"|"forwardauth"|"oidc"|"multi"` or omitted `""` activating every `connectors.<x>.enabled: true`; `"ldap"` planned in Phase C).
+   * **Requires** `usersFilePath: "/etc/ots/users.yaml"` whenever `iam.enabled: true` (startup fails closed with `ExitAuthError = 5` if missing or unreadable).
 
-2. **`users.yaml` (User Directory & Role Mappings):**
-   * Stores individual user records (`username`, `provider`, `groups`, and Argon2id `hash` if `provider == "local"`).
-   * Managed dynamically by `ots-cli user` commands or CI/CD provisioning scripts.
+2. **`users.yaml` (Mandatory User Directory & Provider Bindings):**
+   * Enforces **mandatory pre-enrollment across ALL connectors** (`local`, `oidc`, `forwardauth`, plus future `ldap`): every authenticating user must exist in `users.yaml` with `disabled: false` and a matching 1-to-1 `provider`. Unknown users fail closed (`401`).
+   * Non-`local` accounts (`oidc`, `forwardauth`, `ldap`) MUST have an empty `hash: ""`; loading a tampered YAML or calling `POST /api/admin/users` with a non-empty password on a non-`local` user is rejected.
+   * For external connectors (`oidc`, `forwardauth`), runtime email and groups come from verified claims/headers and fall back to `users.yaml` only when external claims/headers omit them.
+   * Managed dynamically by `ots-cli user` commands, `/api/admin/users`, or CI/CD provisioning scripts.
 
 ---
 
@@ -135,7 +137,7 @@ iam:
         maxSizeBytes: 10485760
 
   # Active Authentication Connector Selection
-  # Implemented: "local", "forwardauth", "oidc" ("ldap" planned in a future phase)
+  # Implemented: "local", "forwardauth", "oidc", "multi" (or "" to activate all enabled connectors)
   connector: "local"
 ```
 
@@ -172,13 +174,13 @@ users:
 
 ### Section 3C: Connector Blocks (Inside `iam.yaml`)
 ```yaml
-  # Connector Configurations (Only the active connector is loaded)
+  # Connector Configurations (When connector is "multi" or "", every block with enabled: true runs concurrently)
   connectors:
     # 1. Local Structured Accounts (Argon2id via users.yaml)
     local:
       enabled: true
 
-    # 2. Authelia / ForwardAuth Proxy (Enabled when top-level connector is "forwardauth")
+    # 2. Authelia / ForwardAuth Proxy (Enabled when active connector is "forwardauth", "multi", or "")
     forwardauth:
       enabled: true
       userHeader: "Remote-User"
@@ -189,7 +191,7 @@ users:
         - "127.0.0.1"
         - "10.0.0.0/8"
 
-    # 3. Enterprise OIDC Federation (Enabled when top-level connector is "oidc")
+    # 3. Enterprise OIDC Federation (Enabled when active connector is "oidc", "multi", or "")
     oidc:
       enabled: true
       issuer: "https://idp.example.com/oauth2/default"
@@ -240,7 +242,7 @@ users:
 * **Supported Formats:** Argon2id (`$argon2id$`, OWASP `m=65536, t=3, p=4`, bounded parameters in `VerifyPassword`).
 * **Hot-Reloading:** Checks `users.yaml` `mtime` via `os.Stat` on read and reloads atomically under `sync.RWMutex` without server downtime (`fsnotify` deferred).
 
-### B. Multi-Server LDAP Provider (`pkg/auth/ldap`) *(Planned Roadmap — Phase 9)*
+### B. Multi-Server LDAP Provider (`pkg/auth/ldap`) *(Planned — Phase C)*
 * **Failover Pool:** Concurrently or sequentially attempts connection across listed LDAP servers.
 * **Group Resolution:** Reads `memberOf` DN strings and extracts group Common Names (CNs).
 
@@ -281,7 +283,7 @@ type UserIdentity struct {
 
 ## 7. Administrative CLI Provisioning Tooling (`cmd/ots-cli`)
 
-Administrators manage local `iam.yaml` accounts via the `ots-cli user` command suite.
+Administrators manage enrolled `users.yaml` accounts across `local`, `oidc`, and `forwardauth` providers via the `ots-cli user` command suite.
 
 ### Command Suite Reference
 
@@ -354,9 +356,22 @@ ots-cli user hash-password
 
 # Non-interactive STDIN (automation / pipelines)
 printf '%s\n' "$OTS_PASSWORD" | ots-cli user hash-password --password-stdin
+
+# Non-local federated enrollment (no password or hash permitted)
+ots-cli user add \
+  --username carol \
+  --provider forwardauth \
+  --groups "OTS-Creators" \
+  --users-file /etc/ots/users.yaml
+
+ots-cli user add \
+  --username oidc-alice \
+  --provider oidc \
+  --groups "OTS-Creators" \
+  --users-file /etc/ots/users.yaml
 ```
 
-#### 3. List Provisioned Local Accounts
+#### 3. List Provisioned Accounts
 ```bash
 ots-cli user list --users-file /etc/ots/users.yaml
 ```
@@ -460,9 +475,11 @@ iam:
 * **Verdict: SAFE.** Authentication verifies *who* is creating the secret (`POST /api/create` / `/api/create/raw`). The encrypted payload remains AES-256-GCM (`OTSGCM2`) encrypted client-side. The decryption key lives in the URL fragment `#secret_id|key` and is never sent to the server.
 * **Redemption Exemption:** `GET /secret` and `GET /api/get/{id}` bypass `AuthMiddleware` entirely so recipients can burn secrets anonymously without requiring credentials.
 
-### B. Single Active Connector Safeguards
-* **Audit Finding:** What happens if `connector: "forwardauth"` is configured without `trustedProxies`?
-* **Verdict: GUARDED.** On server initialization, `setupHTTPHandler()` returns an explicit startup error (`ExitAuthError = 5`) whenever `forwardauth` is active with empty `trustedProxies` to prevent header spoofing.
+### B. Multi-Connector & Mandatory Pre-Enrollment Safeguards
+* **Fail-Closed Pre-Enrollment:** Whenever `iam.enabled: true`, `setupHTTPHandler()` requires `iam.usersFilePath` and `NewAuthMiddlewareWithLogger()` requires a non-nil `LocalAuthenticator` directory. External OIDC and ForwardAuth identities not present in `users.yaml`—or bound to a different `provider`—are rejected with `401 Unauthorized`.
+* **Non-Local Empty Hash Invariant:** Disk reload (`loadUsersLocked`), `POST /api/admin/users`, and `ots-cli user add --provider oidc|forwardauth` reject or forbid password hashes on non-`local` accounts.
+* **Trusted Proxy Boundary:** Startup returns `ExitAuthError = 5` whenever `forwardauth` is enabled with empty `trustedProxies`. Under concurrent multi-auth (`connector: "multi"`), `resolveProtectedIdentity` evaluates credentials deterministically: `Authorization: Bearer` (fail-closed if invalid) → `ots_session` cookie (re-validated live against `users.yaml` for disable/delete/provider rebind) → trusted-proxy `ForwardAuth` headers → HTTP `Basic` Auth, allowing direct CLI/API Basic & Bearer calls without triggering `ErrUntrustedProxy`.
+* **Independent Rate Limiters:** `loginLimiter` (`POST /api/auth/login`) and `oidcStartLimiter` (`GET /api/auth/oidc/login`) enforce separate sliding windows and are both drained on `AuthMiddleware.Close()`.
 
 ### C. Concurrency & File System Reload (`users.yaml`)
 * **Audit Finding:** What happens if `ots-cli user add` modifies `users.yaml` while OTS server is serving HTTP requests?
@@ -473,7 +490,7 @@ iam:
 ### D. Dual-Tier Per-User + Per-IP Rate Limiting *(Implemented — Phase 9A)*
 * **Audit Finding:** How does rate limiting currently apply?
 * **Verdict: GUARDED (NODE-LOCAL DUAL-TIER ENFORCED).** Secret creation (`/api/create` and `/api/create/raw`) enforces both authenticated per-user quotas keyed by `provider + username` (`policy.userRateLimit` / `--user-rate-limit`) and client-IP sliding-window quotas (`ipRateLimiter` via `RATE_LIMIT_CREATE`), returning `429 Too Many Requests` with `Retry-After`. Evaluating the user quota before the IP quota ensures throttled authenticated callers do not exhaust shared NAT IP budgets for colleagues.
-* **Multi-Node HA Note:** Interactive sessions (`RedisSessionStore`) and OIDC PKCE state (`redisOIDCTxStore`) automatically share Redis Standalone, Sentinel, or Cluster storage (`redis.UniversalClient`) across active-active nodes (honoring `REDIS_KEY` tenant isolation), whereas `ipRateLimiter`, `userRateLimiter`, and `loginLimiter` enforce sliding-window limits independently per server instance.
+* **Multi-Node HA Note:** Interactive sessions (`RedisSessionStore`) and OIDC PKCE state (`redisOIDCTxStore`) automatically share Redis Standalone, Sentinel, or Cluster storage (`redis.UniversalClient`) across active-active nodes (honoring `REDIS_KEY` tenant isolation), whereas `ipRateLimiter`, `userRateLimiter`, `loginLimiter`, and `oidcStartLimiter` enforce sliding-window limits independently per server instance.
 
 ### E. CLI `--create-ots-link` Authentication
 * **Audit Finding:** How does `ots-cli user add --create-ots-link` authenticate to an auth-protected `/api/create/raw`?
@@ -516,7 +533,7 @@ OTS supports two operational modes for secret creation (`POST /api/create` & `PO
   * `iam.enabled: true` with `protectedEndpoints: ["/api/create", "/api/create/raw", "/api/isWritable"]`.
   * Requests require valid credentials (Local Argon2id Basic Auth / session cookie, ForwardAuth proxy headers, or OIDC PKCE session / Bearer JWT).
   * **Public Exemption**: Secret redemption endpoints (`GET /secret`, `GET /api/get/{id}`, `/api/healthz`, `/api/settings`) **remain 100% public & anonymous** so recipients can burn secrets without needing an account.
-  * **Rejection**: Unauthenticated requests to protected endpoints receive `401 Unauthorized` (`WWW-Authenticate: Bearer realm="..."` when OIDC is enabled or `WWW-Authenticate: Basic realm="..."` for local auth) and sanitized JSON error responses.
+  * **Rejection**: Unauthenticated requests to protected endpoints receive `401 Unauthorized` (`WWW-Authenticate: Bearer realm="..."` for OIDC-only callers or `forwardauth` when `oidc` is enabled without `local`, and `WWW-Authenticate: Basic realm="..."` otherwise) with sanitized JSON error responses.
 * **UI (Browser Web App) Perspective**:
   * **ForwardAuth / OIDC SSO**: Reverse proxy (Authelia, Authentik) or built-in OIDC PKCE flow (`/api/auth/oidc/login`) authenticates browser sessions (`ots_session` opaque cookie), and `create.vue` displays an SSO card/notice if an SSO session is required or lapses (`401`).
   * **Local Auth Login Modal & Session (`LOGIN_FORM_LOCALAUTH.md`)**: `create.vue` presents the `#otsAuthLockCard` overlay and Vue 3 Login Modal (`POST /api/auth/login`), establishing an `ots_session` opaque cookie for secret creation while `/api/get/{id}` stays public.

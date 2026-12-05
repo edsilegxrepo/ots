@@ -370,7 +370,11 @@ func TestForwardAuthIAMProtectionE2E(t *testing.T) {
 		},
 	}
 
-	authMw, err := auth.NewAuthMiddleware(iamCfg, nil)
+	localAuth, err := auth.NewLocalAuthenticator("")
+	require.NoError(t, err)
+	require.NoError(t, localAuth.AddUser(auth.UserRecord{Username: "user@company.com", Provider: "forwardauth"}))
+
+	authMw, err := auth.NewAuthMiddleware(iamCfg, localAuth)
 	require.NoError(t, err)
 
 	muxRouter := http.NewServeMux()
@@ -814,7 +818,12 @@ func verifyAutheliaForwardAuthRouter(t *testing.T) {
 		},
 	}
 
-	authMw, err := auth.NewAuthMiddleware(iamCfg, nil)
+	localAuth, err := auth.NewLocalAuthenticator("")
+	require.NoError(t, err)
+	require.NoError(t, localAuth.AddUser(auth.UserRecord{Username: "john@example.com", Provider: "forwardauth"}))
+	require.NoError(t, localAuth.AddUser(auth.UserRecord{Username: "guest@example.com", Provider: "forwardauth"}))
+
+	authMw, err := auth.NewAuthMiddleware(iamCfg, localAuth)
 	require.NoError(t, err)
 
 	muxRouter := http.NewServeMux()
@@ -1100,7 +1109,7 @@ func writeRegressionLocalIAMConfig(t *testing.T, tmpDir string) string {
 	require.NoError(t, la.AddUser(auth.UserRecord{Username: "alice", Provider: "local", Hash: validHash, Groups: []string{"OTS-Creators"}}))
 	require.NoError(t, la.AddUser(auth.UserRecord{Username: "disabled_u", Provider: "local", Hash: validHash, Groups: []string{"OTS-Creators"}, Disabled: true}))
 	require.NoError(t, la.AddUser(auth.UserRecord{Username: "empty_u", Provider: "local", Hash: "", Groups: []string{"OTS-Creators"}}))
-	require.NoError(t, la.AddUser(auth.UserRecord{Username: "fwd_u", Provider: "forwardauth", Hash: validHash, Groups: []string{"OTS-Creators"}}))
+	require.NoError(t, la.AddUser(auth.UserRecord{Username: "fwd_u", Provider: "forwardauth", Hash: "", Groups: []string{"OTS-Creators"}}))
 	require.NoError(t, la.AddUser(auth.UserRecord{Username: "guest_u", Provider: "local", Hash: validHash, Groups: []string{"Guests"}}))
 	require.NoError(t, la.SaveUsers())
 
@@ -1158,10 +1167,13 @@ func verifyRegressionLocalBasicAuth(t *testing.T, api *APIServer) {
 
 func verifyRegressionForwardAuthSpoof(t *testing.T, api *APIServer, tmpDir string) {
 	t.Helper()
+	fwdUsers := filepath.Join(tmpDir, "fwd-users.yaml")
+	require.NoError(t, os.WriteFile(fwdUsers, []byte("users:\n  - username: alice\n    provider: forwardauth\n"), 0o600))
 	iamFwd := filepath.Join(tmpDir, "iam-fwd.yaml")
-	require.NoError(t, os.WriteFile(iamFwd, []byte(`
+	require.NoError(t, os.WriteFile(iamFwd, fmt.Appendf(nil, `
 enabled: true
 connector: "forwardauth"
+usersFilePath: %q
 connectors:
   forwardauth:
     enabled: true
@@ -1172,7 +1184,7 @@ connectors:
 policy:
   defaultPolicy: "deny"
   allowedGroups: ["OTS-Creators"]
-`), 0o600))
+`, fwdUsers), 0o600))
 
 	cfg.IAMConfigFile = iamFwd
 	fwdHdl, fwdExit, err := setupHTTPHandler(api)

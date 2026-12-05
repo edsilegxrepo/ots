@@ -233,12 +233,56 @@ func TestUserCommandProviderValidationAndListOutput(t *testing.T) {
 		userListCmd.SetOut(nil)
 	})
 
-	// Passwordless forwardauth user succeeds
+	// Passwordless forwardauth & oidc users succeed
 	require.NoError(t, userAddCmd.Flags().Set("username", "fwduser"))
 	require.NoError(t, userAddCmd.Flags().Set("provider", "forwardauth"))
 	require.NoError(t, userAddCmd.Flags().Set("groups", "Viewers"))
 	require.NoError(t, userAddCmd.Flags().Set("users-file", usersFile))
 	require.NoError(t, runUserAdd(userAddCmd, nil))
+
+	require.NoError(t, userAddCmd.Flags().Set("username", "oidcuser"))
+	require.NoError(t, userAddCmd.Flags().Set("provider", "oidc"))
+	require.NoError(t, userAddCmd.Flags().Set("groups", "OTS-Creators"))
+	require.NoError(t, userAddCmd.Flags().Set("users-file", usersFile))
+	require.NoError(t, runUserAdd(userAddCmd, nil))
+
+	laVerify, err := auth.NewLocalAuthenticator(usersFile)
+	require.NoError(t, err)
+	var foundOIDC bool
+	for _, u := range laVerify.ListUsers() {
+		if u.Username == "oidcuser" {
+			foundOIDC = true
+			assert.Equal(t, "oidc", u.Provider)
+			assert.Empty(t, u.Hash)
+		}
+	}
+	assert.True(t, foundOIDC)
+
+	// Updating existing local user to oidc scrubs previous hash; invalid username & --password-stdin on oidc fail
+	require.NoError(t, userAddCmd.Flags().Set("username", "rebindcli"))
+	require.NoError(t, userAddCmd.Flags().Set("provider", "local"))
+	require.NoError(t, userAddCmd.Flags().Set("groups", "OTS-Creators"))
+	require.NoError(t, userAddCmd.Flags().Set("users-file", usersFile))
+	require.NoError(t, runUserAdd(userAddCmd, nil))
+
+	require.NoError(t, userAddCmd.Flags().Set("provider", "oidc"))
+	require.NoError(t, runUserAdd(userAddCmd, nil))
+
+	laRebind, err := auth.NewLocalAuthenticator(usersFile)
+	require.NoError(t, err)
+	for _, u := range laRebind.ListUsers() {
+		if u.Username == "rebindcli" {
+			assert.Equal(t, "oidc", u.Provider)
+			assert.Empty(t, u.Hash)
+		}
+	}
+
+	require.NoError(t, userAddCmd.Flags().Set("password-stdin", "true"))
+	require.Error(t, runUserAdd(userAddCmd, nil))
+	require.NoError(t, userAddCmd.Flags().Set("password-stdin", "false"))
+
+	require.NoError(t, userAddCmd.Flags().Set("username", "bad:colon"))
+	require.Error(t, runUserAdd(userAddCmd, nil))
 
 	// Invalid provider returns error
 	require.NoError(t, userAddCmd.Flags().Set("username", "baduser"))

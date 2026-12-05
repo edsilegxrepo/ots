@@ -675,4 +675,57 @@ test.describe('OTS UI E2E Browser Testing', () => {
     await page.locator('button:has-text("Execute Emergency Purge")').click();
     await expect(page.locator('.alert-success')).toContainText('deadbeef');
   });
+
+  test('Phase B concurrent multi-auth UI discovery, overlays, and provider sign-out visibility', async ({ page }) => {
+    let authConfig: Record<string, unknown> = {
+      acceptedFileTypes: '.txt',
+      appTitle: 'OTS',
+      authProvider: 'multi',
+      authProviders: ['local', 'forwardauth', 'oidc'],
+      authRequired: true,
+      disableFileAttachment: false,
+      maxAttachmentSizeTotal: 10485760,
+    };
+    let mePayload: Record<string, unknown> = { authenticated: false };
+    let meStatus = 401;
+    let writeStatus = 401;
+
+    await page.route('**/api/settings', (route) =>
+      route.fulfill({ body: JSON.stringify(authConfig), contentType: 'application/json', status: 200 }),
+    );
+    await page.route('**/api/auth/me', (route) =>
+      route.fulfill({ body: JSON.stringify(mePayload), contentType: 'application/json', status: meStatus }),
+    );
+    await page.route('**/api/isWritable', (route) => route.fulfill({ status: writeStatus }));
+
+    // 1. Concurrent Local + OIDC login cards & navbar triggers render together
+    await page.goto('/');
+    await expect(page.locator('#otsAuthLockCard')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('#otsAuthOIDCCard')).toBeVisible();
+    await expect(page.locator('#otsAuthForwardCard')).toHaveCount(0);
+    await expect(page.locator('#otsLoginBtn')).toBeVisible();
+    await expect(page.locator('#otsOIDCLoginBtn')).toBeVisible();
+
+    // 2. ForwardAuth user in multi-auth hides Sign Out button
+    mePayload = { authenticated: true, authorized: true, canSendEmail: true, groups: ['OTS-Creators'], provider: 'forwardauth', username: 'user4' };
+    meStatus = 200;
+    writeStatus = 204;
+    await page.reload();
+    await expect(page.locator('#otsUserBadge')).toContainText('user4');
+    await expect(page.locator('#otsLogoutBtn')).toHaveCount(0);
+
+    // 3. OIDC user in multi-auth shows Sign Out button
+    mePayload = { authenticated: true, authorized: true, canSendEmail: true, groups: ['OTS-Creators'], provider: 'oidc', username: 'user3' };
+    await page.reload();
+    await expect(page.locator('#otsUserBadge')).toContainText('user3');
+    await expect(page.locator('#otsLogoutBtn')).toBeVisible();
+
+    // 4. ForwardAuth-only unauthenticated state displays #otsAuthForwardCard
+    mePayload = { authenticated: false };
+    meStatus = 401;
+    writeStatus = 401;
+    authConfig = { ...authConfig, authProvider: 'forwardauth', authProviders: ['forwardauth'] };
+    await page.reload();
+    await expect(page.locator('#otsAuthForwardCard')).toBeVisible({ timeout: 5000 });
+  });
 });
