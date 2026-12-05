@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,7 +61,7 @@ var (
 
 // New opens LogPath append-only (0640) and starts the background NDJSON drain worker.
 func New(cfg Config) (*Logger, error) {
-	if cfg.LogPath == "" {
+	if strings.TrimSpace(cfg.LogPath) == "" {
 		return nil, errors.New("audit log path cannot be empty")
 	}
 

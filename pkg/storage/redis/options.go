@@ -266,19 +266,17 @@ func applyStandaloneEnvOverrides(opt *redis.Options, creds Credentials) error {
 	if opt.Username == "" {
 		opt.Username = strings.TrimSpace(os.Getenv("REDIS_USERNAME"))
 	}
-	var passOverride *string
-	if creds.HasPassword {
-		if creds.PreResolved {
-			if opt.Password == "" {
-				opt.Password = creds.Password
-				return nil
-			}
-		} else {
+	skipPassSlot := creds.HasPassword && creds.PreResolved && opt.Password == ""
+	if skipPassSlot {
+		opt.Password = creds.Password
+	} else {
+		var passOverride *string
+		if creds.HasPassword {
 			passOverride = &creds.Password
 		}
-	}
-	if err := resolveRedisPasswordSlot(&opt.Password, passOverride, "REDIS_URL password", "REDIS_PASSWORD", creds.SecSecrets); err != nil {
-		return err
+		if err := resolveRedisPasswordSlot(&opt.Password, passOverride, "REDIS_URL password", "REDIS_PASSWORD", creds.SecSecrets); err != nil {
+			return err
+		}
 	}
 	if opt.DB == 0 && strings.TrimSpace(os.Getenv("REDIS_DB")) != "" {
 		db, err := parseEnvInt("REDIS_DB")
@@ -331,7 +329,7 @@ func parseMultiHostURI(scheme, rest string, mode redisMode, creds Credentials) (
 		db:               db,
 		masterName:       firstNonEmptyTrimmed(q.Get("master"), q.Get("master_name"), os.Getenv("REDIS_MASTER_NAME")),
 		sentinelUsername: firstNonEmptyTrimmed(q.Get("sentinel_username"), os.Getenv("REDIS_SENTINEL_USERNAME")),
-		sentinelPassword: firstNonEmptyRaw(q.Get("sentinel_password"), os.Getenv("REDIS_SENTINEL_PASSWORD")),
+		sentinelPassword: q.Get("sentinel_password"),
 		tlsEnabled:       strings.HasPrefix(scheme, "rediss") || parseQueryBool(q, "tls") || parseEnvBool("REDIS_TLS"),
 		tlsSkipVerify:    parseQueryBool(q, "skip_verify") || parseEnvBool("REDIS_TLS_SKIP_VERIFY"),
 	}
@@ -654,15 +652,6 @@ func firstNonEmptyTrimmed(vals ...string) string {
 	for _, v := range vals {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
 			return trimmed
-		}
-	}
-	return ""
-}
-
-func firstNonEmptyRaw(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
 		}
 	}
 	return ""

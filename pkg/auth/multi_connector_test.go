@@ -19,7 +19,7 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/audit"
 )
 
-func setupFourConnectorAuthMiddleware(t *testing.T) (am *AuthMiddleware, usersFile, auditPath, issuerURL string, privKey *rsa.PrivateKey) {
+func setupFourConnectorAuthMiddleware(t *testing.T) (am *AuthMiddleware, auditLog *audit.Logger, usersFile, auditPath, issuerURL string, privKey *rsa.PrivateKey) {
 	t.Helper()
 	caFile, tlsCfg := generateTestLDAPCerts(t)
 	ldapSrv := startMockLDAPServer(t, tlsCfg, mockTransportLDAPS)
@@ -70,7 +70,7 @@ func setupFourConnectorAuthMiddleware(t *testing.T) (am *AuthMiddleware, usersFi
 	require.NoError(t, la.SaveUsers())
 
 	auditPath = filepath.Join(t.TempDir(), "audit.ndjson")
-	auditLog, err := audit.New(audit.Config{LogPath: auditPath, BufferSize: 64})
+	auditLog, err = audit.New(audit.Config{LogPath: auditPath, BufferSize: 64})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = auditLog.Close() })
 
@@ -103,7 +103,7 @@ func setupFourConnectorAuthMiddleware(t *testing.T) (am *AuthMiddleware, usersFi
 	require.NoError(t, err)
 	am.WithAuditLogger(auditLog, nil)
 	t.Cleanup(func() { _ = am.Close() })
-	return am, usersFile, auditPath, issuerURL, privKey
+	return am, auditLog, usersFile, auditPath, issuerURL, privKey
 }
 
 func mintUnitOIDCBearer(t *testing.T, privKey *rsa.PrivateKey, issuer, sub string) string {
@@ -123,7 +123,7 @@ func mintUnitOIDCBearer(t *testing.T, privKey *rsa.PrivateKey, issuer, sub strin
 }
 
 func TestFourConnectorMiddlewareIsolationAndDisabledLDAPAudit(t *testing.T) {
-	am, usersFile, auditPath, issuerURL, privKey := setupFourConnectorAuthMiddleware(t)
+	am, auditLog, usersFile, auditPath, issuerURL, privKey := setupFourConnectorAuthMiddleware(t)
 	handler := am.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -192,6 +192,7 @@ func TestFourConnectorMiddlewareIsolationAndDisabledLDAPAudit(t *testing.T) {
 
 	_ = usersFile
 	_ = am.Close()
+	require.NoError(t, auditLog.Close())
 	rawAudit, err := os.ReadFile(auditPath) //#nosec:G304 -- Test temp path
 	require.NoError(t, err)
 	assert.Contains(t, string(rawAudit), `"user":"user2","groups":[],"auth_provider":"ldap"`)

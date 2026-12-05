@@ -3,6 +3,18 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.8] - 2026-12-01
+
+### Added
+- **Self-Contained WSL2 Container-Backed E2E Suite & Linux Verification (`pkg/e2eprep/`, `tools/e2eprep/`, `tools/e2e-compose.yml`, `tools/run_container_e2e.sh`, `container_e2e_test.go`):**
+  - Implemented pure-Go `e2eprep` generator and readiness waiter creating ephemeral Root CA/leaf TLS certificates, RFC 3526 2048-bit DH parameters, `0400` `secretprotector` master key + `v1:gcm:` ciphertexts, sanitized ephemeral `DOCKER_CONFIG` when host credential helpers are unavailable in WSL2, OpenLDAP LDIF (`groupOfUniqueNames` + `uniqueMember` with `memberOf`), Authelia OIDC/ForwardAuth configs, and Redis Sentinel/Cluster configs inside `/tmp/${COMPOSE_PROJECT_NAME}` on ephemeral `127.0.0.1` ports.
+  - Orchestrated [tools/e2e-compose.yml](tools/e2e-compose.yml) and [tools/run_container_e2e.sh](tools/run_container_e2e.sh) to execute 7 single-container Compose profiles sequentially (`redis-std`, `redis-ha`, `redis-cluster`, `memcached`, `ldap`, `authelia`, `mailpit`), validating real-protocol `//go:build container_e2e -race` tests (Redis standalone stores/Lua purger, Sentinel `WAIT` + `SENTINEL FAILOVER`, 3-shard Cluster purger/count, Memcached concurrent CAS + >30d TTL + admin purge, OpenLDAP LDAPS/`StartTLS` failover + `ResultCode 49` + `/api/auth/login`, Authelia OIDC `v1:gcm:` PKCE/JWKS Bearer + ForwardAuth, Mailpit `STARTTLS` + `v1:gcm:` SMTP + receipt delivery), un-skipped Linux `cmd/ots-cli` symlink protection, and full Linux `-tags=e2e -race ./...`, tearing down all containers, networks, volumes, and `/tmp/ots-e2e-*` staging directories on exit while preserving cached images.
+  - Updated [TESTING.md](TESTING.md), [README.md](README.md), and [docs/TODO.md](docs/TODO.md) for Phase D completion.
+
+### Fixed
+- **Redis Sentinel `REDIS_SENTINEL_PASSWORD` & Pre-Resolved Env Overrides (`pkg/storage/redis/options.go`):** Removed premature `os.Getenv("REDIS_SENTINEL_PASSWORD")` pre-fill in `parseMultiHostURI` and fixed an early return in `applyStandaloneEnvOverrides` so pre-resolved credentials (`v1:gcm:` decryption) and `REDIS_DB`/`REDIS_TLS` overrides apply cleanly together.
+- **Linux Symlink Collision, Whitespace Audit Path & Race Fixes (`cmd/ots-cli/cmd_fetch.go`, `pkg/audit/logger.go`, `secret_protection_e2e_test.go`, `pkg/auth/review_coverage_test.go`, `pkg/auth/multi_connector_test.go`, `pkg/e2eprep/e2eprep_test.go`):** Inspected `root.Lstat(candidate)` on `fs.ErrExist` in `storeAttachment` to refuse symlink collisions, trimmed `Config.LogPath` in `audit.New` so blank paths fail closed on Linux, synchronized subprocess capture buffers, deterministic audit failure/flush synchronization under `-race`, and separated non-parallel `t.Setenv` sub-tests in `pkg/e2eprep`.
+
 ## [v1.60.7] - 2026-12-01
 
 ### Added

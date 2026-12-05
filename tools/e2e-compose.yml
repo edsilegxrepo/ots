@@ -1,0 +1,99 @@
+services:
+  redis-standalone:
+    profiles: ["redis-std"]
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${OTS_E2E_REDIS_PASS}"]
+    ports:
+      - "127.0.0.1::6379"
+
+  redis-ha:
+    profiles: ["redis-ha"]
+    image: redis:7-alpine
+    volumes:
+      - "${OTS_E2E_DIR}/redis:/etc/redis:ro"
+    command:
+      - "sh"
+      - "-c"
+      - >-
+        mkdir -p /tmp/master /tmp/replica && cp /etc/redis/sentinel.conf /tmp/sentinel.conf;
+        redis-server --port ${OTS_E2E_REDIS_MASTER_PORT} --dir /tmp/master --requirepass "${OTS_E2E_REDIS_PASS}" --masterauth "${OTS_E2E_REDIS_PASS}" &
+        redis-server --port ${OTS_E2E_REDIS_REPLICA_PORT} --dir /tmp/replica --replicaof 127.0.0.1 ${OTS_E2E_REDIS_MASTER_PORT} --requirepass "${OTS_E2E_REDIS_PASS}" --masterauth "${OTS_E2E_REDIS_PASS}" &
+        exec redis-sentinel /tmp/sentinel.conf
+    ports:
+      - "127.0.0.1:${OTS_E2E_REDIS_MASTER_PORT}:${OTS_E2E_REDIS_MASTER_PORT}"
+      - "127.0.0.1:${OTS_E2E_REDIS_REPLICA_PORT}:${OTS_E2E_REDIS_REPLICA_PORT}"
+      - "127.0.0.1:${OTS_E2E_REDIS_SENTINEL_PORT}:${OTS_E2E_REDIS_SENTINEL_PORT}"
+
+  redis-cluster:
+    profiles: ["redis-cluster"]
+    image: redis:7-alpine
+    volumes:
+      - "${OTS_E2E_DIR}/redis:/etc/redis:ro"
+    command:
+      - "sh"
+      - "-c"
+      - "redis-server /etc/redis/cluster-1.conf & redis-server /etc/redis/cluster-2.conf & exec redis-server /etc/redis/cluster-3.conf"
+    ports:
+      - "127.0.0.1:${OTS_E2E_CLUSTER_PORT_1}:${OTS_E2E_CLUSTER_PORT_1}"
+      - "127.0.0.1:${OTS_E2E_CLUSTER_PORT_2}:${OTS_E2E_CLUSTER_PORT_2}"
+      - "127.0.0.1:${OTS_E2E_CLUSTER_PORT_3}:${OTS_E2E_CLUSTER_PORT_3}"
+      - "127.0.0.1:${OTS_E2E_CLUSTER_BUS_1}:${OTS_E2E_CLUSTER_BUS_1}"
+      - "127.0.0.1:${OTS_E2E_CLUSTER_BUS_2}:${OTS_E2E_CLUSTER_BUS_2}"
+      - "127.0.0.1:${OTS_E2E_CLUSTER_BUS_3}:${OTS_E2E_CLUSTER_BUS_3}"
+
+  memcached:
+    profiles: ["memcached"]
+    image: memcached:1.6-alpine
+    command: ["sh", "-c", "memcached -l 0.0.0.0 -p 11211 & exec memcached -l 0.0.0.0 -p 11212"]
+    ports:
+      - "127.0.0.1::11211"
+      - "127.0.0.1::11212"
+
+  openldap:
+    profiles: ["ldap"]
+    image: osixia/openldap:1.5.0
+    command: ["--copy-service"]
+    environment:
+      LDAP_ORGANISATION: "OTS Corp"
+      LDAP_DOMAIN: "corp.example"
+      LDAP_ADMIN_PASSWORD: "${OTS_E2E_LDAP_BIND_PASS}"
+      LDAP_CONFIG_PASSWORD: "${OTS_E2E_LDAP_BIND_PASS}"
+      LDAP_READONLY_USER: "true"
+      LDAP_READONLY_USER_USERNAME: "ots-svc"
+      LDAP_READONLY_USER_PASSWORD: "${OTS_E2E_LDAP_BIND_PASS}"
+      LDAP_TLS: "true"
+      LDAP_TLS_CRT_FILENAME: "server.crt"
+      LDAP_TLS_KEY_FILENAME: "server.key"
+      LDAP_TLS_CA_CRT_FILENAME: "ca.crt"
+      LDAP_TLS_DH_PARAM_FILENAME: "dhparam.pem"
+      LDAP_TLS_VERIFY_CLIENT: "never"
+    volumes:
+      - "${OTS_E2E_DIR}/certs:/container/service/slapd/assets/certs:ro"
+      - "${OTS_E2E_DIR}/ldap:/container/service/slapd/assets/config/bootstrap/ldif/custom:ro"
+    ports:
+      - "127.0.0.1::389"
+      - "127.0.0.1::636"
+
+  authelia:
+    profiles: ["authelia"]
+    image: authelia/authelia:4.38
+    volumes:
+      - "${OTS_E2E_DIR}/authelia:/config:ro"
+      - "${OTS_E2E_DIR}/certs:/certs:ro"
+    ports:
+      - "127.0.0.1:${OTS_E2E_AUTHELIA_PORT}:${OTS_E2E_AUTHELIA_PORT}"
+
+  mailpit:
+    profiles: ["mailpit"]
+    image: axllent/mailpit:v1.21
+    environment:
+      MP_SMTP_AUTH_FILE: "/etc/mailpit/auth.txt"
+      MP_SMTP_TLS_CERT: "/certs/server.crt"
+      MP_SMTP_TLS_KEY: "/certs/server.key"
+      MP_SMTP_AUTH_ACCEPT_ANY: "false"
+    volumes:
+      - "${OTS_E2E_DIR}/certs:/certs:ro"
+      - "${OTS_E2E_DIR}/mailpit:/etc/mailpit:ro"
+    ports:
+      - "127.0.0.1::1025"
+      - "127.0.0.1::8025"

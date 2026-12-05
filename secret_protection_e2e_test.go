@@ -36,6 +36,27 @@ type webhookAuditCapture struct {
 	sigErrors []string
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, err := s.buf.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("writing sync buffer: %w", err)
+	}
+	return n, nil
+}
+
 func runSecretProtectorCLI(t *testing.T, spBin string, stdin string, args ...string) string {
 	t.Helper()
 	// #nosec G204 -- Test invokes freshly compiled cmd/secretprotector binary in t.TempDir()
@@ -51,7 +72,7 @@ func runSecretProtectorCLI(t *testing.T, spBin string, stdin string, args ...str
 	return strings.TrimSpace(stdout.String())
 }
 
-func waitForHTTPOK(t *testing.T, url string, proc *exec.Cmd, stderr *bytes.Buffer) {
+func waitForHTTPOK(t *testing.T, url string, proc *exec.Cmd, stderr *syncBuffer) {
 	t.Helper()
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.Now().Add(15 * time.Second)
@@ -244,7 +265,7 @@ func TestSecretProtectorCLIInteropE2E(t *testing.T) {
 		"--iam-config", iamPath, "--master-key-file", keyFile, "--require-encrypted-secrets",
 	)
 	cmd.Env = append(os.Environ(), "REDIS_PASSWORD="+ctRedis, "SECRETPROTECTOR_MASTER_KEY=", "SECRETPROTECTOR_KEY_FILE=")
-	var otsOut, otsErr bytes.Buffer
+	var otsOut, otsErr syncBuffer
 	cmd.Stdout, cmd.Stderr = &otsOut, &otsErr
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
@@ -325,7 +346,7 @@ func verifyEnvKeySourcesAndHelpHygiene(t *testing.T, otsBin string, mr *miniredi
 		// #nosec G204 -- Test launches freshly compiled ots binary
 		proc := exec.CommandContext(t.Context(), otsBin, "--listen", addr, "--storage-type", "redis://"+mr.Addr()+"/0", "--require-encrypted-secrets")
 		proc.Env = append(append(os.Environ(), "REDIS_PASSWORD="+ctRedis), tc.env...)
-		var stdErr bytes.Buffer
+		var stdErr syncBuffer
 		proc.Stderr = &stdErr
 		require.NoError(t, proc.Start(), tc.name)
 		waitForHTTPOK(t, "http://"+addr+"/api/healthz", proc, &stdErr)

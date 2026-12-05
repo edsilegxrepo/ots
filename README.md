@@ -245,7 +245,8 @@ Requirements:
 Steps:
 1. Build frontend assets: `pnpm install && pnpm build`
 2. Run backend server: `go run main.go --listen=:3000 --storage-type=memory`
-3. Access web application at `http://localhost:3000/`
+3. Run hermetic unit & E2E tests: `go test -count=1 -tags=e2e -race ./...` (or full container-backed + Linux symlink suite via `wsl --cd /mnt/e/data/devel/build/code/public/ots ./tools/run_container_e2e.sh`)
+4. Access web application at `http://localhost:3000/`
 
 ### 5.7 Localization & Translations (`i18n.yaml`)
 

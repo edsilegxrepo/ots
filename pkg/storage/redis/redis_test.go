@@ -968,3 +968,54 @@ func TestRedisSecretProtectorAndURLGuards(t *testing.T) {
 		require.ErrorIs(t, inlinePlainErr, secsecrets.ErrPlaintextSecret)
 	})
 }
+
+func TestRedisPreResolvedSentinelAndDBOverrides(t *testing.T) {
+	clearRedisTestEnv(t)
+
+	rawKey, err := libsecsecrets.GenerateRawKey()
+	require.NoError(t, err)
+	decodedKey, err := libsecsecrets.ResolveKey(t.Context(), rawKey, "", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { secsecrets.ZeroBuffer(decodedKey) })
+
+	ctSentinelPass, err := libsecsecrets.Encrypt(t.Context(), "super-sentinel-secret", decodedKey)
+	require.NoError(t, err)
+
+	t.Setenv("REDIS_SENTINEL_PASSWORD", ctSentinelPass)
+	cfgSent, _, sentErr := resolveRedisConfigWithCredentials("redis+sentinel://127.0.0.1:26379/0?master=ots-master", Credentials{
+		SentinelPassword:    "super-sentinel-secret",
+		HasSentinelPassword: true,
+		PreResolved:         true,
+		SecSecrets:          secsecrets.Options{RequireEncrypted: true},
+	})
+	require.NoError(t, sentErr)
+	assert.Equal(t, "super-sentinel-secret", cfgSent.sentinelPassword)
+	assert.Equal(t, ctSentinelPass, os.Getenv("REDIS_SENTINEL_PASSWORD"))
+
+	cfgQueryKeep, _, keepErr := resolveRedisConfigWithCredentials("redis+sentinel://127.0.0.1:26379/0?master=ots-master&sentinel_password=url-pass", Credentials{
+		SentinelPassword:    "env-plain",
+		HasSentinelPassword: true,
+		PreResolved:         true,
+		SecSecrets:          secsecrets.Options{RequireEncrypted: false},
+	})
+	require.NoError(t, keepErr)
+	assert.Equal(t, "url-pass", cfgQueryKeep.sentinelPassword)
+
+	_, _, strictQueryErr := resolveRedisConfigWithCredentials("redis+sentinel://127.0.0.1:26379/0?master=ots-master&sentinel_password=url-pass", Credentials{
+		SentinelPassword:    "env-plain",
+		HasSentinelPassword: true,
+		PreResolved:         true,
+		SecSecrets:          secsecrets.Options{RequireEncrypted: true},
+	})
+	require.ErrorIs(t, strictQueryErr, secsecrets.ErrPlaintextSecret)
+
+	t.Setenv("REDIS_DB", "2")
+	_, optDB, dbErr := resolveRedisConfigWithCredentials("redis://127.0.0.1:6379/0", Credentials{
+		Password:    "pre-plain",
+		HasPassword: true,
+		PreResolved: true,
+	})
+	require.NoError(t, dbErr)
+	assert.Equal(t, "pre-plain", optDB.Password)
+	assert.Equal(t, 2, optDB.DB)
+}

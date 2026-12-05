@@ -153,6 +153,9 @@ func storeAttachment(dir string, f client.SecretAttachment) error {
 		file, err := root.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, storeFileMode)
 		if err != nil {
 			if errors.Is(err, fs.ErrExist) {
+				if info, lerr := root.Lstat(candidate); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("creating file %q: refusing symlink collision", candidate)
+				}
 				continue
 			}
 			return fmt.Errorf("creating file %q: %w", candidate, err)

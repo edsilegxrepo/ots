@@ -236,7 +236,7 @@ func TestRBACFeatureLimitsAndLoginAuditEdges(t *testing.T) {
 	am.WithAuditLogger(auditFail, func(*http.Request) string { return "127.0.0.1" })
 	require.NoError(t, auditFail.Emit(audit.Event{EventType: audit.EventAuthSuccess}))
 	require.Eventually(t, func() bool {
-		return auditFail.EnsureAvailable() != nil
+		return errors.Is(auditFail.EnsureAvailable(), audit.ErrAuditWriteFailed)
 	}, 2*time.Second, 10*time.Millisecond)
 
 	reqLogout := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/logout", nil)

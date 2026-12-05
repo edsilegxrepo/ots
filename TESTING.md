@@ -92,13 +92,13 @@ sequenceDiagram
 ## 3. Technical Requirements and Setup
 
 ### Dependencies
-- **Go**: Version `1.21` or higher.
+- **Go**: Version `1.27` or higher.
 - **Node.js & pnpm**: Version `18+` for Vue 3, Vitest, and Playwright UI tests.
 - **Testing Libraries**: `github.com/stretchr/testify` (`assert`, `require`).
-- **HTTP Routing & Multiplexing**: `github.com/gorilla/mux`.
+- **HTTP Routing & Multiplexing**: Go stdlib `net/http.ServeMux`.
 - **Metrics**: `github.com/prometheus/client_golang`.
 - **CLI Framework**: `github.com/spf13/cobra`.
-- **Docker / WSL Docker**: For live container E2E tests (`docker-compose.authelia.yml`).
+- **Docker / WSL2 Docker Compose**: For container-backed integration E2E tests ([tools/e2e-compose.yml](tools/e2e-compose.yml), [tools/run_container_e2e.sh](tools/run_container_e2e.sh), plus legacy [tests/docker-compose.authelia.yml](tests/docker-compose.authelia.yml)). Zero external host CLIs (`openssl`, `jq`, `ldapsearch`, `redis-cli`) are required; [pkg/e2eprep](pkg/e2eprep) generates all ephemeral certs, `0400` keys/ciphertexts, LDIF, and service configs in pure Go.
 - **Chromium**: Path resolved automatically via [tests/ui/chromium-resolver.ts](tests/ui/chromium-resolver.ts):
   1. `--with-chrome-bin` flag
   2. `CHROME_BIN` environment variable
@@ -118,6 +118,13 @@ sequenceDiagram
 
 | Logical Group | Test Name / Spec | Technical Purpose / Description | Success Criteria (Expected Result) |
 |---|---|---|---|
+| **Container E2E (`container_e2e`)** | `TestContainerRedisStandaloneE2E`, `TestContainerRedisSentinelHAE2E`, `TestContainerRedisClusterE2E` | Real `redis:7-alpine` standalone (`SessionStore`, `OIDCTxStore` atomic `GETDEL`, `ReceiptStore`, `PurgeByHash`), Sentinel HA (`SENTINEL FAILOVER` with `WAIT 1` replication barrier & `SecretProtector` `REDIS_PASSWORD` / `REDIS_SENTINEL_PASSWORD`), and 3-shard Redis Cluster cross-slot execution & `PurgeByHash` via ephemeral `redis-std`, `redis-ha`, `redis-cluster` profiles. | **PASS**: Single-read Lua `EVALSHA`, `OIDCTxStore`, `ReceiptStore`, `PurgeByHash`, and Sentinel failover succeed. |
+| **Container E2E (`container_e2e`)** | `TestContainerDualMemcachedE2E` | Dual-daemon `memcached:1.6-alpine` (`memcached://host1,host2`) concurrent CAS contention, >30d TTL flags, and authenticated `POST /api/admin/purge` (`secret_id` -> `200`, `redis_key_hash` -> `501`). | **PASS**: Concurrent CAS contention & admin purge semantics verified against real Memcached daemons. |
+| **Container E2E (`container_e2e`)** | `TestContainerDualOpenLDAPLDAPSAndStartTLSE2E` | Real `osixia/openldap:1.5.0` LDAPS failover, `caFile` trust, `StartTLS` upgrade, `ResultCode 49` non-retry, RFC 4515 filter escaping, cleartext rejection, `SecretProtector` `bindPassword` zeroization into `BindPasswordBytes`, and full HTTP `/api/auth/login` + `users.yaml` session flow. | **PASS**: `user2` authenticates cleanly via LDAP & HTTP session with `OTS-Admins` / `OTS-Creators` `memberOf` CNs. |
+| **Container E2E (`container_e2e`)** | `TestContainerAutheliaOIDCAndForwardAuthE2E` | Real `authelia/authelia:4.38` HTTPS OIDC PKCE + JWKS `ots_session` flow (`user3`), live Bearer JWT validation against Authelia JWKS, `SecretProtector` `oidc.clientSecret` decryption, ForwardAuth (`user4`), and cross-provider spoofing denial (`401`). | **PASS**: Browserless OIDC PKCE, Bearer JWT, and ForwardAuth pass against live Authelia. |
+| **Container E2E (`container_e2e`)** | `TestContainerMailpitSTARTTLSE2E` | Real `axllent/mailpit:v1.21` SMTP `STARTTLS` + `AUTH`, `SecretProtector` `smtp.password` decryption, `POST /api/admin/smtp/test`, `POST /api/notify/email` (`#secret_id` only), `EmailOnReveal` read receipt, and REST inbox validation. | **PASS**: `#secret_id` URL, `/api/admin/smtp/test`, and `EmailOnReveal` verified in Mailpit without `|<key>` fragment leakage. |
+| **Harness Unit (`e2eprep`)** | `TestGenerateEphemeralStackArtifactsAndSecrets` | Validates pure-Go CA/leaf cert SANs, RFC 3526 DH params, `0400` master key, `v1:gcm:` round-trip encryption, rendered LDIF/Authelia/Redis configs, and unreachable Docker `credsStore` stripping (`pkg/e2eprep/e2eprep_test.go`). | **PASS**: Hermetic artifact generation and export formatting verified without external CLIs. |
+| **CLI Browser/Linux Symlink** | `TestCheckDirWritableAndSymlinkOpenRootProtection/SymlinkOpenRootProtection` | Verifies un-skipped Linux `os.OpenRoot` + `root.Lstat` protection against symlink collisions inside attachment download directories (`cmd/ots-cli`). | **PASS**: Symlink targets rejected cleanly with zero outside file creation. |
 | **Master Live E2E**| `TestMasterProductionScenarioE2E` | Master production scenario suite testing SDK lifecycle, split-keys, premature burning, multi-read reusability, extension filtering, raw streaming, storage caps, custom expiry, and 20 parallel worker goroutines. | **PASS**: All 9 real-life production scenarios pass with 0 race conditions. |
 | **Authelia Container Live E2E**| `TestAutheliaContainerLiveE2E` | Live E2E HTTP integration test querying real **Authelia (`authelia/authelia:4.38`)** container on port `9091` (`/api/health`, `/api/verify`, `/api/firstfactor`). | **PASS**: 401 unauthenticated, 403 forbidden group, and 201 authorized ForwardAuth header session verified. |
 | **IAM Live E2E** | `TestForwardAuthIAMProtectionE2E` | Live E2E IAM ForwardAuth header protection (`X-Forwarded-User`, `X-Forwarded-Groups`). Tests 401 unauthenticated, 403 unauthorized group, and 201 authorized group. | **PASS**: Authelia / Traefik / Nginx reverse proxy headers enforced correctly. |
@@ -147,7 +154,7 @@ sequenceDiagram
 | **API & Routing** | `TestHandleCreateExpiryOverrideValidation` | Validates rejection of negative or malformed `expire` query parameters. | **PASS**: Status 400 Bad Request. |
 | **API & Routing** | `TestHandleSettings` | Tests GET `/api/settings` endpoint JSON response and `resolvedAcceptedExtensions`. | **PASS**: Status 200 OK with `resolvedAcceptedExtensions` array. |
 | **API & Routing** | `TestHandleReadAndDestroy` | Verifies one-time secret consumption: initial fetch succeeds, second fetch fails. | **PASS**: 1st fetch returns 200 OK; 2nd fetch returns 404 Not Found. |
-| **API & Routing** | `TestAPIRegister` | Validates Gorilla Mux route registration for `/healthz`, `/isWritable`, `/create`, `/get/{id}`. | **PASS**: All endpoints respond with correct status codes (200, 204). |
+| **API & Routing** | `TestAPIRegister` | Validates `net/http.ServeMux` route registration for `/healthz`, `/isWritable`, `/create`, `/get/{id}`. | **PASS**: All endpoints respond with correct status codes (200, 204). |
 | **Rate Limiting** | `TestIPRateLimiter` | Tests unit logic of thread-safe sliding window IP rate limiter. | **PASS**: Requests beyond configured limit return `false` on `Allow()`. |
 | **Rate Limiting** | `TestIPRateLimiterSharding` | Exercises 32 sharded mutex buckets and FNV-1a integer hashing under concurrent multi-IP traffic. | **PASS**: Requests hashed into separate shards without mutex contention. |
 | **Rate Limiting** | `TestGetClientIP` | Tests IP extraction from `X-Forwarded-For` and `X-Real-IP` proxy headers. | **PASS**: First proxy IP correctly parsed. |
@@ -207,6 +214,21 @@ sequenceDiagram
 ---
 
 ## 6. How to Run All Tests
+
+### Running Container-Backed E2E Tests in WSL2 / Linux (`//go:build container_e2e`)
+
+[tools/run_container_e2e.sh](tools/run_container_e2e.sh) runs the self-contained container E2E lifecycle (`e2e_prep` -> sequential single-container Compose profiles -> `e2e_cleanup`):
+- Makes **zero** host assumptions (pure-Go [tools/e2eprep](tools/e2eprep) generates ephemeral CA/leaf certs, RFC 3526 DH params, `0400` SecretProtector master keys + `v1:gcm:` ciphertexts, sanitized `DOCKER_CONFIG`, LDIF, Authelia, and Redis configs inside `/tmp/${COMPOSE_PROJECT_NAME}` on ephemeral `127.0.0.1` ports).
+- Starts strictly **one service profile (`1` container) at a time** (`redis-std`, `redis-ha`, `redis-cluster`, `memcached`, `ldap`, `authelia`, `mailpit`), verifies readiness via pure-Go protocol probes, runs `-tags=container_e2e -race`, and immediately tears down each profile with `down -v --remove-orphans` (keeping cached images while destroying all test containers, networks, volumes, and `/tmp/ots-e2e-*` files on exit/signal).
+- Finishes by running `cmd/ots-cli` on Linux (executing `SymlinkOpenRootProtection` un-skipped) and the full hermetic `-tags=e2e -race ./...` suite.
+
+```powershell
+# From Windows PowerShell (delegating into WSL2 Docker engine)
+wsl --cd /mnt/e/data/devel/build/code/public/ots ./tools/run_container_e2e.sh
+
+# Optional: inspect a single service profile or retain containers on exit for debugging
+wsl --cd /mnt/e/data/devel/build/code/public/ots ./tools/run_container_e2e.sh --profile ldap --keep
+```
 
 ### Running Fast Unit Tests via Makefile
 

@@ -156,7 +156,17 @@ func TestCheckDirWritableAndSymlinkOpenRootProtection(t *testing.T) {
 		}
 		err := storeAttachment(dlDir, client.SecretAttachment{Name: "escape.txt", Content: []byte("owned")})
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing symlink collision")
 		_, statErr := os.Stat(outsideFile)
 		assert.True(t, os.IsNotExist(statErr))
+
+		// Symlink collision at secondary fallback index (i = 1) must also fail rather than follow/bypass.
+		require.NoError(t, os.WriteFile(filepath.Join(dlDir, "dup.txt"), []byte("existing"), 0o600))
+		require.NoError(t, os.Symlink(outsideFile, filepath.Join(dlDir, "dup (1).txt")))
+		dupErr := storeAttachment(dlDir, client.SecretAttachment{Name: "dup.txt", Content: []byte("owned-dup")})
+		require.Error(t, dupErr)
+		assert.Contains(t, dupErr.Error(), "refusing symlink collision")
+		_, statErr2 := os.Stat(outsideFile)
+		assert.True(t, os.IsNotExist(statErr2))
 	})
 }
