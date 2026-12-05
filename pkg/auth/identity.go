@@ -135,13 +135,15 @@ type IAMConnectors struct {
 
 // IAMConfig represents the root configuration structure for iam.yaml.
 type IAMConfig struct {
-	Enabled            bool                `yaml:"enabled" json:"enabled"`
-	ProtectedEndpoints []string            `yaml:"protectedEndpoints" json:"protectedEndpoints"`
-	UsersFilePath      string              `yaml:"usersFilePath" json:"usersFilePath"`
-	Connector          string              `yaml:"connector" json:"connector"` // "forwardauth", "local", "oidc"
-	Policy             IAMPolicy           `yaml:"policy" json:"policy"`
-	Connectors         IAMConnectors       `yaml:"connectors" json:"connectors"`
-	Notifications      NotificationsConfig `yaml:"notifications,omitempty" json:"notifications,omitzero"`
+	Enabled                 bool                `yaml:"enabled" json:"enabled"`
+	MasterKeyFile           string              `yaml:"masterKeyFile,omitempty" json:"masterKeyFile,omitempty"`
+	RequireEncryptedSecrets bool                `yaml:"requireEncryptedSecrets,omitempty" json:"requireEncryptedSecrets,omitempty"`
+	ProtectedEndpoints      []string            `yaml:"protectedEndpoints" json:"protectedEndpoints"`
+	UsersFilePath           string              `yaml:"usersFilePath" json:"usersFilePath"`
+	Connector               string              `yaml:"connector" json:"connector"` // "forwardauth", "local", "oidc"
+	Policy                  IAMPolicy           `yaml:"policy" json:"policy"`
+	Connectors              IAMConnectors       `yaml:"connectors" json:"connectors"`
+	Notifications           NotificationsConfig `yaml:"notifications,omitempty" json:"notifications,omitzero"`
 }
 
 // IAMConfigFileWrapper handles unmarshaling files wrapped under the top-level 'iam:' YAML key.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,10 +19,12 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	redissrv "github.com/alicebob/miniredis/v2/server"
+	"github.com/edsilegxrepo/secretprotector/pkg/libsecsecrets"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/edsilegxrepo/ots/pkg/secsecrets"
 	"github.com/edsilegxrepo/ots/pkg/storage"
 )
 
@@ -862,4 +865,106 @@ func TestRedisClusterZeroMastersAndHashMissErrors(t *testing.T) {
 	require.Error(t, store.(storage.PingChecker).Ping())
 	_, err = store.(storage.HashPurger).PurgeByHash(strings.Repeat("a", 64))
 	require.Error(t, err)
+}
+
+func TestRedisSecretProtectorAndURLGuards(t *testing.T) {
+	clearRedisTestEnv(t)
+
+	rawKey, err := libsecsecrets.GenerateRawKey()
+	require.NoError(t, err)
+	decodedKey, err := libsecsecrets.ResolveKey(t.Context(), rawKey, "", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { secsecrets.ZeroBuffer(decodedKey) })
+
+	ctRedisPass, err := libsecsecrets.Encrypt(t.Context(), "super-redis-secret", decodedKey)
+	require.NoError(t, err)
+	ctSentinelPass, err := libsecsecrets.Encrypt(t.Context(), "super-sentinel-secret", decodedKey)
+	require.NoError(t, err)
+
+	t.Run("rejects inline v1:gcm: and v2:gcm: ciphertexts embedded inside REDIS_URL including base64 slash", func(t *testing.T) {
+		for _, badURL := range []string{
+			"redis://:v1:gcm:abc123@127.0.0.1:6379/0",
+			"redis://:v1:gcm:AbCd/EfGh=@127.0.0.1:6379/0",
+			"redis://:v1%3Agcm%3Aabc123@127.0.0.1:6379/0",
+			"redis://:v2:gcm:AbCd/EfGh=@127.0.0.1:6379/0",
+			"redis+sentinel://127.0.0.1:26379?master=ots&sentinel_password=" + ctSentinelPass,
+			"redis+cluster://127.0.0.1:6379?password=" + ctRedisPass,
+		} {
+			_, _, resolveErr := resolveRedisConfigWithCredentials(badURL, Credentials{})
+			require.ErrorIs(t, resolveErr, secsecrets.ErrEncryptedRedisURL, badURL)
+		}
+	})
+
+	t.Run("direct Credentials enforces RequireEncrypted unless PreResolved is set", func(t *testing.T) {
+		_, _, directPlainErr := resolveRedisConfigWithCredentials("redis://127.0.0.1:6379/0", Credentials{
+			Password:    "plaintext-override", //#nosec:G101 // Negative test input verifying strict rejection
+			HasPassword: true,
+			SecSecrets:  secsecrets.Options{RequireEncrypted: true},
+		})
+		require.ErrorIs(t, directPlainErr, secsecrets.ErrPlaintextSecret)
+
+		_, optPreResolved, preErr := resolveRedisConfigWithCredentials("redis://127.0.0.1:6379/0", Credentials{
+			Password:    "v1:gcm:literal-decrypted-value", //#nosec:G101 // Synthetic test fixture verifying PreResolved passthrough
+			HasPassword: true,
+			PreResolved: true,
+			SecSecrets:  secsecrets.Options{RequireEncrypted: true},
+		})
+		require.NoError(t, preErr)
+		require.NotNil(t, optPreResolved)
+		assert.Equal(t, "v1:gcm:literal-decrypted-value", optPreResolved.Password)
+	})
+
+	t.Run("decrypts REDIS_PASSWORD via env fallback for miniredis RequireAuth without mutating env", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		mr.RequireAuth("super-redis-secret")
+
+		t.Setenv(secsecrets.DefaultKeyEnv, rawKey)
+		t.Setenv("REDIS_PASSWORD", ctRedisPass)
+		t.Setenv("REDIS_URL", "redis://"+mr.Addr()+"/0")
+
+		store, storeErr := New()
+		require.NoError(t, storeErr)
+		t.Cleanup(func() {
+			if cl, ok := store.(interface{ Close() error }); ok {
+				_ = cl.Close()
+			}
+		})
+
+		id, createErr := store.Create([]byte("protected-redis-payload"), time.Minute, 1)
+		require.NoError(t, createErr)
+		got, rem, readErr := store.ReadAndDestroy(id)
+		require.NoError(t, readErr)
+		assert.Equal(t, []byte("protected-redis-payload"), got)
+		assert.Equal(t, 0, rem)
+
+		// Encrypted env var must remain encrypted in process environment.
+		assert.Equal(t, ctRedisPass, os.Getenv("REDIS_PASSWORD"))
+	})
+
+	t.Run("decrypts sentinel env password and enforces strict RequireEncrypted policy", func(t *testing.T) {
+		t.Setenv(secsecrets.DefaultKeyEnv, rawKey)
+		t.Setenv("REDIS_PASSWORD", ctRedisPass)
+		t.Setenv("REDIS_SENTINEL_PASSWORD", ctSentinelPass)
+		t.Setenv("REDIS_MASTER_NAME", "ots-ha")
+		t.Setenv("REDIS_SENTINEL_ADDRS", "127.0.0.1:26379")
+
+		cfg, _, cfgErr := resolveRedisConfigWithCredentials("", Credentials{
+			SecSecrets: secsecrets.Options{RequireEncrypted: true},
+		})
+		require.NoError(t, cfgErr)
+		assert.Equal(t, "super-redis-secret", cfg.password)
+		assert.Equal(t, "super-sentinel-secret", cfg.sentinelPassword)
+
+		t.Setenv("REDIS_PASSWORD", "plaintext-redis-password")
+		_, _, strictErr := resolveRedisConfigWithCredentials("", Credentials{
+			SecSecrets: secsecrets.Options{RequireEncrypted: true},
+		})
+		require.ErrorIs(t, strictErr, secsecrets.ErrPlaintextSecret)
+
+		t.Setenv("REDIS_PASSWORD", "")
+		_, _, inlinePlainErr := resolveRedisConfigWithCredentials("redis://:plaintext@127.0.0.1:6379/0", Credentials{
+			SecSecrets: secsecrets.Options{RequireEncrypted: true},
+		})
+		require.ErrorIs(t, inlinePlainErr, secsecrets.ErrPlaintextSecret)
+	})
 }

@@ -44,6 +44,9 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/auth"
 	"github.com/edsilegxrepo/ots/pkg/customization"
 	"github.com/edsilegxrepo/ots/pkg/metrics"
+	"github.com/edsilegxrepo/ots/pkg/secsecrets"
+	"github.com/edsilegxrepo/ots/pkg/storage/factory"
+	redisstorage "github.com/edsilegxrepo/ots/pkg/storage/redis"
 )
 
 const (
@@ -66,47 +69,58 @@ const (
 )
 
 type serverConfig struct {
-	Customize          string `flag:"customize" default:"" description:"Customize-File to load"`
-	Listen             string `flag:"listen" default:":3000" description:"IP/Port to listen on"`
-	LogRequests        bool   `flag:"log-requests" default:"true" description:"Enable request logging"`
-	LogLevel           string `flag:"log-level" default:"info" description:"Set log level (debug, info, warning, error)"`
-	LogFilePath        string `flag:"log-file-path" default:"" description:"Path to file for appending log output (e.g. /var/log/ots.log)"`
-	LogFormat          string `flag:"log-format" default:"text" description:"Set log output format (text, json, ndjson)"`
-	AuditLogPath       string `flag:"log" default:"" description:"Path to append-only NDJSON audit log file"`
-	AuditLogBufferSize int    `flag:"log-buffer-size" default:"10000" description:"Asynchronous audit event buffer capacity"`
-	AuditFailClosed    bool   `flag:"audit-fail-closed" default:"false" description:"Reject requests with 503 if audit log buffer is full or write fails"`
-	SecretExpiry       int64  `flag:"secret-expiry" default:"86400" description:"Maximum expiry of the stored secrets in seconds"`
-	StorageType        string `flag:"storage-type" default:"mem" description:"Storage to use for putting secrets to"`
-	VersionAndExit     bool   `flag:"version" default:"false" description:"Print version information and exit"`
-	EnableTLS          bool   `flag:"enable-tls" default:"false" description:"Enable HTTPS/TLS"`
-	CertFile           string `flag:"cert-file" default:"" description:"Path to the TLS certificate file"`
-	KeyFile            string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
-	IAMConfigFile      string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
-	UserRateLimit      int    `flag:"user-rate-limit" default:"0" description:"Maximum secret creations per minute per authenticated user (0 = disabled or IAM policy)"`
-	SMTPEnabled        bool   `flag:"smtp-enabled" default:"false" description:"Enable standalone server-side Dual-Channel (#secret_id only) SMTP notifications"`
-	SMTPHost           string `flag:"smtp-host" default:"" description:"SMTP relay host"`
-	SMTPPort           int    `flag:"smtp-port" default:"587" description:"SMTP relay port"`
-	SMTPUsername       string `flag:"smtp-username" default:"" description:"Optional SMTP AUTH username (omit for subnet-based NO-AUTH relay)"`
-	SMTPPassword       string `flag:"smtp-password" default:"" description:"Optional SMTP AUTH password"` //#nosec:G117 // CLI/env SMTP credential
-	SMTPFrom           string `flag:"smtp-from" default:"" description:"SMTP From sender address"`
-	SMTPBaseURL        string `flag:"smtp-external-base-url" default:"" description:"Canonical HTTPS base URL used in Channel-1 emails"`
-	SMTPAllowedDomains string `flag:"smtp-allowed-domains" default:"" description:"Comma-separated recipient domain allowlist"`
-	SMTPAllowUnauth    bool   `flag:"smtp-allow-unauthenticated" default:"false" description:"Allow /api/notify/email without OTS login when IAM is enabled"`
-	SMTPAllowOpenRcpts bool   `flag:"smtp-allow-open-recipients" default:"false" description:"Allow unauthenticated SMTP without allowedRecipientDomains (open relay risk)"`
-	SMTPRequireTLS     bool   `flag:"smtp-require-tls" default:"false" description:"Require STARTTLS or ImplicitTLS even when SMTP AUTH is disabled"`
-	SMTPImplicitTLS    bool   `flag:"smtp-implicit-tls" default:"false" description:"Connect to SMTP relay over implicit TLS (SMTPS port 465)"`
-	SMTPInsecureTLS    bool   `flag:"smtp-allow-insecure-tls" default:"false" description:"Skip SMTP TLS certificate verification (lab/self-signed relays only)"`
+	Customize               string `flag:"customize" default:"" description:"Customize-File to load"`
+	Listen                  string `flag:"listen" default:":3000" description:"IP/Port to listen on"`
+	LogRequests             bool   `flag:"log-requests" default:"true" description:"Enable request logging"`
+	LogLevel                string `flag:"log-level" default:"info" description:"Set log level (debug, info, warning, error)"`
+	LogFilePath             string `flag:"log-file-path" default:"" description:"Path to file for appending log output (e.g. /var/log/ots.log)"`
+	LogFormat               string `flag:"log-format" default:"text" description:"Set log output format (text, json, ndjson)"`
+	AuditLogPath            string `flag:"log" default:"" description:"Path to append-only NDJSON audit log file"`
+	AuditLogBufferSize      int    `flag:"log-buffer-size" default:"10000" description:"Asynchronous audit event buffer capacity"`
+	AuditFailClosed         bool   `flag:"audit-fail-closed" default:"false" description:"Reject requests with 503 if audit log buffer is full or write fails"`
+	SecretExpiry            int64  `flag:"secret-expiry" default:"86400" description:"Maximum expiry of the stored secrets in seconds"`
+	StorageType             string `flag:"storage-type" default:"mem" description:"Storage to use for putting secrets to"`
+	VersionAndExit          bool   `flag:"version" default:"false" description:"Print version information and exit"`
+	EnableTLS               bool   `flag:"enable-tls" default:"false" description:"Enable HTTPS/TLS"`
+	CertFile                string `flag:"cert-file" default:"" description:"Path to the TLS certificate file"`
+	KeyFile                 string `flag:"key-file" default:"" description:"Path to the TLS private key file"`
+	IAMConfigFile           string `flag:"iam-config" default:"" description:"Path to iam.yaml configuration file"`
+	MasterKeyFile           string `flag:"master-key-file" default:"" description:"Path to SecretProtector master key file"`
+	RequireEncryptedSecrets bool   `flag:"require-encrypted-secrets" default:"false" description:"Require v1:gcm: encryption for all configured secrets"`
+	masterKeyFileSet        bool
+	UserRateLimit           int    `flag:"user-rate-limit" default:"0" description:"Maximum secret creations per minute per authenticated user (0 = disabled or IAM policy)"`
+	SMTPEnabled             bool   `flag:"smtp-enabled" default:"false" description:"Enable standalone server-side Dual-Channel (#secret_id only) SMTP notifications"`
+	SMTPHost                string `flag:"smtp-host" default:"" description:"SMTP relay host"`
+	SMTPPort                int    `flag:"smtp-port" default:"587" description:"SMTP relay port"`
+	SMTPUsername            string `flag:"smtp-username" default:"" description:"Optional SMTP AUTH username (omit for subnet-based NO-AUTH relay)"`
+	SMTPPassword            string `flag:"smtp-password" default:"" description:"Optional SMTP AUTH password"` //#nosec:G117 // CLI/env SMTP credential
+	SMTPFrom                string `flag:"smtp-from" default:"" description:"SMTP From sender address"`
+	SMTPBaseURL             string `flag:"smtp-external-base-url" default:"" description:"Canonical HTTPS base URL used in Channel-1 emails"`
+	SMTPAllowedDomains      string `flag:"smtp-allowed-domains" default:"" description:"Comma-separated recipient domain allowlist"`
+	SMTPAllowUnauth         bool   `flag:"smtp-allow-unauthenticated" default:"false" description:"Allow /api/notify/email without OTS login when IAM is enabled"`
+	SMTPAllowOpenRcpts      bool   `flag:"smtp-allow-open-recipients" default:"false" description:"Allow unauthenticated SMTP without allowedRecipientDomains (open relay risk)"`
+	SMTPRequireTLS          bool   `flag:"smtp-require-tls" default:"false" description:"Require STARTTLS or ImplicitTLS even when SMTP AUTH is disabled"`
+	SMTPImplicitTLS         bool   `flag:"smtp-implicit-tls" default:"false" description:"Connect to SMTP relay over implicit TLS (SMTPS port 465)"`
+	SMTPInsecureTLS         bool   `flag:"smtp-allow-insecure-tls" default:"false" description:"Skip SMTP TLS certificate verification (lab/self-signed relays only)"`
 }
 
 // Server encapsulates runtime HTTP dependencies without relying on implicit package state inside handlers.
 type Server struct {
-	cfg         serverConfig
-	cust        customization.Customize
-	assets      fsStack
-	indexTpl    *template.Template
-	api         *APIServer
-	logger      *slog.Logger
-	metricsNets []*net.IPNet
+	cfg             serverConfig
+	cust            customization.Customize
+	assets          fsStack
+	indexTpl        *template.Template
+	api             *APIServer
+	logger          *slog.Logger
+	metricsNets     []*net.IPNet
+	resolvedIAMCfg  *auth.IAMConfig
+	secretsResolved bool
+}
+
+type resolvedRuntimeSecrets struct {
+	iamCfg       *auth.IAMConfig
+	redisCreds   redisstorage.Credentials
+	smtpPassword string //#nosec:G117 // Unwrapped runtime credential
 }
 
 var (
@@ -205,12 +219,14 @@ func parseFlags() error {
 	flagSet.StringVar(&cfg.CertFile, "cert-file", getEnvOrDefault("CERT_FILE", ""), "Path to TLS cert")
 	flagSet.StringVar(&cfg.KeyFile, "key-file", getEnvOrDefault("KEY_FILE", ""), "Path to TLS key")
 	flagSet.StringVar(&cfg.IAMConfigFile, "iam-config", getEnvOrDefault("IAM_CONFIG", ""), "Path to IAM config file")
+	flagSet.StringVar(&cfg.MasterKeyFile, "master-key-file", "", "Path to SecretProtector master key file")
+	flagSet.BoolVar(&cfg.RequireEncryptedSecrets, "require-encrypted-secrets", getEnvOrDefaultBool(secsecrets.StrictEnv, false), "Require v1:gcm: encryption for all configured secrets")
 	flagSet.IntVar(&cfg.UserRateLimit, "user-rate-limit", int(getEnvOrDefaultInt64("OTS_USER_RATE_LIMIT", 0)), "Maximum secret creations per minute per authenticated user")
 	flagSet.BoolVar(&cfg.SMTPEnabled, "smtp-enabled", getEnvOrDefaultBool("SMTP_ENABLED", false), "Enable standalone server-side Dual-Channel SMTP notifications")
 	flagSet.StringVar(&cfg.SMTPHost, "smtp-host", getEnvOrDefault("SMTP_HOST", ""), "SMTP relay host")
 	flagSet.IntVar(&cfg.SMTPPort, "smtp-port", int(getEnvOrDefaultInt64("SMTP_PORT", defaultSMTPFlagPort)), "SMTP relay port")
 	flagSet.StringVar(&cfg.SMTPUsername, "smtp-username", getEnvOrDefault("SMTP_USERNAME", ""), "Optional SMTP AUTH username")
-	flagSet.StringVar(&cfg.SMTPPassword, "smtp-password", getEnvOrDefault("SMTP_PASSWORD", ""), "Optional SMTP AUTH password")
+	flagSet.StringVar(&cfg.SMTPPassword, "smtp-password", "", "Optional SMTP AUTH password (or set SMTP_PASSWORD env var)")
 	flagSet.StringVar(&cfg.SMTPFrom, "smtp-from", getEnvOrDefault("SMTP_FROM", ""), "SMTP From sender address")
 	flagSet.StringVar(&cfg.SMTPBaseURL, "smtp-external-base-url", getEnvOrDefault("SMTP_EXTERNAL_BASE_URL", ""), "Canonical HTTPS base URL for Channel-1 links")
 	flagSet.StringVar(&cfg.SMTPAllowedDomains, "smtp-allowed-domains", getEnvOrDefault("SMTP_ALLOWED_RECIPIENT_DOMAINS", ""), "Comma-separated recipient domain allowlist")
@@ -223,6 +239,21 @@ func parseFlags() error {
 	if !flag.Parsed() {
 		if err := flagSet.Parse(os.Args[1:]); err != nil {
 			return fmt.Errorf("parsing flags: %w", err)
+		}
+		var smtpPassSet bool
+		flagSet.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "master-key-file":
+				cfg.masterKeyFileSet = true
+			case "smtp-password":
+				smtpPassSet = true
+			}
+		})
+		if !cfg.masterKeyFileSet {
+			cfg.MasterKeyFile = getEnvOrDefault(secsecrets.KeyFileEnv, "")
+		}
+		if !smtpPassSet {
+			cfg.SMTPPassword = os.Getenv("SMTP_PASSWORD")
 		}
 	}
 	return nil
@@ -373,9 +404,18 @@ func startAndServe(logger *slog.Logger) int {
 	log := ensureLogger(logger)
 	collector := metrics.New()
 
-	store, err := getStorageByType(cfg.StorageType)
+	runtimeSecrets, exitCode, secErr := resolveStartupSecrets(cfg)
+	if secErr != nil {
+		log.Error("resolving encrypted configuration secrets", "error", secErr)
+		return exitCode
+	}
+
+	store, err := getStorageWithRedisCredentials(cfg.StorageType, runtimeSecrets.redisCreds)
 	if err != nil {
 		log.Error("initializing storage", "error", err)
+		if errors.Is(err, secsecrets.ErrEncryptedRedisURL) || errors.Is(err, secsecrets.ErrPlaintextSecret) {
+			return ExitAuthError
+		}
 		return ExitStorageError
 	}
 	defer func() {
@@ -386,30 +426,17 @@ func startAndServe(logger *slog.Logger) int {
 		}
 	}()
 
-	var auditLog *audit.Logger
-	if cfg.AuditLogPath != "" {
-		var auditErr error
-		auditLog, auditErr = audit.New(audit.Config{
-			LogPath:    cfg.AuditLogPath,
-			BufferSize: cfg.AuditLogBufferSize,
-			FailClosed: cfg.AuditFailClosed,
-			Logger:     log,
-			OnDrop:     collector.CountAuditEventDropped,
-		})
-		if auditErr != nil {
-			log.Error("initializing NDJSON audit log", "path", cfg.AuditLogPath, "error", auditErr)
-			return ExitFileIOError
-		}
+	auditLog, auditCode, auditErr := initServerAuditLog(log, collector)
+	if auditErr != nil {
+		log.Error("initializing NDJSON audit log", "path", cfg.AuditLogPath, "error", auditErr)
+		return auditCode
+	}
+	if auditLog != nil {
 		defer func() {
 			if closeErr := auditLog.Close(); closeErr != nil {
 				log.Error("closing audit log cleanly", "error", closeErr)
 			}
 		}()
-		log.Info("Enterprise NDJSON audit logging enabled",
-			"path", cfg.AuditLogPath,
-			"buffer_size", auditLog.BufferSize(),
-			"fail_closed", cfg.AuditFailClosed,
-		)
 	}
 
 	api := NewAPIWithLogger(store, collector, log)
@@ -419,7 +446,7 @@ func startAndServe(logger *slog.Logger) int {
 		api.SetAuditLogger(auditLog)
 	}
 
-	hdl, exitCode, err := setupHTTPHandler(api)
+	hdl, exitCode, err := setupHTTPHandlerWithSecrets(api, runtimeSecrets)
 	if err != nil {
 		log.Error("configuring HTTP handler and IAM auth", "error", err)
 		return exitCode
@@ -548,6 +575,124 @@ func newDefaultServer(api *APIServer) *Server {
 
 func setupHTTPHandler(api *APIServer) (http.Handler, int, error) {
 	return newDefaultServer(api).handler()
+}
+
+func setupHTTPHandlerWithSecrets(api *APIServer, runtimeSecrets resolvedRuntimeSecrets) (http.Handler, int, error) {
+	srv := newDefaultServer(api)
+	srv.cfg.SMTPPassword = runtimeSecrets.smtpPassword
+	srv.resolvedIAMCfg = runtimeSecrets.iamCfg
+	srv.secretsResolved = true
+	return srv.handler()
+}
+
+func initServerAuditLog(log *slog.Logger, collector *metrics.Collector) (*audit.Logger, int, error) {
+	if cfg.AuditLogPath == "" {
+		return nil, ExitSuccess, nil
+	}
+	auditLog, err := audit.New(audit.Config{
+		LogPath:    cfg.AuditLogPath,
+		BufferSize: cfg.AuditLogBufferSize,
+		FailClosed: cfg.AuditFailClosed,
+		Logger:     log,
+		OnDrop:     collector.CountAuditEventDropped,
+	})
+	if err != nil {
+		return nil, ExitFileIOError, fmt.Errorf("creating audit logger: %w", err)
+	}
+	log.Info("Enterprise NDJSON audit logging enabled",
+		"path", cfg.AuditLogPath,
+		"buffer_size", auditLog.BufferSize(),
+		"fail_closed", cfg.AuditFailClosed,
+	)
+	return auditLog, ExitSuccess, nil
+}
+
+func loadIAMConfigFile(path string) (auth.IAMConfig, error) {
+	// #nosec G304 -- Operator-configured --iam-config YAML file path
+	iamData, err := os.ReadFile(path)
+	if err != nil {
+		return auth.IAMConfig{}, fmt.Errorf("reading iam-config file '%s': %w", path, err)
+	}
+	iamCfg, err := auth.LoadIAMConfig(iamData)
+	if err != nil {
+		return auth.IAMConfig{}, fmt.Errorf("parsing iam-config YAML '%s': %w", path, err)
+	}
+	return iamCfg, nil
+}
+
+func buildSecSecretsOptions(sc serverConfig, iamCfg *auth.IAMConfig) secsecrets.Options {
+	keyFile := strings.TrimSpace(sc.MasterKeyFile)
+	explicit := keyFile != ""
+	suppressEnvRef := sc.masterKeyFileSet && keyFile == ""
+	if !explicit && !suppressEnvRef && iamCfg != nil {
+		keyFile = strings.TrimSpace(iamCfg.MasterKeyFile)
+	}
+	return secsecrets.Options{
+		MasterKeyFile:     keyFile,
+		ExplicitKeyFile:   explicit,
+		SuppressEnvKeyRef: suppressEnvRef,
+		RequireEncrypted:  sc.RequireEncryptedSecrets || (iamCfg != nil && iamCfg.RequireEncryptedSecrets),
+	}
+}
+
+func appendIAMSecretTargets(targets []secsecrets.FieldTarget, iamCfg *auth.IAMConfig) []secsecrets.FieldTarget {
+	if iamCfg == nil {
+		return targets
+	}
+	targets = append(targets,
+		secsecrets.FieldTarget{Name: "iam.connectors.oidc.clientSecret", Value: &iamCfg.Connectors.OIDC.ClientSecret},
+		secsecrets.FieldTarget{Name: "iam.notifications.smtp.password", Value: &iamCfg.Notifications.SMTP.Password},
+		secsecrets.FieldTarget{Name: "iam.notifications.smtp.notifySigningSecret", Value: &iamCfg.Notifications.SMTP.NotifySigningSecret},
+		secsecrets.FieldTarget{Name: "iam.notifications.readReceipts.signingSecret", Value: &iamCfg.Notifications.ReadReceipts.SigningSecret},
+	)
+	for i := range iamCfg.Notifications.Webhooks {
+		targets = append(targets, secsecrets.FieldTarget{
+			Name:  fmt.Sprintf("iam.notifications.webhooks[%d].secret", i),
+			Value: &iamCfg.Notifications.Webhooks[i].Secret,
+		})
+	}
+	return targets
+}
+
+func resolveStartupSecrets(sc serverConfig) (resolvedRuntimeSecrets, int, error) {
+	out := resolvedRuntimeSecrets{smtpPassword: sc.SMTPPassword}
+	if sc.IAMConfigFile != "" {
+		loaded, err := loadIAMConfigFile(sc.IAMConfigFile)
+		if err != nil {
+			return resolvedRuntimeSecrets{}, ExitConfigError, err
+		}
+		out.iamCfg = &loaded
+	}
+
+	secOpts := buildSecSecretsOptions(sc, out.iamCfg)
+	targets := []secsecrets.FieldTarget{
+		{Name: "smtp-password", Value: &out.smtpPassword},
+	}
+
+	var redisPass, sentinelPass string
+	if factory.IsRedisStorage(sc.StorageType) {
+		redisPass = os.Getenv("REDIS_PASSWORD")
+		sentinelPass = os.Getenv("REDIS_SENTINEL_PASSWORD")
+		targets = append(targets,
+			secsecrets.FieldTarget{Name: "REDIS_PASSWORD", Value: &redisPass},
+			secsecrets.FieldTarget{Name: "REDIS_SENTINEL_PASSWORD", Value: &sentinelPass},
+		)
+	}
+	targets = appendIAMSecretTargets(targets, out.iamCfg)
+
+	if err := secsecrets.ResolveFields(context.Background(), secOpts, targets); err != nil {
+		return resolvedRuntimeSecrets{}, ExitAuthError, fmt.Errorf("resolving protected secrets: %w", err)
+	}
+
+	out.redisCreds = redisstorage.Credentials{
+		Password:            redisPass,
+		HasPassword:         redisPass != "",
+		SentinelPassword:    sentinelPass,
+		HasSentinelPassword: sentinelPass != "",
+		PreResolved:         true,
+		SecSecrets:          secOpts,
+	}
+	return out, ExitSuccess, nil
 }
 
 func assetDelivery(w http.ResponseWriter, r *http.Request) {
@@ -717,10 +862,20 @@ func (s *Server) handler() (http.Handler, int, error) {
 			return nil, code, iamErr
 		}
 		hdl = iamHdl
-	} else if s.api != nil && (s.cfg.SMTPEnabled || strings.TrimSpace(s.cfg.SMTPHost) != "") {
-		notifCfg := mergeNotificationsConfig(auth.NotificationsConfig{}, s.cfg)
-		if notifyErr := s.api.ConfigureNotificationsWithAuth(notifCfg, false); notifyErr != nil {
-			return nil, ExitConfigError, fmt.Errorf("configuring standalone SMTP notifications: %w", notifyErr)
+	} else {
+		if !s.secretsResolved && s.cfg.SMTPPassword != "" {
+			if err := secsecrets.ResolveFields(context.Background(), buildSecSecretsOptions(s.cfg, nil), []secsecrets.FieldTarget{
+				{Name: "smtp-password", Value: &s.cfg.SMTPPassword},
+			}); err != nil {
+				return nil, ExitAuthError, fmt.Errorf("resolving protected SMTP secret: %w", err)
+			}
+			s.secretsResolved = true
+		}
+		if s.api != nil && (s.cfg.SMTPEnabled || strings.TrimSpace(s.cfg.SMTPHost) != "") {
+			notifCfg := mergeNotificationsConfig(auth.NotificationsConfig{}, s.cfg)
+			if notifyErr := s.api.ConfigureNotificationsWithAuth(notifCfg, false); notifyErr != nil {
+				return nil, ExitConfigError, fmt.Errorf("configuring standalone SMTP notifications: %w", notifyErr)
+			}
 		}
 	}
 
@@ -748,13 +903,25 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
-	iamData, err := os.ReadFile(s.cfg.IAMConfigFile)
-	if err != nil {
-		return nil, ExitConfigError, fmt.Errorf("reading iam-config file '%s': %w", s.cfg.IAMConfigFile, err)
+	var iamCfg auth.IAMConfig
+	if s.resolvedIAMCfg != nil {
+		iamCfg = *s.resolvedIAMCfg
+	} else {
+		loaded, err := loadIAMConfigFile(s.cfg.IAMConfigFile)
+		if err != nil {
+			return nil, ExitConfigError, err
+		}
+		iamCfg = loaded
 	}
-	iamCfg, err := auth.LoadIAMConfig(iamData)
-	if err != nil {
-		return nil, ExitConfigError, fmt.Errorf("parsing iam-config YAML '%s': %w", s.cfg.IAMConfigFile, err)
+	if !s.secretsResolved {
+		secOpts := buildSecSecretsOptions(s.cfg, &iamCfg)
+		targets := appendIAMSecretTargets([]secsecrets.FieldTarget{
+			{Name: "smtp-password", Value: &s.cfg.SMTPPassword},
+		}, &iamCfg)
+		if err := secsecrets.ResolveFields(context.Background(), secOpts, targets); err != nil {
+			return nil, ExitAuthError, fmt.Errorf("resolving protected IAM/SMTP secrets: %w", err)
+		}
+		s.secretsResolved = true
 	}
 	localAuth, err := resolveLocalAuthenticator(iamCfg, s.logger)
 	if err != nil {

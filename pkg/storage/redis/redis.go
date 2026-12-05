@@ -80,12 +80,17 @@ return data
 // New returns a new Redis backed storage using storageURL when provided or REDIS_URL/env fallback.
 // Supports Standalone (redis://, rediss://), Sentinel (redis+sentinel://), and Cluster (redis+cluster://).
 func New(storageURL ...string) (storage.Storage, error) {
+	return NewWithCredentials(Credentials{}, storageURL...)
+}
+
+// NewWithCredentials returns a Redis backed storage using explicit Credentials overrides and SecretProtector policy options.
+func NewWithCredentials(creds Credentials, storageURL ...string) (storage.Storage, error) {
 	rawURL := ""
 	if len(storageURL) > 0 {
 		rawURL = strings.TrimSpace(storageURL[0])
 	}
 
-	conn, err := newUniversalRedisClient(rawURL)
+	conn, err := newUniversalRedisClientWithCredentials(rawURL, creds)
 	if err != nil {
 		return nil, err
 	}

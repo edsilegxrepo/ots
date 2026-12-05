@@ -3,6 +3,17 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.5] - 2026-12-01
+
+### Added
+- **Local Secret Protection at Rest (`pkg/secsecrets`, `main.go`, `pkg/auth/identity.go`, `pkg/storage/redis`, `pkg/storage/factory`):**
+  - Integrated `github.com/edsilegxrepo/secretprotector` (`v0.0.6` / `pkg/libsecsecrets` AES-256-GCM `v1:gcm:`) with `--master-key-file` / `SECRETPROTECTOR_KEY_FILE`, `SECRETPROTECTOR_MASTER_KEY`, fallback `iam.masterKeyFile`, and strict `--require-encrypted-secrets` / `SECRETPROTECTOR_STRICT` / `iam.requireEncryptedSecrets` enforcement.
+  - Added `pkg/secsecrets` to unwrap `iam.connectors.oidc.clientSecret`, `iam.notifications.smtp.password`, `--smtp-password` / `SMTP_PASSWORD`, `iam.notifications.smtp.notifySigningSecret`, `iam.notifications.readReceipts.signingSecret`, `iam.notifications.webhooks[].secret`, `REDIS_PASSWORD`, and `REDIS_SENTINEL_PASSWORD` cleanly in memory at startup prior to storage and HTTP initialization (`ExitAuthError = 5` on failure), scrubbing keys and transient plaintext byte slices with `ZeroBuffer` and never writing plaintext back into `os.Environ` or `--help` defaults.
+  - Added `redis.NewWithCredentials` / `factory.CreateStorageEngineWithRedisCredentials` (`Credentials.PreResolved`), rejected `v1:gcm:` and unsupported `v<N>:<alg>:` ciphertexts inside `REDIS_URL` (`secsecrets.ErrEncryptedRedisURL`, including Base64 `/` userinfo parsing), and blocked unencrypted `REDIS_URL` credentials in strict mode.
+  - Added comprehensive unit and real `cmd/secretprotector` → `ots` E2E interoperability suites (`pkg/secsecrets/secsecrets_test.go`, `pkg/storage/redis/redis_test.go`, `secret_protection_test.go`, `secret_protection_e2e_test.go`) and updated [README.md](README.md), [SECURITY.md](SECURITY.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/AUTH.md](docs/AUTH.md), [docs/TODO.md](docs/TODO.md), and [tools/ots.sysconfig](tools/ots.sysconfig).
+
+---
+
 ## [v1.60.4] - 2026-12-01
 
 ### Added

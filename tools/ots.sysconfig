@@ -24,7 +24,8 @@ ENABLE_TLS="false"
 #   memcached                    - Memcached (uses MEMCACHED_SERVERS or memcached://host1:11211,host2:11211)
 STORAGE_TYPE="mem"
 # Redis connection string (Standalone: redis://..., Sentinel: rediss+sentinel://s1:26379,s2:26379/0?master=mymaster, Cluster: rediss+cluster://n1:6379,n2:6379)
-# REDIS_URL="redis://default:__PASSWORD__@127.0.0.1:6379/0"
+# Supply passwords via REDIS_PASSWORD / REDIS_SENTINEL_PASSWORD (v1:gcm:... supported); do not embed ciphertexts in REDIS_URL.
+# REDIS_URL="redis://127.0.0.1:6379/0"
 # Alternative Sentinel / Cluster env-var configuration when STORAGE_TYPE="redis" and REDIS_URL is unset:
 # REDIS_MASTER_NAME="mymaster"
 # REDIS_SENTINEL_ADDRS="sentinel1:26379,sentinel2:26379"
@@ -46,6 +47,12 @@ STORAGE_TYPE="mem"
 CUSTOMIZE="/etc/ots/config.yaml"
 # Path to IAM authentication/RBAC YAML configuration file (optional)
 # IAM_CONFIG="/etc/ots/iam.yaml"
+# SecretProtector master key & strict mode (encrypts OIDC/SMTP/webhook/receipt/Redis secrets at rest)
+# SECRETPROTECTOR_KEY_FILE="/etc/ots/secretprotector.key"
+# SECRETPROTECTOR_MASTER_KEY=""
+# SECRETPROTECTOR_STRICT="false"
+# Standalone SMTP AUTH password (supports v1:gcm:... SecretProtector ciphertext)
+# SMTP_PASSWORD=""
 # Default maximum secret lifetime in seconds (default 86400 = 24h; 604800 = 7d; 0 = unlimited)
 SECRET_EXPIRY="604800"
 

@@ -102,6 +102,8 @@ OTS enforces a strict **Two-File Architecture** for Identity & Access Management
 # -----------------------------------------------------------------------------
 iam:
   enabled: true
+  masterKeyFile: "/etc/ots/secretprotector.key" # Fallback key file if SECRETPROTECTOR_MASTER_KEY and --master-key-file/SECRETPROTECTOR_KEY_FILE are unset
+  requireEncryptedSecrets: false              # Set true to reject non-empty plaintext credentials lacking v1:gcm: prefix
   
   # Endpoints requiring authentication
   protectedEndpoints:
@@ -192,7 +194,7 @@ users:
       enabled: true
       issuer: "https://idp.example.com/oauth2/default"
       clientId: "ots-web-client"
-      clientSecret: "" # Leave empty for public PKCE clients
+      clientSecret: "v1:gcm:..." # Plaintext or SecretProtector AES-256-GCM ciphertext (leave empty for public PKCE clients)
       # Strongly recommended in production behind reverse proxies so callback URL derivation
       # never depends on incoming Host / X-Forwarded-Host headers.
       redirectUrl: "https://ots.example.com/api/auth/oidc/callback"
@@ -443,6 +445,7 @@ iam:
 | Threat / Vector | Risk Level | Mitigation Strategy |
 | :--- | :--- | :--- |
 | **Header Spoofing (`Remote-User`)** | High | `pkg/auth/forwardauth` rejects headers unless client IP matches `trustedProxies`. |
+| **Plaintext Credentials in Config / Env** | High | `pkg/secsecrets` (`github.com/edsilegxrepo/secretprotector`) decrypts `v1:gcm:` secrets in memory with OS permission/location guards, `ZeroBuffer` scrubbing, and strict `--require-encrypted-secrets` mode. |
 | **Plaintext Password Leaks in CLI** | High | `ots-cli user add` reads passwords via `--password-stdin` or generates a CSPRNG password; never accepts passwords via CLI flags. |
 | **Password Hash Brute-Forcing** | High | Uses OWASP-recommended **Argon2id** (`m=64MB, t=3, p=4`). |
 | **Session Hijacking / CSRF** | High | CSPRNG opaque session cookies (`HttpOnly; SameSite=Lax`, `Secure` dynamically gated on TLS / trusted `X-Forwarded-Proto`) paired with Go stdlib `http.NewCrossOriginProtection()`. |

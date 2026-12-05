@@ -123,7 +123,8 @@ sequenceDiagram
 - **`main.go` & `helpers.go`**: Parses CLI flags via standard `flag` with `os.Getenv` fallbacks, configures `log/slog`, sets up CORS and security headers via custom `CSP`, provides layered filesystem asset resolution (`fsStack`), serves gzip compression (`gzipMiddleware`) and request logging (`httpLoggerMiddleware`), embeds static web assets, and launches HTTP server listeners (`http.ServeMux`).
 - **`api.go` (`APIServer`)**: Orchestrates `/api/create`, `/api/create/raw`, `/api/get/{id}`, `/api/settings`, `/healthz`, and `/isWritable`.
 - **`ratelimit.go` (`ipRateLimiter`)**: Thread-safe sliding window rate limiter tracking request timestamps per client IP.
-- **`pkg/auth`**: Decoupled Identity & Access Management subsystem providing `ForwardAuth` proxy header trust, `Local` Argon2id password verification (`users.yaml`), and `RBAC` policy evaluation (`allowedGroups`).
+- **`pkg/auth`**: Decoupled Identity & Access Management subsystem providing `ForwardAuth` proxy header trust, `Local` Argon2id password verification (`users.yaml`), `OIDC` federation, and `RBAC` policy evaluation (`allowedGroups`, `adminGroups`, `featurePolicies`).
+- **`pkg/secsecrets`**: Wrapper around `github.com/edsilegxrepo/secretprotector/pkg/libsecsecrets` that unwraps `v1:gcm:` configuration and environment secrets in memory at startup (`Start-of-process` before Redis/IAM/SMTP initialization) and scrubs key and plaintext buffers via `ZeroBuffer`.
 - **`pkg/customization` (`Customize`)**: Resolves operator settings, default expiry choices, and expands group extension aliases (`@images`, `@office`, `@archives`, `@packages`, `@binaries`).
 - **`pkg/client` (`crypto.go`, `otsMeta.go`, `client.go`)**: Pure Go `1.27+` binary Cryptographic Client SDK providing `OTSGCM2` (AES-256-GCM + 1-pass HKDF-SHA256 + 35-byte header AAD), `OTSM2` binary envelope serialization, and programmatic `Create`, `CreateWithOpts`, `Fetch`, `FetchWithKey`, and `SplitSecretURL` methods over `/api/create/raw` and `Accept: application/octet-stream`.
 - **`cmd/ots-cli`**: Standalone CLI client providing secret note creation (`create`), retrieval (`fetch`), immediate destruction (`burn`), server settings & allowed extension queries (`info`), CSPRNG password generation (`genpass`), and `ots-cli user` user directory management (`add`, `list`, `disable`, `delete`).
@@ -156,6 +157,7 @@ graph TD
         CLIModule["cmd/ots-cli<br/>(Standalone CLI Utility)"]
         ClientModule["pkg/client<br/>(Cryptographic Client SDK)"]
         CustModule["pkg/customization<br/>(Customization & Extensions)"]
+        SecModule["pkg/secsecrets<br/>(SecretProtector Unwrapper)"]
         MetricsModule["pkg/metrics<br/>(Prometheus Telemetry)"]
         StorageMem["pkg/storage/memory<br/>(In-Memory Store)"]
         StorageRedis["pkg/storage/redis<br/>(Redis Distributed Store)"]
@@ -168,6 +170,7 @@ graph TD
     subgraph "Standard Library & Third-Party Dependencies"
         Mux["Go stdlib net/http<br/>(HTTP ServeMux Router)"]
         StdCrypto["Go stdlib crypto/hkdf & aes<br/>(OTSGCM2 1-pass HKDF-SHA256 / AES-256-GCM)"]
+        SecProtector["github.com/edsilegxrepo/secretprotector<br/>(AES-256-GCM Config Secrets v0.0.6)"]
         Prometheus["github.com/prometheus/client_golang<br/>(Metrics v1.25.0)"]
         GoRedis["github.com/redis/go-redis/v9<br/>(Redis Client v9.24.1)"]
         SQLiteDriver["modernc.org/sqlite<br/>(Pure Go CGO-Free SQLite v1.63.0)"]
@@ -182,6 +185,8 @@ graph TD
     MainModule --> Slog
     MainModule --> UUID
     MainModule --> CustModule
+    MainModule --> SecModule
+    SecModule --> SecProtector
     MainModule --> MetricsModule
     MainModule --> StorageFactory
     StorageFactory --> StorageMem

@@ -92,20 +92,25 @@ The codebase adheres strictly to Go and TypeScript best practices, enforced by c
 | `--secret-expiry` | `SECRET_EXPIRY` | `int64` | `86400` (24h) | Default secret expiration duration in seconds. |
 | `--customize` | `CUSTOMIZE` | `string` | `""` | Path to operator customization file (`customize.yaml`). |
 | `--log-level` | `LOG_LEVEL` | `string` | `"info"` | Logging verbosity (`"debug"`, `"info"`, `"warn"`, `"error"`). |
-| `--log-requests` | `LOG_REQUESTS` | `bool` | `true` | Enable HTTP request logging via Logrus. |
+| `--log-requests` | `LOG_REQUESTS` | `bool` | `true` | Enable HTTP request logging via Go stdlib `log/slog`. |
 | `--enable-tls` | `ENABLE_TLS` | `bool` | `false` | Enable native HTTPS/TLS server support. |
 | `--cert-file` | `CERT_FILE` | `string` | `""` | Path to TLS certificate file (required when `--enable-tls` is set). |
 | `--key-file` | `KEY_FILE` | `string` | `""` | Path to TLS private key file (required when `--enable-tls` is set). |
+| `--iam-config` | `IAM_CONFIG` | `string` | `""` | Path to enterprise IAM/Notification configuration file (`iam.yaml`). |
+| `--master-key-file` | `SECRETPROTECTOR_KEY_FILE` | `string` | `""` | Path to 32-byte `secretprotector` master key file (`0400`/`0600` on Linux/WSL2; non-`Temp` on Windows) for decrypting `v1:gcm:` secrets (falls back to `SECRETPROTECTOR_MASTER_KEY`, then `iam.masterKeyFile`). |
+| `--require-encrypted-secrets` | `SECRETPROTECTOR_STRICT` | `bool` | `false` | Reject any non-empty plaintext config/env secret lacking a `v1:gcm:` SecretProtector prefix at startup. |
+| `--smtp-password` | `SMTP_PASSWORD` | `string` | `""` | Optional SMTP AUTH password (supports `v1:gcm:...` SecretProtector ciphertexts; never echoed in `--help`). |
 | `--version` | `VERSION` | `bool` | `false` | Print version information and exit. |
 
 ### 4.3 Storage Engine Environment Variables
 
 | Environment Variable | Storage Driver | Data Type | Default Value | Description |
 |---|---|---|---|---|
-| `REDIS_URL` | Redis | `string` | `""` | Connection URL (`redis://<user>:<password>@<host>:<port>/<db_number>`). Required when `--storage-type=redis`. |
+| `REDIS_URL` | Redis | `string` | `""` | Connection URL (`redis://<host>:<port>/<db>`, `redis+sentinel://`, `redis+cluster://`). Required when `--storage-type=redis` without Sentinel/Cluster host env vars. Do not embed `v1:gcm:` ciphertexts inside URLs; use `REDIS_PASSWORD` / `REDIS_SENTINEL_PASSWORD`. |
+| `REDIS_PASSWORD` | Redis | `string` | `""` | Redis password (supports `v1:gcm:...` SecretProtector ciphertexts decrypted in memory without rewriting `os.Environ`). |
+| `REDIS_SENTINEL_PASSWORD` | Redis | `string` | `""` | Redis Sentinel password (supports `v1:gcm:...` SecretProtector ciphertexts). |
 | `REDIS_KEY` | Redis | `string` | `"io.ots.secret"` | Key prefix used for stored secrets in Redis keyspace. |
 | `MEMCACHED_URL` | Memcached | `string` | `"127.0.0.1:11211"` | Host address/port for Memcached daemon cluster. |
-| `STORAGE_URL` | Unified Factory | `string` | `""` | Unified storage DSN (`memory://`, `sqlite://`, `badger://`, `redis://`, `memcached://`). |
 
 ### 4.4 Customization File Settings (`customize.yaml` / `pkg/customization`)
 

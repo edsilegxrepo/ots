@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	redis "github.com/redis/go-redis/v9"
+
+	"github.com/edsilegxrepo/ots/pkg/secsecrets"
 )
 
 const (
@@ -28,6 +31,16 @@ const (
 
 type (
 	redisMode uint8
+
+	// Credentials supplies optional pre-resolved Redis passwords and SecretProtector policy options.
+	Credentials struct {
+		Password            string //#nosec:G117 // Runtime Redis password
+		HasPassword         bool
+		SentinelPassword    string //#nosec:G117 // Runtime Redis Sentinel password
+		HasSentinelPassword bool
+		PreResolved         bool
+		SecSecrets          secsecrets.Options
+	}
 
 	redisParsedConfig struct {
 		mode             redisMode
@@ -50,8 +63,8 @@ type (
 	}
 )
 
-func newUniversalRedisClient(rawURL string) (redis.UniversalClient, error) {
-	cfg, standaloneOpt, err := resolveRedisConfig(rawURL)
+func newUniversalRedisClientWithCredentials(rawURL string, creds Credentials) (redis.UniversalClient, error) {
+	cfg, standaloneOpt, err := resolveRedisConfigWithCredentials(rawURL, creds)
 	if err != nil {
 		return nil, err
 	}
@@ -104,13 +117,13 @@ func newUniversalRedisClient(rawURL string) (redis.UniversalClient, error) {
 	}
 }
 
-func resolveRedisConfig(rawURL string) (redisParsedConfig, *redis.Options, error) {
+func resolveRedisConfigWithCredentials(rawURL string, creds Credentials) (redisParsedConfig, *redis.Options, error) {
 	raw := strings.TrimSpace(rawURL)
 	if raw == "" {
 		raw = strings.TrimSpace(os.Getenv("REDIS_URL"))
 	}
 	if raw == "" {
-		return resolveRedisFromEnv()
+		return resolveRedisFromEnv(creds)
 	}
 
 	normalized := normalizeRedisSchemePrefix(raw)
@@ -122,19 +135,23 @@ func resolveRedisConfig(rawURL string) (redisParsedConfig, *redis.Options, error
 
 	switch scheme {
 	case "redis+sentinel", "rediss+sentinel", "redis-sentinel", "rediss-sentinel":
-		cfg, err := parseMultiHostURI(scheme, rest, redisModeSentinel)
+		cfg, err := parseMultiHostURI(scheme, rest, redisModeSentinel, creds)
 		return cfg, nil, err
 	case "redis+cluster", "rediss+cluster", "redis-cluster", "rediss-cluster":
-		cfg, err := parseMultiHostURI(scheme, rest, redisModeCluster)
+		cfg, err := parseMultiHostURI(scheme, rest, redisModeCluster, creds)
 		return cfg, nil, err
 	case "redis", "rediss":
-		return resolveStandardRedisURI(scheme, normalized, rest)
+		return resolveStandardRedisURI(scheme, normalized, rest, creds)
 	default:
 		if _, err := redis.ParseURL(normalized); err != nil {
 			return redisParsedConfig{}, nil, fmt.Errorf("parsing REDIS_URL: %w", err)
 		}
 		return redisParsedConfig{}, nil, fmt.Errorf("parsing REDIS_URL: unsupported scheme %q", scheme)
 	}
+}
+
+func resolveRedisConfig(rawURL string) (redisParsedConfig, *redis.Options, error) {
+	return resolveRedisConfigWithCredentials(rawURL, Credentials{})
 }
 
 func normalizeRedisSchemePrefix(raw string) string {
@@ -144,7 +161,7 @@ func normalizeRedisSchemePrefix(raw string) string {
 	return raw
 }
 
-func resolveRedisFromEnv() (redisParsedConfig, *redis.Options, error) {
+func resolveRedisFromEnv(creds Credentials) (redisParsedConfig, *redis.Options, error) {
 	masterName := strings.TrimSpace(os.Getenv("REDIS_MASTER_NAME"))
 	sentinelAddrs, err := splitNonEmptyAddrs(os.Getenv("REDIS_SENTINEL_ADDRS"), defaultSentinelPort)
 	if err != nil {
@@ -170,44 +187,51 @@ func resolveRedisFromEnv() (redisParsedConfig, *redis.Options, error) {
 		if dbErr != nil {
 			return redisParsedConfig{}, nil, dbErr
 		}
-		return applyEnvOverrides(redisParsedConfig{
+		cfg, envErr := applyEnvOverrides(redisParsedConfig{
 			mode:          redisModeSentinel,
 			addrs:         sentinelAddrs,
 			masterName:    masterName,
 			db:            db,
 			tlsEnabled:    tlsEnabled,
 			tlsSkipVerify: tlsSkipVerify,
-		}), nil, nil
+		}, creds)
+		if envErr != nil {
+			return redisParsedConfig{}, nil, envErr
+		}
+		return cfg, nil, nil
 	case len(clusterAddrs) > 0:
-		return applyEnvOverrides(redisParsedConfig{
+		cfg, envErr := applyEnvOverrides(redisParsedConfig{
 			mode:          redisModeCluster,
 			addrs:         clusterAddrs,
 			tlsEnabled:    tlsEnabled,
 			tlsSkipVerify: tlsSkipVerify,
-		}), nil, nil
+		}, creds)
+		if envErr != nil {
+			return redisParsedConfig{}, nil, envErr
+		}
+		return cfg, nil, nil
 	default:
 		return redisParsedConfig{}, nil, errors.New("REDIS_URL environment variable not set")
 	}
 }
 
-func resolveStandardRedisURI(scheme, normalized, rest string) (redisParsedConfig, *redis.Options, error) {
+func resolveStandardRedisURI(scheme, normalized, rest string, creds Credentials) (redisParsedConfig, *redis.Options, error) {
 	authority, _, q, err := splitURIAuthorityAndQuery(rest)
 	if err != nil {
 		return redisParsedConfig{}, nil, fmt.Errorf("parsing REDIS_URL: %w", err)
 	}
-	_, hostsPart := splitUserinfoAndHosts(authority)
-	masterInQueryOrEnv := q.Get("master") != "" || q.Get("master_name") != "" || strings.TrimSpace(os.Getenv("REDIS_MASTER_NAME")) != ""
-	clusterFlag := parseQueryBool(q, "cluster")
-	if clusterFlag && (q.Get("master") != "" || q.Get("master_name") != "") {
-		return redisParsedConfig{}, nil, errors.New("parsing REDIS_URL: cannot combine cluster=true with Sentinel master")
+	userinfoRaw, hostsPart := splitUserinfoAndHosts(authority)
+	_, urlPassword := parseUserinfo(userinfoRaw)
+	if err := validateRedisURLNoCiphertext(urlPassword, q); err != nil {
+		return redisParsedConfig{}, nil, err
 	}
 
-	if strings.Contains(hostsPart, ",") || len(q["addr"]) > 0 || masterInQueryOrEnv || clusterFlag {
-		mode := redisModeCluster
-		if masterInQueryOrEnv && !clusterFlag {
-			mode = redisModeSentinel
-		}
-		cfg, parseErr := parseMultiHostURI(scheme, rest, mode)
+	mode, isMultiHost, err := detectMultiHostMode(hostsPart, q)
+	if err != nil {
+		return redisParsedConfig{}, nil, err
+	}
+	if isMultiHost {
+		cfg, parseErr := parseMultiHostURI(scheme, rest, mode, creds)
 		return cfg, nil, parseErr
 	}
 
@@ -215,18 +239,46 @@ func resolveStandardRedisURI(scheme, normalized, rest string) (redisParsedConfig
 	if err != nil {
 		return redisParsedConfig{}, nil, fmt.Errorf("parsing REDIS_URL: %w", err)
 	}
-	if err := applyStandaloneEnvOverrides(opt); err != nil {
+	if err := applyStandaloneEnvOverrides(opt, creds); err != nil {
 		return redisParsedConfig{}, nil, err
 	}
 	return redisParsedConfig{mode: redisModeStandalone}, opt, nil
 }
 
-func applyStandaloneEnvOverrides(opt *redis.Options) error {
+func detectMultiHostMode(hostsPart string, q url.Values) (redisMode, bool, error) {
+	hasQueryMaster := q.Get("master") != "" || q.Get("master_name") != ""
+	masterInQueryOrEnv := hasQueryMaster || strings.TrimSpace(os.Getenv("REDIS_MASTER_NAME")) != ""
+	clusterFlag := parseQueryBool(q, "cluster")
+	if clusterFlag && hasQueryMaster {
+		return 0, false, errors.New("parsing REDIS_URL: cannot combine cluster=true with Sentinel master")
+	}
+	isMultiHost := strings.Contains(hostsPart, ",") || len(q["addr"]) > 0 || masterInQueryOrEnv || clusterFlag
+	if !isMultiHost {
+		return 0, false, nil
+	}
+	if masterInQueryOrEnv && !clusterFlag {
+		return redisModeSentinel, true, nil
+	}
+	return redisModeCluster, true, nil
+}
+
+func applyStandaloneEnvOverrides(opt *redis.Options, creds Credentials) error {
 	if opt.Username == "" {
 		opt.Username = strings.TrimSpace(os.Getenv("REDIS_USERNAME"))
 	}
-	if opt.Password == "" {
-		opt.Password = os.Getenv("REDIS_PASSWORD")
+	var passOverride *string
+	if creds.HasPassword {
+		if creds.PreResolved {
+			if opt.Password == "" {
+				opt.Password = creds.Password
+				return nil
+			}
+		} else {
+			passOverride = &creds.Password
+		}
+	}
+	if err := resolveRedisPasswordSlot(&opt.Password, passOverride, "REDIS_URL password", "REDIS_PASSWORD", creds.SecSecrets); err != nil {
+		return err
 	}
 	if opt.DB == 0 && strings.TrimSpace(os.Getenv("REDIS_DB")) != "" {
 		db, err := parseEnvInt("REDIS_DB")
@@ -243,13 +295,16 @@ func applyStandaloneEnvOverrides(opt *redis.Options) error {
 	return nil
 }
 
-func parseMultiHostURI(scheme, rest string, mode redisMode) (redisParsedConfig, error) {
+func parseMultiHostURI(scheme, rest string, mode redisMode, creds Credentials) (redisParsedConfig, error) {
 	authority, pathStr, q, err := splitURIAuthorityAndQuery(rest)
 	if err != nil {
 		return redisParsedConfig{}, fmt.Errorf("parsing REDIS_URL: %w", err)
 	}
 	userinfoRaw, hostsRaw := splitUserinfoAndHosts(authority)
 	username, password := parseUserinfo(userinfoRaw)
+	if err := validateRedisURLNoCiphertext(password, q); err != nil {
+		return redisParsedConfig{}, err
+	}
 
 	defaultPort := defaultRedisPort
 	if mode == redisModeSentinel {
@@ -284,7 +339,10 @@ func parseMultiHostURI(scheme, rest string, mode redisMode) (redisParsedConfig, 
 		return redisParsedConfig{}, err
 	}
 
-	cfg = applyEnvOverrides(cfg)
+	cfg, err = applyEnvOverrides(cfg, creds)
+	if err != nil {
+		return redisParsedConfig{}, err
+	}
 	if cfg.mode == redisModeSentinel && cfg.masterName == "" {
 		return redisParsedConfig{}, errors.New("parsing REDIS_URL: redis sentinel requires ?master=<name> or REDIS_MASTER_NAME")
 	}
@@ -373,23 +431,64 @@ func applyMultiHostIntParam(cfg *redisParsedConfig, key, raw string) error {
 	return nil
 }
 
-func applyEnvOverrides(cfg redisParsedConfig) redisParsedConfig {
+func applyEnvOverrides(cfg redisParsedConfig, creds Credentials) (redisParsedConfig, error) {
 	if cfg.username == "" {
 		cfg.username = strings.TrimSpace(os.Getenv("REDIS_USERNAME"))
-	}
-	if cfg.password == "" {
-		cfg.password = os.Getenv("REDIS_PASSWORD")
 	}
 	if cfg.sentinelUsername == "" {
 		cfg.sentinelUsername = strings.TrimSpace(os.Getenv("REDIS_SENTINEL_USERNAME"))
 	}
-	if cfg.sentinelPassword == "" {
-		cfg.sentinelPassword = os.Getenv("REDIS_SENTINEL_PASSWORD")
+	if err := applyMultiHostCredentialSlot(&cfg.password, creds.HasPassword, creds.Password, creds.PreResolved, "REDIS_URL password", "REDIS_PASSWORD", creds.SecSecrets); err != nil {
+		return redisParsedConfig{}, err
+	}
+	if err := applyMultiHostCredentialSlot(&cfg.sentinelPassword, creds.HasSentinelPassword, creds.SentinelPassword, creds.PreResolved, "REDIS_URL sentinel_password", "REDIS_SENTINEL_PASSWORD", creds.SecSecrets); err != nil {
+		return redisParsedConfig{}, err
 	}
 	if (cfg.tlsEnabled || cfg.tlsSkipVerify) && cfg.tlsConfig == nil {
 		cfg.tlsConfig = buildRedisTLSConfig(cfg.tlsSkipVerify)
 	}
-	return cfg
+	return cfg, nil
+}
+
+func applyMultiHostCredentialSlot(dst *string, hasVal bool, val string, preResolved bool, urlField, envName string, secOpts secsecrets.Options) error { //nolint:revive // Distinguishes empty override vs unset env fallback without copying Credentials twice
+	if *dst == "" && hasVal && preResolved {
+		*dst = val
+		return nil
+	}
+	var override *string
+	if hasVal {
+		override = &val
+	}
+	return resolveRedisPasswordSlot(dst, override, urlField, envName, secOpts)
+}
+
+func resolveRedisPasswordSlot(dst, override *string, urlField, envName string, secOpts secsecrets.Options) error {
+	if *dst != "" {
+		if secOpts.RequireEncrypted && !secsecrets.IsCiphertext(*dst) {
+			return fmt.Errorf("%s: %w", urlField, secsecrets.ErrPlaintextSecret)
+		}
+		return nil
+	}
+	if override != nil {
+		*dst = *override
+	} else {
+		*dst = os.Getenv(envName)
+	}
+	if err := secsecrets.ResolveFields(context.Background(), secOpts, []secsecrets.FieldTarget{
+		{Name: envName, Value: dst},
+	}); err != nil {
+		return fmt.Errorf("resolving %s: %w", envName, err)
+	}
+	return nil
+}
+
+func validateRedisURLNoCiphertext(password string, q url.Values) error {
+	if secsecrets.IsCiphertext(password) ||
+		secsecrets.IsCiphertext(q.Get("password")) ||
+		secsecrets.IsCiphertext(q.Get("sentinel_password")) {
+		return secsecrets.ErrEncryptedRedisURL
+	}
+	return nil
 }
 
 func splitURIAuthorityAndQuery(rest string) (authority, pathStr string, q url.Values, err error) {
@@ -401,6 +500,13 @@ func splitURIAuthorityAndQuery(rest string) (authority, pathStr string, q url.Va
 		if err != nil {
 			return "", "", nil, fmt.Errorf("parsing query string: %w", err)
 		}
+	}
+	// If userinfo contains '/', split after the last '@' first so standard Base64 ciphertexts
+	// inside userinfo aren't mistaken for the path delimiter.
+	if atIdx := strings.LastIndex(beforeQ, "@"); atIdx >= 0 {
+		hostAndPath := beforeQ[atIdx+1:]
+		hosts, p, _ := strings.Cut(hostAndPath, "/")
+		return beforeQ[:atIdx+1] + hosts, p, q, nil
 	}
 	authority, pathStr, _ = strings.Cut(beforeQ, "/")
 	return authority, pathStr, q, nil

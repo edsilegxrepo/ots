@@ -30,47 +30,31 @@ import (
 	"github.com/edsilegxrepo/ots/pkg/storage/sqlite"
 )
 
-// CreateStorageEngine instantiates a storage.Storage provider based on a connection URI scheme
+// CreateStorageEngine instantiates a storage.Storage provider based on a connection URI scheme.
 func CreateStorageEngine(storageURL string) (storage.Storage, error) {
-	trimmed := strings.TrimSpace(storageURL)
-	lower := strings.ToLower(trimmed)
-	if trimmed == "" || lower == "memory" || lower == "memory://" {
+	return CreateStorageEngineWithRedisCredentials(storageURL, redis.Credentials{})
+}
+
+// CreateStorageEngineWithRedisCredentials instantiates a storage.Storage provider, forwarding explicit
+// Redis credentials and SecretProtector policy options without writing secrets back into environment variables.
+func CreateStorageEngineWithRedisCredentials(storageURL string, creds redis.Credentials) (storage.Storage, error) {
+	scheme, trimmed, bare, err := parseStorageScheme(storageURL)
+	if err != nil {
+		return nil, err
+	}
+	if scheme == "memory" {
 		return memory.New(), nil
 	}
 
-	var (
-		scheme string
-		bare   bool
-	)
-	if s, _, ok := strings.Cut(trimmed, "://"); ok {
-		scheme = strings.ToLower(s)
-	} else if s, _, ok := strings.Cut(trimmed, ":"); ok {
-		scheme = strings.ToLower(s)
-	} else if isBareRedisType(lower) {
-		scheme = lower
-		bare = true
-	} else {
-		u, err := url.Parse(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("invalid storage URL: %w", err)
-		}
-		scheme = strings.ToLower(u.Scheme)
-	}
-
-	var (
-		store storage.Storage
-		err   error
-	)
+	var store storage.Storage
 	switch scheme {
-	case "memory":
-		return memory.New(), nil
 	case "redis", "rediss", "tcp",
 		"redis+sentinel", "rediss+sentinel", "redis-sentinel", "rediss-sentinel",
 		"redis+cluster", "rediss+cluster", "redis-cluster", "rediss-cluster":
 		if bare {
-			store, err = redis.New()
+			store, err = redis.NewWithCredentials(creds)
 		} else {
-			store, err = redis.New(trimmed)
+			store, err = redis.NewWithCredentials(creds, trimmed)
 		}
 	case "memcached":
 		store, err = memcached.New(trimmed)
@@ -87,6 +71,15 @@ func CreateStorageEngine(storageURL string) (storage.Storage, error) {
 	return store, nil
 }
 
+// IsRedisStorage reports whether storageURL selects a Redis storage engine.
+func IsRedisStorage(storageURL string) bool {
+	scheme, _, _, err := parseStorageScheme(storageURL)
+	if err != nil {
+		return false
+	}
+	return isBareRedisType(scheme) || scheme == "tcp"
+}
+
 func isBareRedisType(s string) bool {
 	switch s {
 	case "redis", "rediss",
@@ -96,4 +89,28 @@ func isBareRedisType(s string) bool {
 	default:
 		return false
 	}
+}
+
+func parseStorageScheme(storageURL string) (scheme, trimmed string, bare bool, err error) {
+	trimmed = strings.TrimSpace(storageURL)
+	lower := strings.ToLower(trimmed)
+	if trimmed == "" || lower == "memory" || lower == "memory://" {
+		return "memory", trimmed, false, nil
+	}
+
+	if s, _, ok := strings.Cut(trimmed, "://"); ok {
+		return strings.ToLower(s), trimmed, false, nil
+	}
+	if s, _, ok := strings.Cut(trimmed, ":"); ok {
+		return strings.ToLower(s), trimmed, false, nil
+	}
+	if isBareRedisType(lower) {
+		return lower, trimmed, true, nil
+	}
+
+	u, parseErr := url.Parse(trimmed)
+	if parseErr != nil {
+		return "", trimmed, false, fmt.Errorf("invalid storage URL: %w", parseErr)
+	}
+	return strings.ToLower(u.Scheme), trimmed, false, nil
 }

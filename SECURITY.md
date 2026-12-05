@@ -2,6 +2,14 @@
 
 We are committed to ensuring the security of our application, and addressing security issues with a high priority.
 
+## Configuration Secrets at Rest (`secretprotector`)
+
+OTS supports encrypting local server credentials and HMAC signing keys at rest with AES-256-GCM (`v1:gcm:` prefix via `github.com/edsilegxrepo/secretprotector/pkg/libsecsecrets`) across `iam.yaml`, CLI flags, and Redis/SMTP environment variables (`iam.connectors.oidc.clientSecret`, `iam.notifications.smtp.password`, `--smtp-password` / `SMTP_PASSWORD`, `iam.notifications.smtp.notifySigningSecret`, `iam.notifications.readReceipts.signingSecret`, `iam.notifications.webhooks[].secret`, `REDIS_PASSWORD`, `REDIS_SENTINEL_PASSWORD`).
+
+- **Key Resolution & OS Guards:** Supply a 32-byte master key via `--master-key-file` / `SECRETPROTECTOR_KEY_FILE` (overrides `SECRETPROTECTOR_MASTER_KEY`), `SECRETPROTECTOR_MASTER_KEY`, or fallback `iam.masterKeyFile`. On Linux/WSL2, key files must be owner-owned regular files with `0400` or `0600` permissions; on Windows, shared `Public` and `Temp`/`%TEMP%` directories are rejected.
+- **Strict Enforcement:** Enable `--require-encrypted-secrets` (`SECRETPROTECTOR_STRICT=true` or `iam.requireEncryptedSecrets: true`) to fail closed on any non-empty plaintext secret at startup (including inline plaintext passwords inside `REDIS_URL`). `v1:gcm:` ciphertexts embedded directly inside `REDIS_URL` strings are unconditionally rejected.
+- **Memory & Log Hygiene:** Decrypted credentials are never written back to process environment variables, `--help` defaults, or logs, and temporary key/plaintext buffers are scrubbed with `ZeroBuffer`.
+
 ## Supported Versions
 
 We recommend always using the latest commit from the `main` branch, as we currently do not have a formal versioning scheme with designated security support.
