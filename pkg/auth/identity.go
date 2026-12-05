@@ -13,7 +13,7 @@ type UserIdentity struct {
 	Email               string    `json:"email,omitempty"`
 	Groups              []string  `json:"groups"`
 	GroupsFromDirectory bool      `json:"groupsFromDirectory,omitempty"`
-	Provider            string    `json:"provider"` // "forwardauth", "local", "oidc"
+	Provider            string    `json:"provider"` // "forwardauth", "ldap", "local", "oidc"
 	AuthTime            time.Time `json:"authTime"`
 }
 
@@ -107,6 +107,27 @@ type ForwardAuthConfig struct {
 	TrustedProxies  []string `yaml:"trustedProxies" json:"trustedProxies"`
 }
 
+// LDAPConfig holds settings for native Active Directory / OpenLDAP authentication via LDAPS or mandatory StartTLS.
+type LDAPConfig struct {
+	Enabled               bool     `yaml:"enabled" json:"enabled"`
+	URLs                  []string `yaml:"urls" json:"urls"`
+	StartTLS              bool     `yaml:"startTls,omitempty" json:"startTls,omitempty"`
+	AllowInsecureTLS      bool     `yaml:"allowInsecureTls,omitempty" json:"allowInsecureTls,omitempty"`
+	CAFile                string   `yaml:"caFile,omitempty" json:"caFile,omitempty"`
+	BindDN                string   `yaml:"bindDn,omitempty" json:"bindDn,omitempty"`
+	BindPassword          string   `yaml:"bindPassword,omitempty" json:"bindPassword,omitempty"` //#nosec:G117 // Protected service bind secret (supports v1:gcm: or LDAP_BIND_PASSWORD)
+	BindPasswordBytes     []byte   `yaml:"-" json:"-"`
+	UserBaseDN            string   `yaml:"userBaseDn" json:"userBaseDn"`
+	GroupBaseDN           string   `yaml:"groupBaseDn,omitempty" json:"groupBaseDn,omitempty"`
+	UserFilter            string   `yaml:"userFilter,omitempty" json:"userFilter,omitempty"`
+	UsernameAttribute     string   `yaml:"usernameAttribute,omitempty" json:"usernameAttribute,omitempty"`
+	EmailAttribute        string   `yaml:"emailAttribute,omitempty" json:"emailAttribute,omitempty"`
+	GroupAttribute        string   `yaml:"groupAttribute,omitempty" json:"groupAttribute,omitempty"`
+	NestedGroupSearch     bool     `yaml:"nestedGroupSearch,omitempty" json:"nestedGroupSearch,omitempty"`
+	DialTimeoutSeconds    int      `yaml:"dialTimeoutSeconds,omitempty" json:"dialTimeoutSeconds,omitempty"`
+	RequestTimeoutSeconds int      `yaml:"requestTimeoutSeconds,omitempty" json:"requestTimeoutSeconds,omitempty"`
+}
+
 // LocalAuthConfig holds settings for local user authentication.
 type LocalAuthConfig struct {
 	Enabled bool `yaml:"enabled" json:"enabled"`
@@ -132,6 +153,7 @@ type IAMConnectors struct {
 	Local       LocalAuthConfig   `yaml:"local" json:"local"`
 	ForwardAuth ForwardAuthConfig `yaml:"forwardauth" json:"forwardauth"`
 	OIDC        OIDCConfig        `yaml:"oidc" json:"oidc"`
+	LDAP        LDAPConfig        `yaml:"ldap" json:"ldap"`
 }
 
 // IAMConfig represents the root configuration structure for iam.yaml.
@@ -141,7 +163,7 @@ type IAMConfig struct {
 	RequireEncryptedSecrets bool                `yaml:"requireEncryptedSecrets,omitempty" json:"requireEncryptedSecrets,omitempty"`
 	ProtectedEndpoints      []string            `yaml:"protectedEndpoints" json:"protectedEndpoints"`
 	UsersFilePath           string              `yaml:"usersFilePath" json:"usersFilePath"`
-	Connector               string              `yaml:"connector" json:"connector"` // "forwardauth", "local", "oidc"
+	Connector               string              `yaml:"connector" json:"connector"` // "forwardauth", "local", "oidc", "ldap", "multi"
 	Policy                  IAMPolicy           `yaml:"policy" json:"policy"`
 	Connectors              IAMConnectors       `yaml:"connectors" json:"connectors"`
 	Notifications           NotificationsConfig `yaml:"notifications,omitempty" json:"notifications,omitzero"`

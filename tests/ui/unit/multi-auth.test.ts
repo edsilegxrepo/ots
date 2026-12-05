@@ -6,6 +6,7 @@ import {
   initAuthSession,
   resetAuthState,
 } from '../../../src/auth'
+import AppAdmin from '../../../src/components/admin.vue'
 import AppCreate from '../../../src/components/create.vue'
 import AppNavbar from '../../../src/components/navbar.vue'
 
@@ -101,6 +102,15 @@ describe('Phase B multi-auth UI discovery and overlays', () => {
     expect(navWrapper.find('#otsOIDCLoginBtn').exists()).toBe(true)
     expect(navWrapper.find('#otsLogoutBtn').exists()).toBe(false)
 
+    // Native LDAP + OIDC concurrent discovery renders Sign In + Sign In SSO together.
+    authState.authProviders = ['ldap', 'oidc']
+    await flushPromises()
+    expect(hasAuthProvider('ldap')).toBe(true)
+    expect(navWrapper.find('#otsLoginBtn').exists()).toBe(true)
+    expect(navWrapper.find('#otsOIDCLoginBtn').exists()).toBe(true)
+    authState.authProviders = ['local', 'forwardauth', 'oidc']
+    await flushPromises()
+
     // ForwardAuth user in multi-auth mode must NOT show Sign Out; OIDC user MUST show Sign Out.
     authState.authenticated = true
     authState.user = { groups: ['OTS-Creators'], provider: 'forwardauth', username: 'user4' }
@@ -111,9 +121,10 @@ describe('Phase B multi-auth UI discovery and overlays', () => {
     await flushPromises()
     expect(navWrapper.find('#otsLogoutBtn').exists()).toBe(true)
 
-    // Unauthenticated Create mounts both #otsAuthLockCard and #otsAuthOIDCCard concurrently.
+    // Unauthenticated Create mounts both #otsAuthLockCard and #otsAuthOIDCCard concurrently (including LDAP+OIDC).
     authState.authenticated = false
     authState.user = null
+    authState.authProviders = ['ldap', 'oidc']
     const createWrapper = mount(AppCreate, {
       global: {
         mocks: {
@@ -185,5 +196,42 @@ describe('Phase B multi-auth UI discovery and overlays', () => {
     }, { timeout: 5000 })
     expect(authState.showLoginModal).toBe(false)
     oidcMultiWrapper.unmount()
+
+    // Admin Users view exposes 'ldap' option alongside 'local', 'forwardauth', 'oidc'.
+    resetAuthState()
+    authState.checked = true
+    authState.authenticated = true
+    authState.isAdmin = true
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/admin/users' && init?.method === 'POST') {
+        return Promise.resolve({ json: async () => ({ success: true }), ok: true, status: 200 })
+      }
+      if (url === '/api/admin/users') {
+        return Promise.resolve({ json: async () => ({ users: [] }), ok: true, status: 200 })
+      }
+      return Promise.resolve({ json: async () => ({}), ok: true, status: 200 })
+    }))
+    const adminWrapper = mount(AppAdmin)
+    await flushPromises()
+    await adminWrapper.find('#otsAdminTab-users').trigger('click')
+    await flushPromises()
+    const pwInput = adminWrapper.find('input[type="password"]')
+    await pwInput.setValue('ShouldBeCleared!')
+    const providerOpts = adminWrapper.findAll('select option').map(o => o.attributes('value'))
+    expect(providerOpts).toContain('ldap')
+    await adminWrapper.find('select').setValue('ldap')
+    await flushPromises()
+    expect((pwInput.element as HTMLInputElement).disabled).toBe(true)
+    expect((pwInput.element as HTMLInputElement).value).toBe('')
+    await adminWrapper.find('input[placeholder="Username"]').setValue('user2')
+    await adminWrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    const calls = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls
+    const postCall = calls.find(([u, opt]) => u === '/api/admin/users' && opt?.method === 'POST')
+    expect(postCall).toBeTruthy()
+    const sentBody = JSON.parse(postCall?.[1].body as string)
+    expect(sentBody.provider).toBe('ldap')
+    expect(sentBody.password).toBe('')
+    adminWrapper.unmount()
   })
 })

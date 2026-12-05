@@ -434,8 +434,8 @@ func (a *APIServer) parseAdminUserUpsert(res http.ResponseWriter, r *http.Reques
 	if req.Provider == "" {
 		req.Provider = "local"
 	}
-	if req.Provider != "local" && req.Provider != "forwardauth" && req.Provider != "oidc" {
-		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "provider must be 'local', 'forwardauth', or 'oidc'"})
+	if req.Provider != "local" && req.Provider != "forwardauth" && req.Provider != "oidc" && req.Provider != "ldap" {
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "provider must be 'local', 'forwardauth', 'oidc', or 'ldap'"})
 		return req, "", false
 	}
 

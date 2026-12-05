@@ -191,6 +191,19 @@ func (la *LocalAuthenticator) LookupActiveUser(username string) (UserRecord, err
 	return u, nil
 }
 
+// LookupUserRecord reloads users.yaml if modified and returns the enrolled account record
+// regardless of disabled state so callers can attribute provider-bound audit events accurately.
+func (la *LocalAuthenticator) LookupUserRecord(username string) (UserRecord, bool, error) {
+	if strings.TrimSpace(username) == "" {
+		return UserRecord{}, false, ErrInvalidCredentials
+	}
+	if err := la.reloadIfNeeded(); err != nil {
+		return UserRecord{}, false, fmt.Errorf("reloading users directory: %w", err)
+	}
+	u, found := la.lookupUserCopy(username)
+	return u, found, nil
+}
+
 // ResolveActiveIdentity reloads users.yaml if modified and returns the current active identity across all providers.
 func (la *LocalAuthenticator) ResolveActiveIdentity(username string) (*UserIdentity, error) {
 	if username == "" {

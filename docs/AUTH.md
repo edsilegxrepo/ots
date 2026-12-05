@@ -2,7 +2,7 @@
 
 **Document Version:** 1.1.0  
 **Target Audience:** Senior Software Architects, Security Engineers, Enterprise Platform Administrators  
-**Status:** Local, ForwardAuth & OIDC Implemented with Mandatory Pre-Enrollment & Concurrent Multi-Auth (`v1.60.5+` / Phase B: fail-closed `users.yaml` pre-enrollment across all connectors, strict 1-to-1 per-user `provider` binding, non-`local` empty `hash` enforcement, concurrent `connector: "multi"` / `""` dispatch, `AuthProviders` discovery in `/api/settings`, independent login & OIDC PKCE rate limiters, cross-provider `ots_session` revocation on disable/delete/rebind, `ots-cli user add --provider local|oidc|forwardauth`. Deferred to Phase C: `LDAP`.)  
+**Status:** Implemented (`v1.60.x` / Phases B & C — Local, Native Multi-Server LDAPS/`StartTLS`, OIDC PKCE+JWKS, and ForwardAuth Proxy with fail-closed `users.yaml` pre-enrollment across all connectors, strict 1-to-1 per-user `provider` binding, non-`local` empty `hash` enforcement, concurrent `connector: "multi"` / `""` dispatch, `authProviders` discovery in `/api/settings`, independent login & OIDC PKCE rate limiters, cross-provider `ots_session` revocation on disable/delete/rebind, `ots-cli user add --provider local|ldap|oidc|forwardauth`.)  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -45,6 +45,7 @@ flowchart TD
         Evaluator["Active Connector Selector"]
 
         LocalAuth["Local Engine\n(users.yaml / Argon2id)"]
+        LDAPAuth["LDAPS / StartTLS Connector\n(pkg/auth/ldap.go)"]
         ForwardAuth["ForwardAuth Proxy\n(Authelia / Authentik / Okta)"]
         OIDCAuth["OIDC Provider\n(PKCE + Bearer JWKS)"]
     end
@@ -64,10 +65,12 @@ flowchart TD
 
     Middleware --> Evaluator
     Evaluator --> LocalAuth
+    Evaluator --> LDAPAuth
     Evaluator --> ForwardAuth
     Evaluator --> OIDCAuth
 
     LocalAuth --> Normalizer
+    LDAPAuth --> Normalizer
     ForwardAuth --> Normalizer
     OIDCAuth --> Normalizer
 
@@ -86,11 +89,11 @@ flowchart TD
 OTS enforces a strict **Two-File Architecture** for Identity & Access Management:
 
 1. **`iam.yaml` (System Policy & Connector Configuration):**
-   * Configures protected endpoints (`/api/create`, `/api/create/raw`, `/api/burn`, `/api/isWritable`), global and per-feature authorization rules (`allowedGroups`, `featurePolicies`), per-user rate limits (`userRateLimit`, `userRateWindowSeconds`), and active identity connectors (`connector: "local"|"forwardauth"|"oidc"|"multi"` or omitted `""` activating every `connectors.<x>.enabled: true`; `"ldap"` planned in Phase C).
+   * Configures protected endpoints (`/api/create`, `/api/create/raw`, `/api/burn`, `/api/isWritable`), global and per-feature authorization rules (`allowedGroups`, `featurePolicies`), per-user rate limits (`userRateLimit`, `userRateWindowSeconds`), and active identity connectors (`connector: "local"|"ldap"|"forwardauth"|"oidc"|"multi"` or omitted `""` activating every `connectors.<x>.enabled: true`).
    * **Requires** `usersFilePath: "/etc/ots/users.yaml"` whenever `iam.enabled: true` (startup fails closed with `ExitAuthError = 5` if missing or unreadable).
 
 2. **`users.yaml` (Mandatory User Directory & Provider Bindings):**
-   * Enforces **mandatory pre-enrollment across ALL connectors** (`local`, `oidc`, `forwardauth`, plus future `ldap`): every authenticating user must exist in `users.yaml` with `disabled: false` and a matching 1-to-1 `provider`. Unknown users fail closed (`401`).
+   * Enforces **mandatory pre-enrollment across ALL connectors** (`local`, `ldap`, `oidc`, `forwardauth`): every authenticating user must exist in `users.yaml` with `disabled: false` and a matching 1-to-1 `provider`. Unknown users fail closed (`401`).
    * Non-`local` accounts (`oidc`, `forwardauth`, `ldap`) MUST have an empty `hash: ""`; loading a tampered YAML or calling `POST /api/admin/users` with a non-empty password on a non-`local` user is rejected.
    * For external connectors (`oidc`, `forwardauth`), runtime email and groups come from verified claims/headers and fall back to `users.yaml` only when external claims/headers omit them.
    * Managed dynamically by `ots-cli user` commands, `/api/admin/users`, or CI/CD provisioning scripts.
@@ -137,7 +140,7 @@ iam:
         maxSizeBytes: 10485760
 
   # Active Authentication Connector Selection
-  # Implemented: "local", "forwardauth", "oidc", "multi" (or "" to activate all enabled connectors)
+  # Implemented: "local", "ldap", "forwardauth", "oidc", "multi" (or "" to activate all enabled connectors)
   connector: "local"
 ```
 
@@ -206,6 +209,27 @@ users:
       groupsClaim: "groups"
       audience: "" # Optional expected aud claim for Bearer JWT validation
       httpTimeoutSeconds: 10
+
+    # 4. Native Multi-Server LDAPS / StartTLS (Enabled when active connector is "ldap", "multi", or "")
+    ldap:
+      enabled: true
+      urls:
+        - "ldaps://dc1.corp.example:636"
+        - "ldaps://dc2.corp.example:636"
+      startTls: false                # Set true only with ldap:// (cleartext ldap:// without startTls: true fails startup)
+      allowInsecureTls: false        # Leave false in production; set caFile instead
+      caFile: "/etc/ots/ldap-ca.pem" # Optional PEM CA bundle for enterprise CAs
+      bindDn: "cn=ots-svc,ou=Service,dc=corp,dc=example"
+      bindPassword: "v1:gcm:..."     # Encrypted via secretprotector (or LDAP_BIND_PASSWORD env override)
+      userBaseDn: "ou=Users,dc=corp,dc=example"
+      groupBaseDn: ""                # Optional AD group search base (defaults to userBaseDn)
+      userFilter: "(uid=%s)"         # Required "%s" placeholder, automatically RFC 4515 escaped
+      usernameAttribute: "uid"
+      emailAttribute: "mail"
+      groupAttribute: "memberOf"
+      nestedGroupSearch: false       # Enable AD LDAP_MATCHING_RULE_IN_CHAIN (1.2.840.113556.1.4.1941)
+      dialTimeoutSeconds: 5
+      requestTimeoutSeconds: 10
 ```
 
 ---
@@ -242,9 +266,12 @@ users:
 * **Supported Formats:** Argon2id (`$argon2id$`, OWASP `m=65536, t=3, p=4`, bounded parameters in `VerifyPassword`).
 * **Hot-Reloading:** Checks `users.yaml` `mtime` via `os.Stat` on read and reloads atomically under `sync.RWMutex` without server downtime (`fsnotify` deferred).
 
-### B. Multi-Server LDAP Provider (`pkg/auth/ldap`) *(Planned — Phase C)*
-* **Failover Pool:** Concurrently or sequentially attempts connection across listed LDAP servers.
-* **Group Resolution:** Reads `memberOf` DN strings and extracts group Common Names (CNs).
+### B. Multi-Server LDAPS Connector (`pkg/auth/ldap.go`) *(Implemented — Phase C)*
+* **Mandatory Encrypted Transport:** Accepts `ldaps://` (TLS >= 1.2) or `ldap://` paired with `startTls: true` (`StartTLS` executed strictly prior to service/user Bind). Cleartext `ldap://` without `startTls: true` fails startup (`ExitAuthError = 5`).
+* **RFC 4515 & Size Guards:** Rejects whitespace-only usernames, empty passwords, and passwords > `MaxPasswordBytes` (1024 bytes) before opening network sockets; escapes every `%s` username substitution with `ldap.EscapeFilter` and validates filter syntax at startup.
+* **Service Bind Secret Protection:** Reads `iam.connectors.ldap.bindPassword` or `LDAP_BIND_PASSWORD` (supporting `v1:gcm:` AES-256-GCM decryption via `secsecrets.FieldTarget.BytesValue` directly into `BindPasswordBytes` without heap `string` copies), and zeroes retained credential byte slices on init and `Close()`.
+* **Ephemeral User Verification & Group Extraction:** Performs an optional service Bind + unique user search (`SizeLimit = 2`, `NoSuchObject`/`SizeLimitExceeded` or `!= 1` match fails closed without retry), authenticates the user on an isolated connection closed via `defer conn.Close()`, extracts Common Names (`CN`) from RFC 4514 `memberOf` DNs (including escaped commas), and runs optional Active Directory `1.2.840.113556.1.4.1941` queries strictly post user Bind when `nestedGroupSearch: true`.
+* **Multi-DC Failover Without Lockout Amplification:** Fails over sequentially across `urls` only on transport/dial/transient backend errors — `LDAPResultInvalidCredentials` (`ResultCode 49`) on either service Bind or user Bind aborts immediately without retrying secondary Domain Controllers.
 
 ### C. Okta / Enterprise OIDC Provider (`pkg/auth/oidc.go`) *(Implemented — Phase 9A)*
 * **Interactive Web Users:** Standard OAuth2 Authorization Code Flow with PKCE `S256` & `nonce` (`/api/auth/oidc/login` → IdP → `/api/auth/oidc/callback` → CSPRNG opaque `ots_session` cookie).
@@ -262,11 +289,12 @@ Every authentication provider normalizes its output into a single Go struct:
 
 ```go
 type UserIdentity struct {
-    Username  string            `json:"username"`
-    Email     string            `json:"email,omitempty"`
-    Groups    []string          `json:"groups"`   // Normalized authorization groups
-    Provider  string            `json:"provider"` // "local", "forwardauth", "oidc" ("ldap" planned)
-    AuthTime  time.Time         `json:"authTime"`
+    Username            string    `json:"username"`
+    Email               string    `json:"email,omitempty"`
+    Groups              []string  `json:"groups"`   // Normalized authorization groups
+    GroupsFromDirectory bool      `json:"groupsFromDirectory,omitempty"`
+    Provider            string    `json:"provider"` // "forwardauth", "ldap", "local", "oidc"
+    AuthTime            time.Time `json:"authTime"`
 }
 ```
 
@@ -275,7 +303,7 @@ type UserIdentity struct {
 | Authenticator | Native Credential / Token Source | Normalized `UserIdentity.Groups` |
 | :--- | :--- | :--- |
 | **Local (`users.yaml`)** | `groups:` YAML field | `["DevOps", "OTS-Creators"]` |
-| **LDAP / Active Directory** | LDAP `memberOf` attribute *(Planned)* | `["OTS-Creators", "Security"]` |
+| **LDAP / Active Directory** | `memberOf` CN extraction (+ AD nested OID) blended with `users.yaml` directory roles | `["OTS-Creators", "Security"]` |
 | **Okta / Enterprise OIDC** | JWT Claim (`"groups": [...]`) | `["OTS-Creators", "DevOps"]` |
 | **Authelia (ForwardAuth)** | `Remote-Groups` HTTP header | `["devops", "security"]` |
 
@@ -283,7 +311,7 @@ type UserIdentity struct {
 
 ## 7. Administrative CLI Provisioning Tooling (`cmd/ots-cli`)
 
-Administrators manage enrolled `users.yaml` accounts across `local`, `oidc`, and `forwardauth` providers via the `ots-cli user` command suite.
+Administrators manage enrolled `users.yaml` accounts across `local`, `ldap`, `oidc`, and `forwardauth` providers via the `ots-cli user` command suite.
 
 ### Command Suite Reference
 
@@ -297,17 +325,17 @@ ots-cli user add \
   --users-file /etc/ots/users.yaml
 
 # Output:
-# =========================================================================================
-#  User 'bob' provisioned successfully in users.yaml!
+# =========================================================================
+#  SUCCESS: User 'bob' provisioned in /etc/ots/users.yaml
+# =========================================================================
 #  Generated Password:  k9X2mQ7vL4nP1rT8wY5zB3dF6hJ9kL2m
-# =========================================================================================
+# -------------------------------------------------------------------------
 #  ONBOARDING MESSAGE TEMPLATE:
-#  -----------------------------------------------------------------------------------------
-#  Hello Bob,
+#  Hello bob,
 #  Your OTS account has been created.
 #  Username: bob
 #  Password: k9X2mQ7vL4nP1rT8wY5zB3dF6hJ9kL2m
-# -----------------------------------------------------------------------------------------
+# -------------------------------------------------------------------------
 
 # Auto-Generate a One-Time Secret Link containing the onboarding message (--create-ots-link)
 # OTS encrypts the onboarding payload locally and prints the link to stdout.
@@ -320,14 +348,13 @@ ots-cli user add \
   --create-ots-link
 
 # Output:
-# =========================================================================================
-#  User 'bob' provisioned successfully in users.yaml!
-#  One-Time Secret Link generated for Bob:
+# =========================================================================
+#  SUCCESS: User 'bob' provisioned in /etc/ots/users.yaml
+# =========================================================================
+# -------------------------------------------------------------------------
+#  Single-Use OTS Secret Link Generated (Expires on First Read):
 #  https://ots.example.com/#8f2a1b9c-4d3e-4f5a...|M7xK9pQ2v...
-#
-#  --> COPY & PASTE THIS SINGLE-USE LINK TO BOB VIA SLACK / TEAMS / SIGNAL.
-#  --> OTS does NOT send emails. You control distribution. It burns after one read!
-# =========================================================================================
+# -------------------------------------------------------------------------
 
 # Explicit Password Override via STDIN (for automation/scripts)
 echo "CustomSecretPass123!" | ots-cli user add \
@@ -367,6 +394,12 @@ ots-cli user add \
 ots-cli user add \
   --username oidc-alice \
   --provider oidc \
+  --groups "OTS-Creators" \
+  --users-file /etc/ots/users.yaml
+
+ots-cli user add \
+  --username user2 \
+  --provider ldap \
   --groups "OTS-Creators" \
   --users-file /etc/ots/users.yaml
 ```
@@ -476,8 +509,8 @@ iam:
 * **Redemption Exemption:** `GET /secret` and `GET /api/get/{id}` bypass `AuthMiddleware` entirely so recipients can burn secrets anonymously without requiring credentials.
 
 ### B. Multi-Connector & Mandatory Pre-Enrollment Safeguards
-* **Fail-Closed Pre-Enrollment:** Whenever `iam.enabled: true`, `setupHTTPHandler()` requires `iam.usersFilePath` and `NewAuthMiddlewareWithLogger()` requires a non-nil `LocalAuthenticator` directory. External OIDC and ForwardAuth identities not present in `users.yaml`—or bound to a different `provider`—are rejected with `401 Unauthorized`.
-* **Non-Local Empty Hash Invariant:** Disk reload (`loadUsersLocked`), `POST /api/admin/users`, and `ots-cli user add --provider oidc|forwardauth` reject or forbid password hashes on non-`local` accounts.
+* **Fail-Closed Pre-Enrollment:** Whenever `iam.enabled: true`, `setupHTTPHandler()` requires `iam.usersFilePath` and `NewAuthMiddlewareWithLogger()` requires a non-nil `LocalAuthenticator` directory. External LDAP, OIDC, and ForwardAuth identities not present in `users.yaml`—or bound to a different `provider`—are rejected with `401 Unauthorized`.
+* **Non-Local Empty Hash Invariant:** Disk reload (`loadUsersLocked`), `POST /api/admin/users`, and `ots-cli user add --provider ldap|oidc|forwardauth` reject or forbid password hashes on non-`local` accounts.
 * **Trusted Proxy Boundary:** Startup returns `ExitAuthError = 5` whenever `forwardauth` is enabled with empty `trustedProxies`. Under concurrent multi-auth (`connector: "multi"`), `resolveProtectedIdentity` evaluates credentials deterministically: `Authorization: Bearer` (fail-closed if invalid) → `ots_session` cookie (re-validated live against `users.yaml` for disable/delete/provider rebind) → trusted-proxy `ForwardAuth` headers → HTTP `Basic` Auth, allowing direct CLI/API Basic & Bearer calls without triggering `ErrUntrustedProxy`.
 * **Independent Rate Limiters:** `loginLimiter` (`POST /api/auth/login`) and `oidcStartLimiter` (`GET /api/auth/oidc/login`) enforce separate sliding windows and are both drained on `AuthMiddleware.Close()`.
 
@@ -533,7 +566,7 @@ OTS supports two operational modes for secret creation (`POST /api/create` & `PO
   * `iam.enabled: true` with `protectedEndpoints: ["/api/create", "/api/create/raw", "/api/isWritable"]`.
   * Requests require valid credentials (Local Argon2id Basic Auth / session cookie, ForwardAuth proxy headers, or OIDC PKCE session / Bearer JWT).
   * **Public Exemption**: Secret redemption endpoints (`GET /secret`, `GET /api/get/{id}`, `/api/healthz`, `/api/settings`) **remain 100% public & anonymous** so recipients can burn secrets without needing an account.
-  * **Rejection**: Unauthenticated requests to protected endpoints receive `401 Unauthorized` (`WWW-Authenticate: Bearer realm="..."` for OIDC-only callers or `forwardauth` when `oidc` is enabled without `local`, and `WWW-Authenticate: Basic realm="..."` otherwise) with sanitized JSON error responses.
+  * **Rejection**: Unauthenticated requests to protected endpoints receive `401 Unauthorized` (`WWW-Authenticate: Bearer realm="..."` for OIDC-only callers or `forwardauth` when `oidc` is enabled without `local` or `ldap`, and `WWW-Authenticate: Basic realm="..."` otherwise) with sanitized JSON error responses.
 * **UI (Browser Web App) Perspective**:
   * **ForwardAuth / OIDC SSO**: Reverse proxy (Authelia, Authentik) or built-in OIDC PKCE flow (`/api/auth/oidc/login`) authenticates browser sessions (`ots_session` opaque cookie), and `create.vue` displays an SSO card/notice if an SSO session is required or lapses (`401`).
   * **Local Auth Login Modal & Session (`LOGIN_FORM_LOCALAUTH.md`)**: `create.vue` presents the `#otsAuthLockCard` overlay and Vue 3 Login Modal (`POST /api/auth/login`), establishing an `ots_session` opaque cookie for secret creation while `/api/get/{id}` stays public.

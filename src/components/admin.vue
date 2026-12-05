@@ -197,6 +197,9 @@
               <option value="oidc">
                 oidc
               </option>
+              <option value="ldap">
+                ldap
+              </option>
             </select>
           </div>
           <div class="col-md-3">
@@ -204,7 +207,8 @@
               v-model="userForm.password"
               class="form-control form-control-sm"
               type="password"
-              placeholder="Password (required for new local)"
+              :disabled="userForm.provider !== 'local'"
+              :placeholder="userForm.provider === 'local' ? 'Password (required for new local)' : 'No local password for external provider'"
             >
           </div>
           <div class="col-md-2">
@@ -631,7 +635,7 @@ export default defineComponent({
             disabled: this.userForm.disabled,
             email: this.userForm.email,
             groups,
-            password: this.userForm.password,
+            password: this.userForm.provider === 'local' ? this.userForm.password : '',
             provider: this.userForm.provider,
             username: this.userForm.username,
           }),
@@ -710,6 +714,12 @@ export default defineComponent({
     'authState.isAdmin'(isAdmin: boolean): void {
       if (isAdmin && authState.authenticated && !this.stats) {
         this.switchTab(this.activeTab)
+      }
+    },
+
+    'userForm.provider'(val: string): void {
+      if (val !== 'local') {
+        this.userForm.password = ''
       }
     },
   },

@@ -316,8 +316,8 @@ paths:
                   format: password
                 provider:
                   type: string
-                  enum: [local]
-                  description: Optional expected authentication provider hint validated against the user's pre-enrolled binding.
+                  enum: [local, ldap]
+                  description: Optional expected password provider hint validated against the user's pre-enrolled binding.
       responses:
         '200':
           description: Authenticated successfully; sets `ots_session` HttpOnly SameSite=Lax cookie.
@@ -550,6 +550,50 @@ paths:
           description: Authentication required.
         '403':
           description: Admin group membership (`adminGroups`) required.
+  /admin/smtp/test:
+    post:
+      summary: Probe live SMTP relay connectivity and optionally send a test email (Admin RBAC required)
+      operationId: adminSMTPTest
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                recipient:
+                  type: string
+                  format: email
+      responses:
+        '200':
+          description: SMTP probe succeeded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  host:
+                    type: string
+                  port:
+                    type: integer
+                  tls_mode:
+                    type: string
+                  authenticated:
+                    type: boolean
+                  test_email_sent:
+                    type: boolean
+        '400':
+          description: Invalid SMTP test request or recipient address.
+        '401':
+          description: Authentication required.
+        '403':
+          description: Admin group membership (`adminGroups`) required.
+        '502':
+          description: SMTP connectivity or authentication failure.
+        '503':
+          description: SMTP notifications not enabled or fail-closed audit logging unavailable.
   /admin/users:
     get:
       summary: List local directory users without password hashes (Admin RBAC required)
@@ -592,7 +636,7 @@ paths:
                   type: string
                 provider:
                   type: string
-                  enum: [local, forwardauth, oidc]
+                  enum: [local, forwardauth, oidc, ldap]
                 password:
                   type: string
                   format: password
@@ -617,7 +661,7 @@ paths:
                   user:
                     $ref: '#/components/schemas/AdminUserRecord'
         '400':
-          description: Validation error (e.g. missing password for new local user, non-empty password supplied for oidc/forwardauth provider, invalid username, or directory unconfigured).
+          description: Validation error (e.g. missing password for new local user, non-empty password supplied for ldap/oidc/forwardauth provider, invalid username, or directory unconfigured).
         '401':
           description: Authentication required.
         '403':
@@ -775,14 +819,14 @@ paths:
                     type: boolean
                   authProvider:
                     type: string
-                    enum: [local, forwardauth, oidc, multi]
+                    enum: [local, ldap, forwardauth, oidc, multi]
                     example: local
                   authProviders:
                     type: array
                     items:
                       type: string
-                      enum: [local, forwardauth, oidc]
-                    example: [local, oidc]
+                      enum: [local, ldap, forwardauth, oidc]
+                    example: [local, ldap, oidc]
                   smtpNotificationsEnabled:
                     type: boolean
                   smtpAllowUnauthenticated:
@@ -856,6 +900,9 @@ components:
             type: string
         provider:
           type: string
+          enum: [local, ldap, forwardauth, oidc]
+        canSendEmail:
+          type: boolean
     Secret:
       type: object
       properties:
@@ -883,6 +930,9 @@ components:
         receipt_token:
           type: string
           description: Optional HMAC-SHA256 receipt lookup token (returned only when `receipt=true` and enabled).
+        notify_token:
+          type: string
+          description: Optional short-lived HMAC-signed token authorizing Dual-Channel email dispatch (`/api/notify/email`).
         reads_remaining:
           type: integer
           example: 1
@@ -922,7 +972,7 @@ components:
           type: string
         provider:
           type: string
-          enum: [local, forwardauth, oidc]
+          enum: [local, forwardauth, oidc, ldap]
         email:
           type: string
         groups:

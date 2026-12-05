@@ -111,7 +111,8 @@ Upon inspecting src/components/secret-display.vue (lines 18-24), a full Zip bund
 
 ---
 
-## 9. Multi-Provider Auth & Concurrent UI Controls (`src/auth.ts`, `navbar.vue`, `create.vue`)
-- **Capability Discovery (`authProviders`):** `/api/settings` returns `authProviders` (array of enabled connector names alongside `authProvider`, e.g. `["local", "oidc", "forwardauth"]` when `authProvider === "multi"`). `hasAuthProvider(provider)` falls back cleanly to `[authProvider]` when `authProviders` is absent.
-- **Concurrent Lock Overlays & Navbar Controls:** Unauthenticated UI views evaluate `hasAuthProvider(...)` independently so Local Sign-In (`#otsAuthLockCard` / `#otsLoginBtn`) and OIDC SSO (`#otsAuthOIDCCard` / `#otsOIDCLoginBtn`) appear concurrently without muting each other (`#otsAuthForwardCard` renders when ForwardAuth is the sole proxy prompt).
+## 9. Multi-Provider Auth & Concurrent UI Controls (`src/auth.ts`, `navbar.vue`, `create.vue`, `admin.vue`)
+- **Capability Discovery (`authProviders`):** `/api/settings` returns `authProviders` (array of enabled connector names alongside `authProvider`, e.g. `["local", "ldap", "oidc", "forwardauth"]` when `authProvider === "multi"`). `hasAuthProvider(provider)` falls back cleanly to `[authProvider]` when `authProviders` is absent.
+- **Concurrent Lock Overlays & Navbar Controls:** Unauthenticated UI views evaluate `hasAuthProvider(...)` independently so Password Sign-In (`#otsAuthLockCard` / `#otsLoginBtn` for `local` and `ldap`) and OIDC SSO (`#otsAuthOIDCCard` / `#otsOIDCLoginBtn`) appear concurrently without muting each other (`#otsAuthForwardCard` renders when ForwardAuth is the sole proxy prompt).
+- **Admin User Directory (`admin.vue`):** The Admin Users tab provider selector exposes `local`, `ldap`, `forwardauth`, and `oidc`, disabling and clearing password inputs for passwordless non-`local` accounts.
 - **Provider-Aware Sign Out:** `#otsLogoutBtn` renders for cookie-backed sessions (`local`, `oidc`, `ldap`) and hides automatically when `authState.user.provider === "forwardauth"`, preventing ineffective local logout actions under reverse-proxy SSO even in multi-auth setups.

@@ -662,8 +662,13 @@ test.describe('OTS UI E2E Browser Testing', () => {
     await expect(page.locator('#otsAdminSMTPTestResult')).toContainText('starttls');
 
     await page.locator('#otsAdminTab-users').click();
+    await expect(page.locator('#otsAdminSaveUserBtn')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('form select option[value="ldap"]')).toHaveCount(1);
     await page.locator('input[placeholder="Username"]').fill('newuser');
     await page.locator('input[placeholder="Password (required for new local)"]').fill('StrongPass123!');
+    await page.locator('form select').selectOption('ldap');
+    await expect(page.locator('form input[type="password"]')).toBeDisabled();
+    await expect(page.locator('form input[type="password"]')).toHaveValue('');
     await page.locator('#otsAdminSaveUserBtn').click();
     await expect.poll(() => savedUser).toBe(true);
 
@@ -681,7 +686,7 @@ test.describe('OTS UI E2E Browser Testing', () => {
       acceptedFileTypes: '.txt',
       appTitle: 'OTS',
       authProvider: 'multi',
-      authProviders: ['local', 'forwardauth', 'oidc'],
+      authProviders: ['local', 'ldap', 'forwardauth', 'oidc'],
       authRequired: true,
       disableFileAttachment: false,
       maxAttachmentSizeTotal: 10485760,
@@ -714,10 +719,15 @@ test.describe('OTS UI E2E Browser Testing', () => {
     await expect(page.locator('#otsUserBadge')).toContainText('user4');
     await expect(page.locator('#otsLogoutBtn')).toHaveCount(0);
 
-    // 3. OIDC user in multi-auth shows Sign Out button
+    // 3. OIDC & LDAP users in multi-auth show Sign Out button
     mePayload = { authenticated: true, authorized: true, canSendEmail: true, groups: ['OTS-Creators'], provider: 'oidc', username: 'user3' };
     await page.reload();
     await expect(page.locator('#otsUserBadge')).toContainText('user3');
+    await expect(page.locator('#otsLogoutBtn')).toBeVisible();
+
+    mePayload = { authenticated: true, authorized: true, canSendEmail: true, groups: ['OTS-Creators'], provider: 'ldap', username: 'user2' };
+    await page.reload();
+    await expect(page.locator('#otsUserBadge')).toContainText('user2');
     await expect(page.locator('#otsLogoutBtn')).toBeVisible();
 
     // 4. ForwardAuth-only unauthenticated state displays #otsAuthForwardCard

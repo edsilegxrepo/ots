@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/edsilegxrepo/ots/pkg/audit"
+	"github.com/edsilegxrepo/ots/pkg/secsecrets"
 )
 
 // UserIdentityContextKey is the request context key used to retrieve authenticated UserIdentity.
@@ -28,6 +29,7 @@ const (
 	defaultOIDCStartWindow = time.Minute
 	maxLoginBodyBytes      = 4096
 	providerForwardAuth    = "forwardauth"
+	providerLDAP           = "ldap"
 	providerLocal          = "local"
 	providerMulti          = "multi"
 	providerOIDC           = "oidc"
@@ -36,7 +38,7 @@ const (
 type (
 	contextKey string
 
-	// AuthMiddleware wraps HTTP handlers to enforce ForwardAuth / Local / OIDC authentication and RBAC policies.
+	// AuthMiddleware wraps HTTP handlers to enforce ForwardAuth / Local / LDAP / OIDC authentication and RBAC policies.
 	//
 	//nolint:revive // AuthMiddleware is explicit and descriptive for callers
 	AuthMiddleware struct {
@@ -44,6 +46,7 @@ type (
 		forwardAuth       *ForwardAuthAuthenticator
 		localAuth         *LocalAuthenticator
 		localEnabled      bool
+		ldapAuth          *LDAPAuthenticator
 		oidcAuth          *OIDCAuthenticator
 		sessionStore      SessionStore
 		loginLimiter      *loginRateLimiter
@@ -111,14 +114,18 @@ func NewAuthMiddlewareWithLogger(cfg IAMConfig, localAuth *LocalAuthenticator, l
 	if err := am.initConnector(cfg); err != nil {
 		return nil, err
 	}
+	// Clear any raw LDAP bindPassword string or byte buffer copies once LDAPAuthenticator holds its own copy.
+	am.config.Connectors.LDAP.BindPassword = ""
+	secsecrets.ZeroBuffer(am.config.Connectors.LDAP.BindPasswordBytes)
+	am.config.Connectors.LDAP.BindPasswordBytes = nil
 	if !cfg.Enabled {
 		return am, nil
 	}
 
-	if am.localEnabled || am.oidcAuth != nil {
+	if am.localEnabled || am.ldapAuth != nil || am.oidcAuth != nil {
 		am.sessionStore = NewMemorySessionStore(DefaultSessionTTL)
 	}
-	if am.localEnabled {
+	if am.localEnabled || am.ldapAuth != nil {
 		am.loginLimiter = newLoginRateLimiter(defaultLoginIPLimit, defaultLoginAccountLimit, defaultLoginWindow)
 	}
 	if am.oidcAuth != nil {
@@ -128,7 +135,7 @@ func NewAuthMiddlewareWithLogger(cfg IAMConfig, localAuth *LocalAuthenticator, l
 	return am, nil
 }
 
-// ActiveConnector returns the resolved single connector ("local", "forwardauth", "oidc"),
+// ActiveConnector returns the resolved single connector ("local", "ldap", "forwardauth", "oidc"),
 // "multi" when multiple connectors run concurrently, or "" when disabled.
 func (am *AuthMiddleware) ActiveConnector() string {
 	active := am.ActiveConnectors()
@@ -154,6 +161,9 @@ func (am *AuthMiddleware) ActiveConnectors() []string {
 	if am.localEnabled {
 		active = append(active, providerLocal)
 	}
+	if am.ldapAuth != nil {
+		active = append(active, providerLDAP)
+	}
 	if am.oidcAuth != nil {
 		active = append(active, providerOIDC)
 	}
@@ -175,6 +185,11 @@ func (am *AuthMiddleware) Close() error {
 		am.oidcStartLimiter.Close()
 	}
 	var errs []error
+	if am.ldapAuth != nil {
+		if err := am.ldapAuth.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("closing LDAP authenticator: %w", err))
+		}
+	}
 	if am.oidcAuth != nil {
 		if err := am.oidcAuth.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("closing OIDC authenticator: %w", err))
@@ -193,9 +208,9 @@ func (am *AuthMiddleware) Enabled() bool {
 	return am != nil && am.config.Enabled
 }
 
-// HandleLogin validates password credentials against pre-enrolled users, applies IP+account backoff, and sets ots_session.
+// HandleLogin validates password credentials against pre-enrolled local/LDAP users, applies IP+account backoff, and sets ots_session.
 func (am *AuthMiddleware) HandleLogin(w http.ResponseWriter, r *http.Request) {
-	if !am.Enabled() || !am.localEnabled || am.localAuth == nil || am.sessionStore == nil || am.loginLimiter == nil {
+	if !am.Enabled() || (!am.localEnabled && am.ldapAuth == nil) || am.localAuth == nil || am.sessionStore == nil || am.loginLimiter == nil {
 		am.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Password authentication is not enabled"})
 		return
 	}
@@ -207,14 +222,14 @@ func (am *AuthMiddleware) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if blocked, retryAfter := am.loginLimiter.IsBlocked(clientIP, req.Username); blocked {
-		am.respondTooManyAttempts(w, r, req.Username, providerLocal, "login", retryAfter, start)
+		am.respondTooManyAttempts(w, r, req.Username, resolvePasswordAttemptProvider(am, req.Username, req.Provider), "login", retryAfter, start)
 		return
 	}
 
-	identity, boundProvider, authErr := am.authenticatePassword(req.Username, req.Password, req.Provider)
+	identity, boundProvider, authErr := am.authenticatePassword(r.Context(), req.Username, req.Password, req.Provider)
 	if authErr != nil || identity == nil {
 		if boundProvider == "" {
-			boundProvider = providerLocal
+			boundProvider = defaultPasswordProviderLabel(am)
 		}
 		am.handleLoginFailure(w, r, req.Username, boundProvider, clientIP, authErr, start)
 		return
@@ -540,17 +555,17 @@ func (am *AuthMiddleware) WithSessionStore(store SessionStore) *AuthMiddleware {
 func (am *AuthMiddleware) authenticateLocalBasic(r *http.Request) (*UserIdentity, string, time.Duration, error) {
 	username, password, ok := r.BasicAuth()
 	if !ok || username == "" || am.loginLimiter == nil {
-		return nil, providerLocal, 0, ErrInvalidCredentials
+		return nil, defaultPasswordProviderLabel(am), 0, ErrInvalidCredentials
 	}
 
 	clientIP := am.resolveClientIP(r)
 	if blocked, retryAfter := am.loginLimiter.IsBlocked(clientIP, username); blocked {
-		return nil, providerLocal, retryAfter, ErrTooManyAttempts
+		return nil, resolvePasswordAttemptProvider(am, username, ""), retryAfter, ErrTooManyAttempts
 	}
 
-	identity, boundProvider, err := am.authenticatePassword(username, password, "")
+	identity, boundProvider, err := am.authenticatePassword(r.Context(), username, password, "")
 	if boundProvider == "" {
-		boundProvider = providerLocal
+		boundProvider = defaultPasswordProviderLabel(am)
 	}
 	if err != nil {
 		if isExpectedAuthFailure(err) {
@@ -563,37 +578,59 @@ func (am *AuthMiddleware) authenticateLocalBasic(r *http.Request) (*UserIdentity
 	return identity, boundProvider, 0, nil
 }
 
-func (am *AuthMiddleware) authenticatePassword(username, password, hintProvider string) (*UserIdentity, string, error) {
-	if len(password) > maxPasswordBytes {
-		return nil, providerLocal, ErrInvalidCredentials
+func defaultPasswordProviderLabel(am *AuthMiddleware) string {
+	if !am.localEnabled && am.ldapAuth != nil {
+		return providerLDAP
 	}
-	if am.localAuth == nil || username == "" || password == "" {
-		EqualizePasswordTiming(password)
-		return nil, providerLocal, ErrInvalidCredentials
-	}
+	return providerLocal
+}
 
-	rec, err := am.localAuth.LookupActiveUser(username)
-	if err != nil {
-		if isExpectedAuthFailure(err) {
-			EqualizePasswordTiming(password)
+func resolvePasswordAttemptProvider(am *AuthMiddleware, username, hintProvider string) string {
+	hint := strings.ToLower(strings.TrimSpace(hintProvider))
+	if hint == providerLocal || hint == providerLDAP {
+		return hint
+	}
+	if am != nil && am.localAuth != nil && strings.TrimSpace(username) != "" {
+		if rec, found, err := am.localAuth.LookupUserRecord(username); err == nil && found {
+			if bound := NormalizeProvider(rec.Provider); bound != "" {
+				return bound
+			}
 		}
-		return nil, providerLocal, err
+	}
+	return defaultPasswordProviderLabel(am)
+}
+
+func (am *AuthMiddleware) authenticatePassword(ctx context.Context, username, password, hintProvider string) (*UserIdentity, string, error) {
+	fallbackProvider := resolvePasswordAttemptProvider(am, "", hintProvider)
+	if len(password) > maxPasswordBytes {
+		return nil, fallbackProvider, ErrInvalidCredentials
+	}
+	if am.localAuth == nil || strings.TrimSpace(username) == "" || password == "" {
+		EqualizePasswordTiming(password)
+		return nil, fallbackProvider, ErrInvalidCredentials
 	}
 
+	rec, found, err := am.localAuth.LookupUserRecord(username)
+	if err != nil {
+		return nil, fallbackProvider, err
+	}
+	if !found {
+		EqualizePasswordTiming(password)
+		return nil, fallbackProvider, ErrUserNotFound
+	}
 	bound := NormalizeProvider(rec.Provider)
+	if rec.Disabled {
+		EqualizePasswordTiming(password)
+		return nil, bound, ErrUserDisabled
+	}
+
 	hint := strings.ToLower(strings.TrimSpace(hintProvider))
 	if hint != "" && hint != bound {
 		EqualizePasswordTiming(password)
 		return nil, bound, ErrInvalidCredentials
 	}
 
-	if bound == providerLocal && am.localEnabled {
-		id, credErr := am.localAuth.AuthenticateCredentials(username, password)
-		return id, providerLocal, credErr
-	}
-
-	EqualizePasswordTiming(password)
-	return nil, bound, ErrInvalidCredentials
+	return am.dispatchBoundPasswordAuth(ctx, username, password, bound, rec)
 }
 
 func (am *AuthMiddleware) authenticateSessionCookie(r *http.Request) *UserIdentity {
@@ -648,12 +685,14 @@ func resolveActiveSessionRecord(am *AuthMiddleware, token, username string) *Use
 }
 
 func isSessionProviderValid(am *AuthMiddleware, sessionProvider, recordProvider string) bool {
-	connectorEnabled := (sessionProvider == providerLocal && am.localEnabled) || (sessionProvider == providerOIDC && am.oidcAuth != nil)
+	connectorEnabled := (sessionProvider == providerLocal && am.localEnabled) ||
+		(sessionProvider == providerLDAP && am.ldapAuth != nil) ||
+		(sessionProvider == providerOIDC && am.oidcAuth != nil)
 	return connectorEnabled && strings.EqualFold(recordProvider, sessionProvider)
 }
 
 func refreshSessionIdentity(identity, resolved *UserIdentity, sessionProvider string) *UserIdentity {
-	if sessionProvider != providerOIDC {
+	if sessionProvider != providerOIDC && sessionProvider != providerLDAP {
 		return resolved
 	}
 	refreshed := *identity
@@ -681,7 +720,14 @@ func (am *AuthMiddleware) authorizeEnrolledExternalIdentity(identity *UserIdenti
 		return nil, ErrInvalidCredentials
 	}
 
+	return enrichEnrolledExternalIdentity(identity, rec, expectedProvider), nil
+}
+
+func enrichEnrolledExternalIdentity(identity *UserIdentity, rec UserRecord, expectedProvider string) *UserIdentity {
 	enrolled := *identity
+	if rec.Username != "" {
+		enrolled.Username = rec.Username
+	}
 	enrolled.Provider = expectedProvider
 	if enrolled.Email == "" {
 		enrolled.Email = rec.Email
@@ -692,7 +738,7 @@ func (am *AuthMiddleware) authorizeEnrolledExternalIdentity(identity *UserIdenti
 			enrolled.Groups = slices.Clone(rec.Groups)
 		}
 	}
-	return &enrolled, nil
+	return &enrolled
 }
 
 func (am *AuthMiddleware) createSessionToken(identity *UserIdentity, ttl time.Duration) (string, error) {
@@ -726,7 +772,7 @@ func (am *AuthMiddleware) decodeLoginRequest(w http.ResponseWriter, r *http.Requ
 	}
 	if !am.emitLoginAudit(w, r, audit.EventAuthFailure, audit.Actor{
 		User:         userLabel,
-		AuthProvider: "local",
+		AuthProvider: resolvePasswordAttemptProvider(am, req.Username, req.Provider),
 	}, http.StatusUnauthorized, start) {
 		return req, clientIP, false
 	}
@@ -738,6 +784,8 @@ func (am *AuthMiddleware) defaultProviderLabel() string {
 	switch {
 	case am.localEnabled:
 		return providerLocal
+	case am.ldapAuth != nil:
+		return providerLDAP
 	case am.oidcAuth != nil:
 		return providerOIDC
 	case am.forwardAuth != nil:
@@ -745,6 +793,30 @@ func (am *AuthMiddleware) defaultProviderLabel() string {
 	default:
 		return "unknown"
 	}
+}
+
+func (am *AuthMiddleware) dispatchBoundPasswordAuth(ctx context.Context, username, password, bound string, rec UserRecord) (*UserIdentity, string, error) {
+	switch bound {
+	case providerLocal:
+		if am.localEnabled {
+			id, credErr := am.localAuth.AuthenticateCredentials(username, password)
+			return id, providerLocal, credErr
+		}
+	case providerLDAP:
+		if am.ldapAuth != nil {
+			id, credErr := am.ldapAuth.AuthenticateCredentials(ctx, username, password)
+			if credErr != nil || id == nil {
+				return id, providerLDAP, credErr
+			}
+			if id.Username != "" && !strings.EqualFold(id.Username, rec.Username) {
+				return nil, providerLDAP, ErrInvalidCredentials
+			}
+			return enrichEnrolledExternalIdentity(id, rec, providerLDAP), providerLDAP, nil
+		}
+	}
+
+	EqualizePasswordTiming(password)
+	return nil, bound, ErrInvalidCredentials
 }
 
 func (am *AuthMiddleware) emitAuditRecord(
@@ -809,6 +881,15 @@ func (am *AuthMiddleware) enableForwardAuth(cfg ForwardAuthConfig) error {
 	return nil
 }
 
+func (am *AuthMiddleware) enableLDAP(cfg LDAPConfig) error {
+	la, err := NewLDAPAuthenticator(cfg, am.logger)
+	if err != nil {
+		return err
+	}
+	am.ldapAuth = la
+	return nil
+}
+
 func (am *AuthMiddleware) enableOIDC(cfg OIDCConfig) error {
 	oa, err := NewOIDCAuthenticator(context.Background(), cfg)
 	if err != nil {
@@ -831,7 +912,13 @@ func (am *AuthMiddleware) handleLoginFailure(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	ensureLogger(am.logger).Error("authenticating local user credentials", "username", username, "error", authErr)
+	ensureLogger(am.logger).Error("authenticating user credentials", "username", username, "provider", providerLabel, "error", authErr)
+	if !am.emitLoginAudit(w, r, audit.EventAuthFailure, audit.Actor{
+		User:         username,
+		AuthProvider: providerLabel,
+	}, http.StatusInternalServerError, start) {
+		return
+	}
 	am.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Authentication service temporarily unavailable"})
 }
 
@@ -860,7 +947,7 @@ func (am *AuthMiddleware) handleUnauthenticated(
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if providerLabel == providerOIDC || (providerLabel == providerForwardAuth && am.oidcAuth != nil && !am.localEnabled) {
+	if providerLabel == providerOIDC || (providerLabel == providerForwardAuth && am.oidcAuth != nil && !am.localEnabled && am.ldapAuth == nil) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="OTS Authentication Required"`)
 	} else {
 		w.Header().Set("WWW-Authenticate", `Basic realm="OTS Authentication Required"`)
@@ -882,6 +969,8 @@ func (am *AuthMiddleware) initConnector(cfg IAMConfig) error {
 	case providerLocal:
 		am.localEnabled = true
 		return nil
+	case providerLDAP:
+		return am.enableLDAP(cfg.Connectors.LDAP)
 	case providerForwardAuth:
 		return am.enableForwardAuth(cfg.Connectors.ForwardAuth)
 	case providerOIDC:
@@ -896,13 +985,19 @@ func (am *AuthMiddleware) initConnector(cfg IAMConfig) error {
 func (am *AuthMiddleware) initMultiConnectors(cfg IAMConfig, connector string) error {
 	wantForward := cfg.Connectors.ForwardAuth.Enabled
 	wantOIDC := cfg.Connectors.OIDC.Enabled
-	wantLocal := cfg.Connectors.Local.Enabled || (!wantForward && !wantOIDC && connector == "")
+	wantLDAP := cfg.Connectors.LDAP.Enabled
+	wantLocal := cfg.Connectors.Local.Enabled || (!wantForward && !wantOIDC && !wantLDAP && connector == "")
 
-	if !wantLocal && !wantForward && !wantOIDC {
+	if !wantLocal && !wantForward && !wantOIDC && !wantLDAP {
 		return errors.New("multi-auth requires at least one enabled connector under iam.connectors")
 	}
 
 	am.localEnabled = wantLocal
+	if wantLDAP {
+		if err := am.enableLDAP(cfg.Connectors.LDAP); err != nil {
+			return err
+		}
+	}
 	if wantForward {
 		if err := am.enableForwardAuth(cfg.Connectors.ForwardAuth); err != nil {
 			return err
@@ -977,6 +1072,21 @@ func (am *AuthMiddleware) resolveClientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+func (am *AuthMiddleware) resolveForwardAuthIdentity(r *http.Request) (authResolution, bool) {
+	if am.forwardAuth == nil || !am.forwardAuth.IsTrustedProxy(r.RemoteAddr) {
+		return authResolution{}, false
+	}
+	id, err := am.forwardAuth.Authenticate(r)
+	if err == nil {
+		id, err = am.authorizeEnrolledExternalIdentity(id, providerForwardAuth)
+		return authResolution{identity: id, providerLabel: providerForwardAuth, authErr: err}, true
+	}
+	if errors.Is(err, ErrMissingUser) && (am.localEnabled || am.ldapAuth != nil) && hasBasicAuthorization(r) {
+		return authResolution{}, false
+	}
+	return authResolution{providerLabel: providerForwardAuth, authErr: err}, true
+}
+
 func (am *AuthMiddleware) resolveOIDCRedirectURL(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -1012,18 +1122,11 @@ func (am *AuthMiddleware) resolveProtectedIdentity(r *http.Request) authResoluti
 		}
 	}
 
-	if am.forwardAuth != nil && am.forwardAuth.IsTrustedProxy(r.RemoteAddr) {
-		id, err := am.forwardAuth.Authenticate(r)
-		if err == nil {
-			id, err = am.authorizeEnrolledExternalIdentity(id, providerForwardAuth)
-			return authResolution{identity: id, providerLabel: providerForwardAuth, authErr: err}
-		}
-		if !errors.Is(err, ErrMissingUser) || !am.localEnabled || !hasBasicAuthorization(r) {
-			return authResolution{providerLabel: providerForwardAuth, authErr: err}
-		}
+	if res, handled := am.resolveForwardAuthIdentity(r); handled {
+		return res
 	}
 
-	if am.localEnabled && hasBasicAuthorization(r) {
+	if (am.localEnabled || am.ldapAuth != nil) && hasBasicAuthorization(r) {
 		id, label, retryAfter, err := am.authenticateLocalBasic(r)
 		return authResolution{identity: id, providerLabel: label, retryAfter: retryAfter, authErr: err}
 	}

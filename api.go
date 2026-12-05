@@ -592,7 +592,7 @@ func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error
 
 func (a *APIServer) handleAuthLogin(res http.ResponseWriter, r *http.Request) {
 	if a.authMW == nil {
-		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "local authentication is not enabled"})
+		a.jsonResponse(res, http.StatusBadRequest, map[string]string{"error": "password authentication is not enabled"})
 		return
 	}
 	a.authMW.HandleLogin(res, r)

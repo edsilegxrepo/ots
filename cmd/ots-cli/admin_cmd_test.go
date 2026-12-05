@@ -85,22 +85,7 @@ func TestAdminCLISubcommands(t *testing.T) {
 	require.NoError(t, rootCmd.Execute())
 	assert.Equal(t, validSHA256Hex, gotPurgeBody["redis_key_hash"])
 
-	// Users list, upsert & delete
-	outBuf.Reset()
-	rootCmd.SetArgs([]string{"admin", "users", "list", "--instance", srv.URL, "--token", "admin-jwt"})
-	require.NoError(t, rootCmd.Execute())
-	assert.Contains(t, outBuf.String(), `"username": "alice"`)
-
-	outBuf.Reset()
-	rootCmd.SetArgs([]string{"admin", "users", "upsert", "--instance", srv.URL, "--token", "admin-jwt", "--username", "bob", "--provider", "oidc", "--email", "bob@example.com", "--groups", "OTS-Admins"})
-	require.NoError(t, rootCmd.Execute())
-	assert.Equal(t, "bob", gotUpsertBody["username"])
-	assert.Equal(t, "oidc", gotUpsertBody["provider"])
-
-	outBuf.Reset()
-	rootCmd.SetArgs([]string{"admin", "users", "delete", "--instance", srv.URL, "--token", "admin-jwt", "--username", "alice"})
-	require.NoError(t, rootCmd.Execute())
-	assert.Equal(t, "alice", gotDeleted)
+	assertAdminUsersCLISubcommands(t, srv.URL, &outBuf, &gotUpsertBody, &gotDeleted)
 
 	// Invalid hash rejected before HTTP call -> ExitInvalidArgs (2)
 	rootCmd.SetArgs([]string{"admin", "purge", "--instance", srv.URL, "--token", "admin-jwt", "--hash", "not-sha256", "--id", ""})
@@ -119,6 +104,33 @@ func TestAdminCLISubcommands(t *testing.T) {
 	rateErr := rootCmd.Execute()
 	require.ErrorIs(t, rateErr, client.ErrRateLimited)
 	assert.Equal(t, ExitQuotaError, mapExitCode(rateErr))
+}
+
+func assertAdminUsersCLISubcommands(t *testing.T, srvURL string, outBuf *bytes.Buffer, gotUpsertBody *map[string]any, gotDeleted *string) {
+	t.Helper()
+	outBuf.Reset()
+	rootCmd.SetArgs([]string{"admin", "users", "list", "--instance", srvURL, "--token", "admin-jwt"})
+	require.NoError(t, rootCmd.Execute())
+	assert.Contains(t, outBuf.String(), `"username": "alice"`)
+
+	for _, tc := range []struct {
+		user     string
+		provider string
+	}{
+		{"bob", "oidc"},
+		{"user2", "ldap"},
+	} {
+		outBuf.Reset()
+		rootCmd.SetArgs([]string{"admin", "users", "upsert", "--instance", srvURL, "--token", "admin-jwt", "--username", tc.user, "--provider", tc.provider, "--email", tc.user + "@example.com", "--groups", "OTS-Admins"})
+		require.NoError(t, rootCmd.Execute())
+		assert.Equal(t, tc.user, (*gotUpsertBody)["username"])
+		assert.Equal(t, tc.provider, (*gotUpsertBody)["provider"])
+	}
+
+	outBuf.Reset()
+	rootCmd.SetArgs([]string{"admin", "users", "delete", "--instance", srvURL, "--token", "admin-jwt", "--username", "alice"})
+	require.NoError(t, rootCmd.Execute())
+	assert.Equal(t, "alice", *gotDeleted)
 }
 
 func TestAuditFollowCacheFIFOEviction(t *testing.T) {

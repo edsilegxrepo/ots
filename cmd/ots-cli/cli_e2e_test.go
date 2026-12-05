@@ -686,8 +686,10 @@ roles:
 
 func testSubprocessMultiAuthIsolation(t *testing.T, tmpDir, otsBin, cliBin, customFile, usersFile string) {
 	t.Helper()
-	// Phase B multi-auth + --provider oidc subprocess isolation check
+	// Phase B/C multi-auth + --provider oidc / --provider ldap subprocess isolation check
 	_, _, code := runCLI(t, cliBin, "", "user", "add", "--username", "oidc-dave", "--provider", "oidc", "--groups", "OTS-Creators", "--users-file", usersFile)
+	require.Equal(t, ExitSuccess, code)
+	_, _, code = runCLI(t, cliBin, "", "user", "add", "--username", "ldap-eve", "--provider", "ldap", "--groups", "OTS-Creators", "--users-file", usersFile)
 	require.Equal(t, ExitSuccess, code)
 	iamMulti := filepath.Join(tmpDir, "iam-multi.yaml")
 	require.NoError(t, os.WriteFile(iamMulti, fmt.Appendf(nil, `
@@ -721,7 +723,13 @@ roles:
 	_, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: oidc-dave", "-H", "Remote-Groups: OTS-Creators", "--instance", multiURL, "oidc-via-fwd-denied")
 	assert.Equal(t, ExitAuthError, code)
 
+	_, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: ldap-eve", "-H", "Remote-Groups: OTS-Creators", "--instance", multiURL, "ldap-via-fwd-denied")
+	assert.Equal(t, ExitAuthError, code)
+
 	_, _, code = runCLI(t, cliBin, "", "create", "-u", "oidc-dave:anypass", "--instance", multiURL, "oidc-via-basic-denied")
+	assert.Equal(t, ExitAuthError, code)
+
+	_, _, code = runCLI(t, cliBin, "", "create", "-u", "ldap-eve:anypass", "--instance", multiURL, "ldap-via-basic-denied")
 	assert.Equal(t, ExitAuthError, code)
 
 	_, _, code = runCLI(t, cliBin, "", "create", "-H", "Remote-User: unknown", "-H", "Remote-Groups: OTS-Creators", "--instance", multiURL, "unknown-denied")

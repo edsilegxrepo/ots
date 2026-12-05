@@ -27,10 +27,13 @@ const (
 )
 
 type (
-	// FieldTarget associates a human-safe configuration field label with a mutable string pointer.
+	// FieldTarget associates a human-safe configuration field label with a mutable string or byte-slice pointer.
+	// When both Value and BytesValue are set, ResolveFields reads raw input from Value, clears Value, and stores
+	// resolved secret bytes in BytesValue so decrypted ciphertexts avoid string heap allocations.
 	FieldTarget struct {
-		Name  string
-		Value *string
+		Name       string
+		Value      *string
+		BytesValue *[]byte
 	}
 
 	// Options controls master key lookup and strict encrypted-secret policy for startup secret unwrapping.
@@ -147,13 +150,16 @@ func ResolveFields(ctx context.Context, opts Options, targets []FieldTarget) err
 	}()
 
 	for _, target := range targets {
-		if target.Value == nil || *target.Value == "" {
+		raw, ok := readTargetRaw(target)
+		if !ok {
 			continue
 		}
-		raw := *target.Value
 		if !IsCiphertext(raw) {
 			if opts.RequireEncrypted {
 				return fmt.Errorf("%s: %w", target.Name, ErrPlaintextSecret)
+			}
+			if target.BytesValue != nil {
+				*target.BytesValue = []byte(raw)
 			}
 			continue
 		}
@@ -169,11 +175,30 @@ func ResolveFields(ctx context.Context, opts Options, targets []FieldTarget) err
 		if err != nil {
 			return fmt.Errorf("%s: %w", target.Name, err)
 		}
-		*target.Value = string(plain)
-		ZeroBuffer(plain)
+		assignTargetPlaintext(target, plain)
 	}
 
 	return nil
+}
+
+func readTargetRaw(target FieldTarget) (string, bool) {
+	if target.Value == nil || *target.Value == "" {
+		return "", false
+	}
+	raw := *target.Value
+	if target.BytesValue != nil {
+		*target.Value = ""
+	}
+	return raw, true
+}
+
+func assignTargetPlaintext(target FieldTarget, plain []byte) {
+	if target.BytesValue != nil {
+		*target.BytesValue = plain
+		return
+	}
+	*target.Value = string(plain)
+	ZeroBuffer(plain)
 }
 
 // ResolveMasterKey loads and validates the 32-byte SecretProtector master key using OS security guards.

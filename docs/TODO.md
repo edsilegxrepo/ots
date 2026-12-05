@@ -240,7 +240,7 @@ Execute sequentially in 4 mergeable phases so code, tests (unit + E2E), and docu
   - **Docs Review & Update:** Audit and update [docs/AUTH.md](AUTH.md) (mandatory `users.yaml` pre-enrollment, 1-to-1 per-user provider binding, multi-connector dispatch & rate limiters), [docs/LOGIN_FORM_LOCALAUTH.md](LOGIN_FORM_LOCALAUTH.md), [docs/UI.md](UI.md) (`authProviders` login/navbar behavior), [docs/AUDIT.md](AUDIT.md) (`auth_provider` event fields), [README.md](../README.md) (`ots-cli user add --provider oidc`), [SECURITY.md](../SECURITY.md), and [CHANGELOG.md](../CHANGELOG.md); check off Phase B in [TODO.md](TODO.md).
   - **Gate:** `golangci-lint` (6 modules) + ESLint + all Phase B unit & E2E suites green + updated docs consistent with code.
 
-- [ ] **Phase C — Native Multi-Server LDAPS Connector (Section 2)**
+- [x] **Phase C — Native Multi-Server LDAPS Connector (Section 2)**
   - **Depends on:** Phase A (`bindPassword` via `secretprotector`) + Phase B (per-user provider binding & multi-auth dispatcher).
   - **Changes:** Implement [pkg/auth/ldap.go](../pkg/auth/ldap.go) (`LDAPAuthenticator`) enforcing `ldaps://` / mandatory `StartTLS` (rejecting cleartext LDAP), RFC 4515 filter escaping, `MaxPasswordBytes` guard, RFC 4514 `memberOf` parsing, multi-DC failover without `ResultCode 49` retries, and zeroized `v1:gcm:` `bindPassword`; wire `"ldap"` across `AuthMiddleware`, [main.go](../main.go), `ots-cli user add`, [cmd_admin.go#L112](../cmd/ots-cli/cmd_admin.go#L112), [api_admin.go#L437-L440](../api_admin.go#L437-L440), and [admin.vue#L188-L200](../src/components/admin.vue#L188-L200).
   - **Tests (Unit + E2E):**

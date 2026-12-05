@@ -640,7 +640,15 @@ func appendIAMSecretTargets(targets []secsecrets.FieldTarget, iamCfg *auth.IAMCo
 	if iamCfg == nil {
 		return targets
 	}
+	if envBindPW := os.Getenv("LDAP_BIND_PASSWORD"); envBindPW != "" {
+		iamCfg.Connectors.LDAP.BindPassword = envBindPW
+	}
 	targets = append(targets,
+		secsecrets.FieldTarget{
+			Name:       "iam.connectors.ldap.bindPassword",
+			Value:      &iamCfg.Connectors.LDAP.BindPassword,
+			BytesValue: &iamCfg.Connectors.LDAP.BindPasswordBytes,
+		},
 		secsecrets.FieldTarget{Name: "iam.connectors.oidc.clientSecret", Value: &iamCfg.Connectors.OIDC.ClientSecret},
 		secsecrets.FieldTarget{Name: "iam.notifications.smtp.password", Value: &iamCfg.Notifications.SMTP.Password},
 		secsecrets.FieldTarget{Name: "iam.notifications.smtp.notifySigningSecret", Value: &iamCfg.Notifications.SMTP.NotifySigningSecret},
@@ -761,7 +769,7 @@ func (s *Server) configureAPIAuth(authMW *auth.AuthMiddleware, iamCfg auth.IAMCo
 		return
 	}
 	active := authMW.ActiveConnectors()
-	if slices.Contains(active, "local") || slices.Contains(active, "oidc") {
+	if slices.Contains(active, "local") || slices.Contains(active, "ldap") || slices.Contains(active, "oidc") {
 		authMW.WithSessionStore(auth.NewSessionStoreForStorage(s.api.store, auth.DefaultSessionTTL))
 		if slices.Contains(active, "oidc") {
 			authMW.WithOIDCTxStore(auth.NewOIDCTxStoreForStorage(s.api.store))
@@ -930,6 +938,14 @@ func (s *Server) setupIAMHandler(next http.Handler) (http.Handler, int, error) {
 		return nil, ExitAuthError, err
 	}
 	authMW, err := auth.NewAuthMiddlewareWithLogger(iamCfg, localAuth, s.logger)
+	iamCfg.Connectors.LDAP.BindPassword = ""
+	secsecrets.ZeroBuffer(iamCfg.Connectors.LDAP.BindPasswordBytes)
+	iamCfg.Connectors.LDAP.BindPasswordBytes = nil
+	if s.resolvedIAMCfg != nil {
+		s.resolvedIAMCfg.Connectors.LDAP.BindPassword = ""
+		secsecrets.ZeroBuffer(s.resolvedIAMCfg.Connectors.LDAP.BindPasswordBytes)
+		s.resolvedIAMCfg.Connectors.LDAP.BindPasswordBytes = nil
+	}
 	if err != nil {
 		return nil, ExitAuthError, fmt.Errorf("initializing IAM auth middleware: %w", err)
 	}

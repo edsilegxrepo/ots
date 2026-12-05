@@ -109,7 +109,7 @@ func init() {
 	adminPurgeCmd.Flags().String("id", "", "Raw secret_id of the secret to purge")
 
 	adminUsersUpsertCmd.Flags().String("username", "", "Username to create or update (required)")
-	adminUsersUpsertCmd.Flags().String("provider", "local", "Auth provider: local, forwardauth, or oidc")
+	adminUsersUpsertCmd.Flags().String("provider", "local", "Auth provider: local, forwardauth, oidc, or ldap")
 	adminUsersUpsertCmd.Flags().String("password", "", "Password for local accounts")
 	adminUsersUpsertCmd.Flags().String("email", "", "User email address")
 	adminUsersUpsertCmd.Flags().StringSlice("groups", nil, "Comma-separated or repeated RBAC group names")

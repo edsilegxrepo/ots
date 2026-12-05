@@ -3,6 +3,14 @@
 All notable changes to **OTS (One-Time Secrets)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.60.7] - 2026-12-01
+
+### Added
+- **Native Multi-Server LDAPS / `StartTLS` Connector (`pkg/auth/`, `pkg/secsecrets/`, `main.go`, `api_admin.go`, `cmd/ots-cli/`, `src/components/admin.vue`):**
+  - Implemented `pkg/auth/ldap.go` (`NewLDAPAuthenticator`, `AuthenticateCredentials`, `ExtractLDAPGroupCNs`, `Close`) enforcing `ldaps://` (TLS >= 1.2) or mandatory pre-Bind `StartTLS` (with `dialTimeoutSeconds`/`requestTimeoutSeconds` and `ctx` deadline clamping, rejecting cleartext `ldap://` and malformed `userFilter` at startup), pre-dial whitespace/`MaxPasswordBytes` guards, RFC 4515 filter escaping, ephemeral user Bind connections, RFC 4514 `memberOf` CN extraction plus post-auth Active Directory `LDAP_MATCHING_RULE_IN_CHAIN` (`1.2.840.113556.1.4.1941`) nested group queries (with optional `groupBaseDn`), sequential multi-DC transport failover aborting immediately without retries on `ResultCode 49` (both service Bind and user Bind) and `SizeLimitExceeded`, and `secsecrets.FieldTarget.BytesValue` `v1:gcm:` `bindPassword` / `LDAP_BIND_PASSWORD` decryption directly into scrubbable `BindPasswordBytes` zeroed on init and `Close()`.
+  - Enabled `"ldap"` across `AuthMiddleware` (`enableLDAP`, `authenticatePassword` login & Basic Auth dispatch, canonical `users.yaml` username alignment, accurate disabled/`500` `EventAuthFailure` `auth_provider` attribution, `refreshSessionIdentity`, `ActiveConnectors`), startup secret scrubbing in `main.go`, `POST /api/admin/users`, `ots-cli user add --provider ldap`, `ots-cli admin users upsert`, and the `/admin` Users provider selector in `src/components/admin.vue` (disabling and clearing the password field for non-`local` providers).
+  - Added comprehensive unit, 4-connector middleware (`pkg/auth/multi_connector_test.go`), server startup secret-zeroization (`phase_c_server_test.go`), CLI unit & live LDAPS subprocess (`ldap_multi_e2e_test.go`), Vitest, and Playwright Chromium coverage alongside OpenAPI and documentation updates (`docs/AUTH.md`, `docs/openapi.yaml`, `frontend/api.html`, `docs/UI.md`, `docs/LOGIN_FORM_LOCALAUTH.md`, `docs/AUDIT.md`, `README.md`, `SECURITY.md`, `ARCHITECTURE.md`, `docs/TODO.md`).
+
 ## [v1.60.6] - 2026-12-01
 
 ### Added

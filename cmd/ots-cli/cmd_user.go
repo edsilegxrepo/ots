@@ -71,7 +71,7 @@ func init() {
 	userAddCmd.Flags().String("username", "", "Username for the new account (required)")
 	userAddCmd.Flags().String("email", "", "Email address for the user")
 	userAddCmd.Flags().String("groups", "", "Comma-separated list of RBAC groups (e.g. 'DevOps,OTS-Creators')")
-	userAddCmd.Flags().String("provider", "local", "Authentication provider ('local', 'oidc', or 'forwardauth')")
+	userAddCmd.Flags().String("provider", "local", "Authentication provider ('local', 'oidc', 'ldap', or 'forwardauth')")
 	userAddCmd.Flags().String("users-file", "/etc/ots/users.yaml", "Path to users.yaml file")
 	userAddCmd.Flags().Bool("password-stdin", false, "Read explicit password from STDIN")
 	userAddCmd.Flags().Bool("create-ots-link", false, "Generate single-use OTS secret link containing onboarding credentials")
@@ -168,9 +168,9 @@ func validateUserAddProvider(username, provider string) (string, error) {
 		normalized = "local"
 	}
 	switch normalized {
-	case "local", "forwardauth", "oidc":
+	case "local", "forwardauth", "oidc", "ldap":
 	default:
-		return "", fmt.Errorf("invalid provider %q: must be 'local', 'oidc', or 'forwardauth'", normalized)
+		return "", fmt.Errorf("invalid provider %q: must be 'local', 'oidc', 'ldap', or 'forwardauth'", normalized)
 	}
 	return normalized, nil
 }

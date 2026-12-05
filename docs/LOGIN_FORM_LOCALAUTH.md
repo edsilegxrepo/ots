@@ -2,7 +2,7 @@
 
 **Document Version:** 1.1.0  
 **Target Audience:** Frontend Engineers, Backend Architects, Security Engineers  
-**Status:** Implemented (`v1.50.8+` / Phase 8 & Phase B `v1.60.5+` — Local/Multi-Auth Login UI, stateful CSPRNG `SessionStore` for in-memory & Redis, dynamic `Secure` `HttpOnly; SameSite=Lax` cookies, dual IP+account rate limiting, `CrossOriginProtection` CSRF safety, `/api/settings` `authProviders` discovery, and optional `provider` binding hint alongside HTTP Basic Auth).  
+**Status:** Implemented (`v1.50.8+` / Phases 8, B & C — Local/LDAP/Multi-Auth Login UI, stateful CSPRNG `SessionStore` for in-memory & Redis, dynamic `Secure` `HttpOnly; SameSite=Lax` cookies, dual IP+account rate limiting, `CrossOriginProtection` CSRF safety, `/api/settings` `authProviders` discovery, and optional `provider` binding hint alongside HTTP Basic Auth).  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -81,18 +81,18 @@ Exposes customization settings alongside non-breaking additive IAM status metada
   "acceptedFileTypes": "",
   "disableFileAttachment": false,
   "maxAttachmentSizeTotal": 0,
-  "maxSecretSize": 119304647,
+  "maxSecretSize": 121168782,
   "authRequired": true,
   "authProvider": "local",
   "authProviders": ["local"]
 }
 ```
-*(In concurrent multi-auth mode, `authProvider` reports `"multi"` and `authProviders` lists all enabled connectors, e.g. `["local", "oidc", "forwardauth"]`.)*
+*(In concurrent multi-auth mode, `authProvider` reports `"multi"` and `authProviders` lists all enabled connectors, e.g. `["local", "ldap", "oidc", "forwardauth"]`.)*
 
 ---
 
 ### Endpoint 2: Authenticate User (`POST /api/auth/login`)
-Authenticates local username and password against `users.yaml` (Argon2id).
+Authenticates password credentials against `users.yaml` (`local` Argon2id) or `LDAPS` / `StartTLS` (`ldap`).
 
 * **Request**: `POST /api/auth/login`
 * **Headers**: `Content-Type: application/json`
@@ -114,7 +114,9 @@ Authenticates local username and password against `users.yaml` (Argon2id).
     "username": "bob",
     "email": "bob@example.com",
     "groups": ["OTS-Creators", "DevOps"],
-    "provider": "local"
+    "provider": "local",
+    "isAdmin": false,
+    "canSendEmail": true
   }
 }
 ```
@@ -138,6 +140,9 @@ Returns current authenticated session user details.
 ```json
 {
   "authenticated": true,
+  "authorized": true,
+  "isAdmin": false,
+  "canSendEmail": true,
   "username": "bob",
   "email": "bob@example.com",
   "groups": ["OTS-Creators", "DevOps"],
@@ -184,8 +189,8 @@ Terminates active user session and clears authentication cookies.
 
 3. **`src/components/create.vue` Guard**:
    - Waits for `authState.checked` + `/api/isWritable` before rendering the form (avoiding lock/form flicker on initial load).
-   - Evaluates `hasAuthProvider('local' | 'oidc' | 'forwardauth')` independently so `#otsAuthLockCard` (Local Login Modal trigger) and `#otsAuthOIDCCard` (SSO redirect) render side-by-side in concurrent multi-auth mode (`#otsAuthForwardCard` appears only in proxy-only ForwardAuth 401 state), plus `#otsAuthForbiddenCard` on `403` RBAC denial.
-   - All `ots_session` cookies (`local` and `oidc`) are re-checked live against `users.yaml` (`ResolveActiveIdentity` + provider match) on `/api/auth/me` and protected routes, revoking immediately when a user is disabled, deleted, or rebound to another provider.
+   - Evaluates `hasAuthProvider('local' | 'ldap' | 'oidc' | 'forwardauth')` independently so `#otsAuthLockCard` (Local/LDAP Login Modal trigger) and `#otsAuthOIDCCard` (SSO redirect) render side-by-side in concurrent multi-auth mode (`#otsAuthForwardCard` appears only in proxy-only ForwardAuth 401 state), plus `#otsAuthForbiddenCard` on `403` RBAC denial.
+   - All `ots_session` cookies (`local`, `ldap`, and `oidc`) are re-checked live against `users.yaml` (`ResolveActiveIdentity` + provider match) on `/api/auth/me` and protected routes, revoking immediately when a user is disabled, deleted, or rebound to another provider.
    - If a `POST /api/create/raw` request encounters `401 Unauthorized` or `403 Forbidden`, wipes/locks cleanly and opens `login-modal.vue` (or emits SSO expiry / renders `#otsAuthForbiddenCard` on `403`).
 
 ---

@@ -2,7 +2,7 @@
 
 **Document Version:** 1.1.0  
 **Target Audience:** Security Engineers, Compliance Officers, System Administrators, SIEM Operators  
-**Status:** Implemented (`v1.50.x` Phase 7 — `pkg/audit`, `Storage.Type()`, async NDJSON writer with graceful shutdown drain, `ots_audit_events_dropped_total` counter, `--audit-fail-closed` flag, and full lifecycle/auth events).  
+**Status:** Implemented (`v1.60.x` Phases 7, B & C — `pkg/audit`, `Storage.Type()`, async NDJSON writer with graceful shutdown drain, `ots_audit_events_dropped_total` counter, `--audit-fail-closed` flag, provider-bound `actor.auth_provider` across `local`/`ldap`/`oidc`/`forwardauth`, and full lifecycle/auth/admin events).  
 **System:** OTS (One-Time Secret Engine)  
 
 ---
@@ -159,10 +159,10 @@ Emitted on `POST /api/burn/{id}` (`secret_burned`) and on missing/error lookups 
 ```
 
 ### Event 4: Authentication & Authorization (`auth_success`, `auth_failure`, `authz_denied`)
-Emitted by `pkg/auth.AuthMiddleware` on protected endpoints: `auth_success` (`200`), `auth_failure` (`401`), and `authz_denied` (`403` RBAC group mismatch). Under both single-connector and concurrent `multi` authentication (`local`, `oidc`, `forwardauth`), `actor.auth_provider` records the specific resolved connector (or `"anonymous"` for unauthenticated public endpoints) for every audit event:
+Emitted by `pkg/auth.AuthMiddleware` on protected endpoints: `auth_success` (`200`), `auth_failure` (`401`), and `authz_denied` (`403` RBAC group mismatch). Under both single-connector and concurrent `multi` authentication (`local`, `ldap`, `oidc`, `forwardauth`), `actor.auth_provider` records the specific resolved connector (or `"anonymous"` for unauthenticated public endpoints) for every audit event:
 
 ```json
-{"timestamp":"2026-08-11T21:48:00.012Z","event_id":"evt_7e8f9a0b","event_type":"auth_failure","actor":{"ip":"203.0.113.88","user":"unknown","groups":[],"auth_provider":"local","user_agent":"curl/7.68.0"},"resource":{},"access":{"type":"auth_check","http_method":"POST","path":"/api/create","status_code":401,"duration_ms":1.4}}
+{"timestamp":"2026-08-11T21:48:00.012Z","event_id":"evt_7e8f9a0b","event_type":"auth_failure","actor":{"ip":"203.0.113.88","user":"unknown","groups":[],"auth_provider":"local","user_agent":"curl/7.68.0"},"resource":{},"access":{"type":"login","http_method":"POST","path":"/api/auth/login","status_code":401,"duration_ms":1.4}}
 ```
 
 ### Event 5: Dual-Channel Notification & Admin Actions (`notification_sent`, `admin_action`)

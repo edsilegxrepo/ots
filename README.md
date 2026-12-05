@@ -31,7 +31,7 @@ This document provides complete operational, deployment, security assessment, us
 - **Background Expiration Pruning:** Unread secrets expire automatically according to configured TTL timers (default: 24 hours) via active background ticker routines.
 
 ### Authentication Configuration & RBAC
-- **Public Default & Optional Enterprise IAM:** By default, secret creation (`POST /api/create`) and secret retrieval (`GET /api/get/{id}`) operate unauthenticated for seamless sharing. With `--iam-config` (`iam.enabled: true`), creation/burn/admin routes require pre-enrolled accounts in `users.yaml` across `local`, `oidc`, `forwardauth`, or concurrent `multi` authentication while keeping public secret retrieval (`GET /api/get/{id}`) anonymous.
+- **Public Default & Optional Enterprise IAM:** By default, secret creation (`POST /api/create`) and secret retrieval (`GET /api/get/{id}`) operate unauthenticated for seamless sharing. With `--iam-config` (`iam.enabled: true`), creation/burn/admin routes require pre-enrolled accounts in `users.yaml` across `local`, `ldap`, `oidc`, `forwardauth`, or concurrent `multi` authentication while keeping public secret retrieval (`GET /api/get/{id}`) anonymous.
 - **Metrics Endpoint RBAC (`metricsAllowedSubnets`):** Access to Prometheus telemetry (`GET /metrics`) is restricted using CIDR IP subnet whitelist filtering (`metricsAllowedSubnets: ["10.0.0.0/8", "127.0.0.1/32"]`).
 - **Unprivileged Runtime Context:** The server binary runs in an unprivileged user execution context. It does not require root privileges or raw socket access.
 
@@ -118,7 +118,7 @@ The codebase adheres strictly to Go and TypeScript best practices, enforced by c
 |---|---|---|---|
 | `trustedProxies` | `[]string` | `[]` | List of trusted proxy CIDRs/IPs for anti-spoofing client IP extraction. |
 | `metricsAllowedSubnets` | `[]string` | `[]` | Whitelisted CIDR subnets allowed to query the `/metrics` endpoint. |
-| `maxSecretSize` | `int64` | `121217024` (115.6MB) | Maximum payload size cap per secret creation request. |
+| `maxSecretSize` | `int64` | `121168782` (115.55 MiB) | Maximum payload size cap per secret creation request. |
 | `maxAttachmentSizeTotal` | `int64` | `0` | Cumulative instance storage usage limit in bytes (0 = unlimited). |
 | `rateLimitCreate` | `int` | `30` | Max secret creation requests permitted per IP per sliding window minute. |
 | `disableSearchIndex` | `*bool` | `true` | Exclude instance from search engine indexing (`robots.txt` / `X-Robots-Tag`). |
@@ -186,17 +186,20 @@ ots-cli genpass --length 32
 | `2` | `ExitInvalidArgs` | Malformed CLI arguments or invalid URL syntax |
 | `3` | `ExitNetworkError` | HTTP connection failure / host unreachable |
 | `4` | `ExitSecretNotFound` | Secret not found, expired, or already burned (HTTP 404) |
-| `5` | `ExitDecryptionFailed` | Decryption error or invalid decryption key |
+| `5` | `ExitDecryptionFailed` / `ExitAuthError` | Decryption error / invalid key or auth/permission failure (HTTP 401/403) |
+| `6` | `ExitFileIOError` | Local file open, stat, or write failure |
+| `7` | `ExitQuotaError` | Rate limit or payload quota exceeded (HTTP 413/429) |
 
 ### 5.4 User Directory Provisioning (`ots-cli user`)
 
-All enabled IAM connectors (`local`, `oidc`, `forwardauth`) require pre-enrolling accounts in `users.yaml` (`iam.usersFilePath`) with a strict 1-to-1 `provider` binding and empty password hashes on non-`local` accounts.
+All enabled IAM connectors (`local`, `ldap`, `oidc`, `forwardauth`) require pre-enrolling accounts in `users.yaml` (`iam.usersFilePath`) with a strict 1-to-1 `provider` binding and empty password hashes on non-`local` accounts.
 
 ```bash
 # Provision local user with auto-generated password & Argon2id hash
 ots-cli user add --username alice --provider local --groups DevOps,SecOps --users-file /etc/ots/users.yaml
 
-# Provision passwordless OIDC or ForwardAuth user
+# Provision passwordless LDAP, OIDC, or ForwardAuth user
+ots-cli user add --username user2 --provider ldap --groups OTS-Creators --users-file /etc/ots/users.yaml
 ots-cli user add --username carol --provider oidc --groups OTS-Creators --users-file /etc/ots/users.yaml
 ots-cli user add --username dave --provider forwardauth --groups OTS-Creators --users-file /etc/ots/users.yaml
 
@@ -208,6 +211,10 @@ ots-cli user disable --username alice --users-file /etc/ots/users.yaml
 
 # Delete a user account atomically
 ots-cli user delete --username alice --users-file /etc/ots/users.yaml
+
+# Remote Admin Operations (Stats, Audit Tail, Emergency Purge & Directory Management)
+ots-cli admin stats --instance https://ots.example.com -u admin:pass
+ots-cli admin users upsert --username user2 --provider ldap --groups OTS-Admins --instance https://ots.example.com -u admin:pass
 ```
 
 ### 5.5 Dual-Channel Transmission Example
@@ -232,7 +239,7 @@ ots-cli fetch "http://127.0.0.1:3000/#a81b2c3d" -k "k9Xm2Lp0vQ4wR1sT7uV8"
 ### 5.6 Local Development
 
 Requirements:
-- **Go v1.26+**
+- **Go v1.27+**
 - **Node v22+ / pnpm**
 
 Steps:

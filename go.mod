@@ -16,6 +16,9 @@ require (
 	github.com/edsilegxrepo/ots/pkg/client v0.0.0-20260812030811-13517ead49c7
 	github.com/edsilegxrepo/ots/pkg/customization v0.0.0-20260812030811-13517ead49c7
 	github.com/edsilegxrepo/ots/pkg/tplfunc v0.0.0-20260812030811-13517ead49c7
+	github.com/edsilegxrepo/secretprotector v0.0.6
+	github.com/go-asn1-ber/asn1-ber v1.5.8
+	github.com/go-ldap/ldap/v3 v3.4.15
 	github.com/prometheus/client_golang v1.25.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/stretchr/testify v1.12.1
@@ -27,11 +30,11 @@ require (
 )
 
 require (
+	github.com/Azure/go-ntlmssp v0.1.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/edsilegxrepo/secretprotector v0.0.6 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

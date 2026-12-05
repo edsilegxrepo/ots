@@ -10,14 +10,14 @@ This document details the software architecture, design choices, operational dat
 ```mermaid
 graph TD
     subgraph "Client Layer (Zero-Knowledge)"
-        WebUI["Vue SPA Web Client<br/>(WebCrypto AES-256-CBC)"]
+        WebUI["Vue SPA Web Client<br/>(WebCrypto OTSGCM2: AES-256-GCM + HKDF-SHA256)"]
         CLIClient["Go CLI Client<br/>(cmd/ots-cli)"]
         SDKClient["Go SDK Engine<br/>(pkg/client)"]
     end
 
     subgraph "Network & Ingestion Layer"
         TLS["HTTPS / TLS 1.3 Termination"]
-        Mux["Gorilla Mux HTTP Router<br/>(api.go / main.go)"]
+        Mux["Go net/http ServeMux Router<br/>(api.go / main.go)"]
         RateLimiter["Sliding Window IP Rate Limiter<br/>(ratelimit.go)"]
         AuthMiddleware["Identity & RBAC Middleware<br/>(pkg/auth)"]
     end
@@ -25,6 +25,8 @@ graph TD
     subgraph "Identity & Auth Subsystem (pkg/auth)"
         ForwardAuth["ForwardAuth Proxy Connector<br/>(pkg/auth/forwardauth.go)"]
         LocalArgon2["Local Argon2id Authenticator<br/>(pkg/auth/local.go)"]
+        LDAPConn["Native Multi-Server LDAPS Connector<br/>(pkg/auth/ldap.go)"]
+        OIDCConn["Enterprise OIDC Connector<br/>(pkg/auth/oidc.go)"]
         RBACEvaluator["Group RBAC Policy Engine<br/>(pkg/auth/rbac.go)"]
     end
 
@@ -54,8 +56,12 @@ graph TD
     RateLimiter --> AuthMiddleware
     AuthMiddleware --> ForwardAuth
     AuthMiddleware --> LocalArgon2
+    AuthMiddleware --> LDAPConn
+    AuthMiddleware --> OIDCConn
     ForwardAuth --> RBACEvaluator
     LocalArgon2 --> RBACEvaluator
+    LDAPConn --> RBACEvaluator
+    OIDCConn --> RBACEvaluator
     RBACEvaluator -->|"Authorized"| APIServer
 
     APIServer --> CapEngine
@@ -123,11 +129,11 @@ sequenceDiagram
 - **`main.go` & `helpers.go`**: Parses CLI flags via standard `flag` with `os.Getenv` fallbacks, configures `log/slog`, sets up CORS and security headers via custom `CSP`, provides layered filesystem asset resolution (`fsStack`), serves gzip compression (`gzipMiddleware`) and request logging (`httpLoggerMiddleware`), embeds static web assets, and launches HTTP server listeners (`http.ServeMux`).
 - **`api.go` (`APIServer`)**: Orchestrates `/api/create`, `/api/create/raw`, `/api/get/{id}`, `/api/settings`, `/healthz`, and `/isWritable`.
 - **`ratelimit.go` (`ipRateLimiter`)**: Thread-safe sliding window rate limiter tracking request timestamps per client IP.
-- **`pkg/auth`**: Decoupled Identity & Access Management subsystem providing `ForwardAuth` proxy header trust, `Local` Argon2id password verification (`users.yaml`), `OIDC` federation, and `RBAC` policy evaluation (`allowedGroups`, `adminGroups`, `featurePolicies`).
+- **`pkg/auth`**: Decoupled Identity & Access Management subsystem providing concurrent multi-provider dispatch across `ForwardAuth` proxy header trust, `Local` Argon2id password verification (`users.yaml`), native multi-server `LDAPS`/`StartTLS` authentication (`ldap.go`), `OIDC` federation (`oidc.go`), and `RBAC` policy evaluation (`allowedGroups`, `adminGroups`, `featurePolicies`).
 - **`pkg/secsecrets`**: Wrapper around `github.com/edsilegxrepo/secretprotector/pkg/libsecsecrets` that unwraps `v1:gcm:` configuration and environment secrets in memory at startup (`Start-of-process` before Redis/IAM/SMTP initialization) and scrubs key and plaintext buffers via `ZeroBuffer`.
 - **`pkg/customization` (`Customize`)**: Resolves operator settings, default expiry choices, and expands group extension aliases (`@images`, `@office`, `@archives`, `@packages`, `@binaries`).
 - **`pkg/client` (`crypto.go`, `otsMeta.go`, `client.go`)**: Pure Go `1.27+` binary Cryptographic Client SDK providing `OTSGCM2` (AES-256-GCM + 1-pass HKDF-SHA256 + 35-byte header AAD), `OTSM2` binary envelope serialization, and programmatic `Create`, `CreateWithOpts`, `Fetch`, `FetchWithKey`, and `SplitSecretURL` methods over `/api/create/raw` and `Accept: application/octet-stream`.
-- **`cmd/ots-cli`**: Standalone CLI client providing secret note creation (`create`), retrieval (`fetch`), immediate destruction (`burn`), server settings & allowed extension queries (`info`), CSPRNG password generation (`genpass`), and `ots-cli user` user directory management (`add`, `list`, `disable`, `delete`).
+- **`cmd/ots-cli`**: Standalone CLI client providing secret note creation (`create`), retrieval (`fetch`), immediate destruction (`burn`), server settings & allowed extension queries (`info`), CSPRNG password generation (`genpass`), `ots-cli user` user directory management (`add`, `list`, `disable`, `delete`), and remote admin operations (`ots-cli admin {stats,audit,purge,users}`).
 
 ---
 
@@ -144,7 +150,7 @@ sequenceDiagram
   - **Windows:** Configures `PRAGMA locking_mode=NORMAL;` and connection idle limits (`SetMaxIdleConns(2)`) to ensure clean WAL file handle releases on process shutdown.
   - **Linux/Unix:** Enables `PRAGMA mmap_size=268435456;` (256MB memory-mapped I/O) for high-concurrency kernel page caching.
 - **Zero-Dependency UUID Generation:** Generates RFC 4122 v4 UUIDs using Go standard library `crypto/rand` without third-party dependencies.
-- **Granular CLI Exit Codes:** `cmd/ots-cli` maps failure states to specific diagnostic exit codes (`ExitSuccess = 0`, `ExitGeneralError = 1`, `ExitInvalidArgs = 2`, `ExitNetworkError = 3`, `ExitSecretNotFound = 4`, `ExitDecryptionFailed = 5`).
+- **Granular CLI Exit Codes:** `cmd/ots-cli` maps failure states to specific diagnostic exit codes (`ExitSuccess = 0`, `ExitGeneralError = 1`, `ExitInvalidArgs = 2`, `ExitNetworkError = 3`, `ExitSecretNotFound = 4`, `ExitDecryptionFailed = 5`, `ExitAuthError = 5`, `ExitFileIOError = 6`, `ExitQuotaError = 7`).
 
 ---
 
@@ -243,7 +249,7 @@ graph TD
 ```
 
 ### Access Control & Security Policies:
-1. **Unauthenticated Public Interface:** Secret submission (`POST /api/create`) and secret retrieval (`GET /api/get/{id}`) operate unauthenticated to ensure zero-friction encrypted secret exchanges.
+1. **Public Default vs Optional IAM Protection:** Secret submission (`POST /api/create`) is public by default when IAM is disabled, or protected by `AuthMiddleware` (`local`, `ldap`, `oidc`, `forwardauth`, or `multi`) when `--iam-config` (`iam.enabled: true`) is active; secret retrieval (`GET /api/get/{id}`) always remains anonymous to preserve one-time burn semantics.
 2. **Telemetry Whitelist RBAC (`metricsAllowedSubnets`):** Access to Prometheus metrics (`GET /metrics`) is enforced via CIDR subnet matching (e.g. `["127.0.0.1/32", "10.0.0.0/8"]`). Unauthorized IPs receive HTTP 403 Forbidden.
 3. **Zero Traceability:** Error responses generate a random tracking UUID (`err_id`) logged internally while returning clean JSON error responses to callers, preventing internal stack trace disclosure.
 

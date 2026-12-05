@@ -284,11 +284,6 @@ func TestUserCommandProviderValidationAndListOutput(t *testing.T) {
 	require.NoError(t, userAddCmd.Flags().Set("username", "bad:colon"))
 	require.Error(t, runUserAdd(userAddCmd, nil))
 
-	// Invalid provider returns error
-	require.NoError(t, userAddCmd.Flags().Set("username", "baduser"))
-	require.NoError(t, userAddCmd.Flags().Set("provider", "ldap"))
-	require.Error(t, runUserAdd(userAddCmd, nil))
-
 	// user list runs cleanly on populated file & disable/delete fail on missing user
 	require.NoError(t, userListCmd.Flags().Set("users-file", usersFile))
 	require.NoError(t, runUserList(userListCmd, nil))
@@ -300,4 +295,43 @@ func TestUserCommandProviderValidationAndListOutput(t *testing.T) {
 	require.NoError(t, userDeleteCmd.Flags().Set("users-file", usersFile))
 	require.NoError(t, userDeleteCmd.Flags().Set("username", "ghost"))
 	require.Error(t, runUserDelete(userDeleteCmd, nil))
+}
+
+func TestUserCommandLDAPProviderValidation(t *testing.T) {
+	usersFile := filepath.Join(t.TempDir(), "users.yaml")
+	t.Cleanup(func() {
+		_ = userAddCmd.Flags().Set("provider", "local")
+		_ = userAddCmd.Flags().Set("username", "")
+		_ = userAddCmd.Flags().Set("groups", "")
+		_ = userAddCmd.Flags().Set("password-stdin", "false")
+	})
+
+	require.NoError(t, userAddCmd.Flags().Set("username", "ldapuser"))
+	require.NoError(t, userAddCmd.Flags().Set("provider", "ldap"))
+	require.NoError(t, userAddCmd.Flags().Set("groups", "OTS-Admins"))
+	require.NoError(t, userAddCmd.Flags().Set("users-file", usersFile))
+	require.NoError(t, runUserAdd(userAddCmd, nil))
+
+	laLDAP, err := auth.NewLocalAuthenticator(usersFile)
+	require.NoError(t, err)
+	var foundLDAP bool
+	for _, u := range laLDAP.ListUsers() {
+		if u.Username == "ldapuser" {
+			foundLDAP = true
+			assert.Equal(t, "ldap", u.Provider)
+			assert.Empty(t, u.Hash)
+		}
+	}
+	assert.True(t, foundLDAP)
+
+	// --password-stdin must be rejected for ldap provider too
+	require.NoError(t, userAddCmd.Flags().Set("username", "ldapbadstdin"))
+	require.NoError(t, userAddCmd.Flags().Set("password-stdin", "true"))
+	require.Error(t, runUserAdd(userAddCmd, nil))
+	require.NoError(t, userAddCmd.Flags().Set("password-stdin", "false"))
+
+	// Unsupported provider returns error
+	require.NoError(t, userAddCmd.Flags().Set("username", "baduser"))
+	require.NoError(t, userAddCmd.Flags().Set("provider", "saml"))
+	require.Error(t, runUserAdd(userAddCmd, nil))
 }
