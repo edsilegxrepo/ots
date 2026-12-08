@@ -231,10 +231,10 @@ func (s *Storage) tryReadAndDestroyOnce(id string) (content []byte, readsRemaini
 }
 
 func encodeMemcachedEntry(reads int, expiresAtUnix int64, payload []byte) []byte {
-	normalized := min(storage.NormalizeReads(reads), math.MaxUint32)
+	normalized := max(0, min(storage.NormalizeReads(reads), math.MaxUint32))
 	buf := make([]byte, memcachedEntryHeaderLen+len(payload))
 	buf[0] = memcachedEntryMagic
-	binary.BigEndian.PutUint32(buf[1:memcachedReadsEndOffset], uint32(normalized)) //nolint:gosec // Clamped above
+	binary.BigEndian.PutUint32(buf[1:memcachedReadsEndOffset], uint32(normalized)) //#nosec G115 -- Clamped to [0, math.MaxUint32] above
 	if expiresAtUnix < 0 {
 		expiresAtUnix = 0
 	}

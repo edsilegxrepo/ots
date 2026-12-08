@@ -515,7 +515,7 @@ func prepareEphemeralDockerConfig(outDir string) error {
 	if srcPath == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(srcPath) //#nosec G304 -- Reading user's existing Docker CLI config path
+	raw, err := os.ReadFile(filepath.Clean(srcPath)) //#nosec G304 G703 -- Reading user's existing Docker CLI config path
 	if err == nil {
 		sanitized, sanErr := sanitizeDockerConfigJSON(raw, func(name string) bool {
 			_, lookErr := exec.LookPath(name)

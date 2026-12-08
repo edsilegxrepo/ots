@@ -4,8 +4,8 @@
     <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <div :class="burned ? 'card-header bg-danger-subtle text-danger-emphasis d-flex justify-content-between align-items-center py-2 fw-bold' : 'card-header bg-success-subtle d-flex justify-content-between align-items-center py-2'">
       <!-- Safe: Trusted internal translation string from i18n.yaml -->
-      <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
       <!-- eslint-disable vue/no-v-html -->
+      <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
       <span
         v-if="!burned"
         v-html="$t('title-secret-created')"
@@ -70,9 +70,10 @@
 
       <div v-if="deliveryTab === 'single'">
         <!-- Safe: Trusted internal translation string from i18n.yaml -->
+        <!-- eslint-disable vue/no-v-html -->
         <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
-        <!-- eslint-disable-next-line vue/no-v-html -->
         <p v-html="$t('text-pre-url')" />
+        <!-- eslint-enable vue/no-v-html -->
         <div class="input-group mb-2">
           <input
             ref="secretUrl"

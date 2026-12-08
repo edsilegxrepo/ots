@@ -41,7 +41,7 @@ func FormatExports(manifestPath, endpointsPath, caFile string, ep *Endpoints) st
 
 // LoadManifest reads a generated Manifest JSON file from disk.
 func LoadManifest(path string) (*Manifest, error) {
-	raw, err := os.ReadFile(filepath.Clean(path)) //#nosec G304 -- Path comes from OTS_E2E_MANIFEST test runner variable
+	raw, err := os.ReadFile(filepath.Clean(path)) //#nosec G304 G703 -- Path comes from OTS_E2E_MANIFEST test runner variable
 	if err != nil {
 		return nil, fmt.Errorf("reading manifest %s: %w", path, err)
 	}
@@ -54,7 +54,7 @@ func LoadManifest(path string) (*Manifest, error) {
 
 // LoadEndpoints reads a generated Endpoints JSON file from disk.
 func LoadEndpoints(path string) (*Endpoints, error) {
-	raw, err := os.ReadFile(filepath.Clean(path)) //#nosec G304 -- Path comes from OTS_E2E_ENDPOINTS test runner variable
+	raw, err := os.ReadFile(filepath.Clean(path)) //#nosec G304 G703 -- Path comes from OTS_E2E_ENDPOINTS test runner variable
 	if err != nil {
 		return nil, fmt.Errorf("reading endpoints %s: %w", path, err)
 	}

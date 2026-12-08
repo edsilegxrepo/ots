@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	// nosemgrep: go.lang.security.audit.xss.import-text-template.import-text-template
 	texttpl "text/template"
 	"time"
 )

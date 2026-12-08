@@ -560,7 +560,7 @@ func (a *APIServer) enforceRateLimit(res http.ResponseWriter, r *http.Request) b
 			if allowed, retryAfter := userLimiter.AllowWithRetryAfter(userKey); !allowed {
 				a.collector.CountSecretCreateError("rate_limit_exceeded")
 				res.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
-				a.errorResponse(res, http.StatusTooManyRequests, errors.New("per-user rate limit exceeded"), "per-user rate limit exceeded for "+identity.Username)
+				a.errorResponse(res, http.StatusTooManyRequests, errors.New("per-user rate limit exceeded"), "per-user rate limit exceeded")
 				return false
 			}
 		}
@@ -570,7 +570,7 @@ func (a *APIServer) enforceRateLimit(res http.ResponseWriter, r *http.Request) b
 	if allowed, retryAfter := a.rateLimiter.AllowWithRetryAfter(clientIP); !allowed {
 		a.collector.CountSecretCreateError("rate_limit_exceeded")
 		res.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
-		a.errorResponse(res, http.StatusTooManyRequests, errors.New("rate limit exceeded"), "rate limit exceeded for "+clientIP)
+		a.errorResponse(res, http.StatusTooManyRequests, errors.New("rate limit exceeded"), "rate limit exceeded")
 		return false
 	}
 	return true
@@ -582,7 +582,8 @@ func (a *APIServer) errorResponse(res http.ResponseWriter, status int, err error
 
 	if desc != "" {
 		// No description: Nothing interesting for the server log
-		ensureLogger(a.logger).Error(desc, "err_id", errID, "error", err)
+		cleanDesc := strings.NewReplacer("\r", "", "\n", "").Replace(desc)
+		ensureLogger(a.logger).Error(cleanDesc, "err_id", errID, "error", err)
 	}
 
 	a.jsonResponse(res, status, apiResponse{
@@ -854,10 +855,12 @@ func (a *APIServer) handleRead(res http.ResponseWriter, r *http.Request) {
 	// binary blobs safely via Base64 in JSON responses to prevent \uFFFD replacement corruption.
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Accept")), "application/octet-stream") {
 		res.Header().Set("Content-Type", "application/octet-stream")
+		res.Header().Set("X-Content-Type-Options", "nosniff")
 		res.Header().Set("Cache-Control", "no-store, max-age=0")
 		res.Header().Set("X-Reads-Remaining", strconv.Itoa(readsRemaining))
 		res.WriteHeader(http.StatusOK)
-		if _, writeErr := res.Write(payloadBytes); writeErr != nil {
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+		if _, writeErr := res.Write(payloadBytes); writeErr != nil { //#nosec G705 -- Binary download with Content-Type: application/octet-stream and nosniff
 			ensureLogger(a.logger).Error("writing raw binary secret response", "error", writeErr)
 		}
 		return

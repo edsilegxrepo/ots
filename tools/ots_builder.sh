@@ -76,7 +76,10 @@ if command -v cygpath &> /dev/null; then
   BIN_DIR="$(cygpath -m "${BIN_DIR}")"
   OUTPUT_DIR_POSIX="$(cygpath -u "${OUTPUT_DIR}")"
 fi
-cd "${ROOT_DIR}" || { echo "ERROR: Failed to change directory to project root ${ROOT_DIR}" >&2; exit 1; }
+cd "${ROOT_DIR}" || {
+  echo "ERROR: Failed to change directory to project root ${ROOT_DIR}" >&2
+  exit 1
+}
 
 # Sub-Step 1.2: Initialize Build Variables & Default Options (overridable via CLI flags)
 BUILD_ID="ots"
@@ -84,7 +87,6 @@ VERSION_ARG=""
 NO_PACKAGE=false
 BUILD_LINUX=true
 BUILD_WINDOWS=true
-PLATFORM_EXPLICIT=false
 BUILD_VENDOR=false
 BUILD_ENGLISH_ONLY=false
 BUILD_AUTO_VERSION=false
@@ -211,7 +213,8 @@ generate_random_hex_32() {
     openssl rand -hex 32
     return 0
   fi
-  local seed="ots-rand-$(date +%s)-$$-${RANDOM:-0}"
+  local seed
+  seed="ots-rand-$(date +%s)-$$-${RANDOM:-0}"
   if command -v sha256sum &> /dev/null; then
     printf '%s' "${seed}" | sha256sum | awk '{print $1}'
   elif command -v shasum &> /dev/null; then
@@ -510,7 +513,6 @@ while [ $# -gt 0 ]; do
   case "$arg" in
     --platform=*)
       PLATFORM_VAL="${arg#*=}"
-      PLATFORM_EXPLICIT=true
       case "${PLATFORM_VAL}" in
         windows)
           BUILD_WINDOWS=true
@@ -534,7 +536,6 @@ while [ $# -gt 0 ]; do
     --platform)
       shift
       PLATFORM_VAL="${1:-}"
-      PLATFORM_EXPLICIT=true
       case "${PLATFORM_VAL}" in
         windows)
           BUILD_WINDOWS=true
@@ -558,13 +559,11 @@ while [ $# -gt 0 ]; do
     --windows)
       BUILD_WINDOWS=true
       BUILD_LINUX=false
-      PLATFORM_EXPLICIT=true
       shift
       ;;
     --linux)
       BUILD_LINUX=true
       BUILD_WINDOWS=false
-      PLATFORM_EXPLICIT=true
       shift
       ;;
     --no-package)
@@ -891,7 +890,10 @@ if [ -d "ci/translate" ]; then
   if ! (cd ci/translate && go build -o "../../testfiles/bin/translate_tool" main.go 2> /dev/null); then
     (cd ci/translate && go build -o "../../testfiles/bin/translate_tool")
   fi
-  ./testfiles/bin/translate_tool || { echo "ERROR: i18n translation generation failed" >&2; exit 1; }
+  ./testfiles/bin/translate_tool || {
+    echo "ERROR: i18n translation generation failed" >&2
+    exit 1
+  }
 fi
 
 # Sub-Step 6.3: Immediately Restore Original i18n.yaml Configuration and clear temporary trap
@@ -1414,7 +1416,7 @@ if [ "${AUTO_START}" = "true" ]; then
 
     # Fallback to ps -W if PassThru was empty
     if [ -z "${STARTED_PID}" ] && command -v ps &> /dev/null; then
-      STARTED_PID="$(ps -W 2> /dev/null | grep -i "ots_windows_amd64\.exe" | awk '{print $4}' | head -n 1)" || true
+      STARTED_PID="$(ps -W 2> /dev/null | awk 'tolower($0) ~ /ots_windows_amd64\.exe/ {print $4; exit}')" || true
     fi
   # Sub-Step 12.3: Launch Detached Linux Background Process via nohup
   elif [ -f "${BIN_DIR}/ots_linux_amd64" ]; then

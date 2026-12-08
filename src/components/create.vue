@@ -128,12 +128,13 @@
     class="card border-info-subtle mb-3"
   >
     <!-- Safe: Trusted internal translation string from i18n.yaml -->
-    <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <!-- eslint-disable vue/no-v-html -->
+    <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <div
       class="card-header bg-info-subtle"
       v-html="$t('title-secret-create-disabled')"
     />
+    <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <div
       class="card-body"
       v-html="$t('text-secret-create-disabled')"
@@ -147,10 +148,11 @@
     class="card border-primary-subtle mb-3"
   >
     <!-- Safe: Trusted internal translation string from i18n.yaml -->
-    <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <div class="card-header bg-primary-subtle d-flex justify-content-between align-items-center">
-      <!-- eslint-disable-next-line vue/no-v-html -->
+      <!-- eslint-disable vue/no-v-html -->
+      <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
       <span v-html="$t('title-new-secret')" />
+      <!-- eslint-enable vue/no-v-html -->
       <button
         type="button"
         class="btn btn-sm shadow-sm"
@@ -163,8 +165,8 @@
     </div>
     <div class="card-body">
       <!-- Safe: Custom banner HTML sanitized with DOMPurify -->
-      <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
       <!-- eslint-disable vue/no-v-html -->
+      <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
       <div
         v-if="sanitizedCustomBannerHTML"
         class="alert alert-info mb-3"
@@ -931,10 +933,8 @@ export default defineComponent({
         meta.messageFormat = this.senderMessageFormat
       }
 
-      if (this.attachedFiles.length > 0) {
-        for (const f of this.attachedFiles) {
-          meta.files.push(f.fileObj)
-        }
+      for (const f of this.attachedFiles) {
+        meta.files.push(f.fileObj)
       }
 
       meta

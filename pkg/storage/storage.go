@@ -71,10 +71,10 @@ var ErrSecretNotFound = errors.New("secret not found")
 
 // EncodeBinaryEntry packs reads_remaining (uint32 BE) and raw payload bytes into a compact 5-byte-prefixed frame.
 func EncodeBinaryEntry(reads int, payload []byte) []byte {
-	normalized := min(NormalizeReads(reads), math.MaxUint32)
+	normalized := max(0, min(NormalizeReads(reads), math.MaxUint32))
 	buf := make([]byte, binaryEntryHeaderLen+len(payload))
 	buf[0] = binaryEntryMagic
-	binary.BigEndian.PutUint32(buf[1:binaryEntryHeaderLen], uint32(normalized)) //nolint:gosec // Clamped within uint32 bounds above
+	binary.BigEndian.PutUint32(buf[1:binaryEntryHeaderLen], uint32(normalized)) //#nosec G115 -- Clamped to [0, math.MaxUint32] above
 	copy(buf[binaryEntryHeaderLen:], payload)
 	return buf
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	// nosemgrep: go.lang.security.audit.xss.import-text-template.import-text-template
 	"text/template"
 	"time"
 

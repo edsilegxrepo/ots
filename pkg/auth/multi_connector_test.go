@@ -40,16 +40,29 @@ func setupFourConnectorAuthMiddleware(t *testing.T) (am *AuthMiddleware, auditLo
 	require.NoError(t, err)
 	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/openid-configuration" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"issuer":                 "http://" + r.Host,
-				"authorization_endpoint": "http://" + r.Host + "/auth",
-				"token_endpoint":         "http://" + r.Host + "/token",
-				"jwks_uri":               "http://" + r.Host + "/jwks",
-			})
+			type oidcDiscovery struct {
+				Issuer        string `json:"issuer"`
+				AuthEndpoint  string `json:"authorization_endpoint"`
+				TokenEndpoint string `json:"token_endpoint"`
+				JWKSURI       string `json:"jwks_uri"`
+			}
+			if encErr := json.NewEncoder(w).Encode(oidcDiscovery{
+				Issuer:        "http://" + r.Host,
+				AuthEndpoint:  "http://" + r.Host + "/auth",
+				TokenEndpoint: "http://" + r.Host + "/token",
+				JWKSURI:       "http://" + r.Host + "/jwks",
+			}); encErr != nil {
+				http.Error(w, encErr.Error(), http.StatusInternalServerError)
+			}
 			return
 		}
 		jwk := jose.JSONWebKey{Key: &privKey.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"}
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []jose.JSONWebKey{jwk}})
+		type jwksResp struct {
+			Keys []jose.JSONWebKey `json:"keys"`
+		}
+		if encErr := json.NewEncoder(w).Encode(jwksResp{Keys: []jose.JSONWebKey{jwk}}); encErr != nil {
+			http.Error(w, encErr.Error(), http.StatusInternalServerError)
+		}
 	}))
 	t.Cleanup(jwksSrv.Close)
 	issuerURL = jwksSrv.URL

@@ -149,6 +149,9 @@ func (o Secret) encodeBinaryV2() ([]byte, error) {
 		return nil, fmt.Errorf("%w: too many attachments", errInvalidOTSM2Frame)
 	}
 
+	if len(o.Secret) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: secret payload exceeds uint32", errInvalidOTSM2Frame)
+	}
 	totalSize := len(metaMarkerV2) + 1 + uint16LenBytes + len(msg) + uint32LenBytes + len(o.Secret) + uint16LenBytes
 	for _, att := range o.Attachments {
 		if len(att.Name) > math.MaxUint16 || len(att.Type) > math.MaxUint16 {
@@ -164,14 +167,14 @@ func (o Secret) encodeBinaryV2() ([]byte, error) {
 	buf = append(buf, metaMarkerV2...)
 	buf = append(buf, fmtCode)
 	buf = appendUint16String(buf, msg)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(o.Secret))) //nolint:gosec // Memory bounds limit payload below math.MaxUint32
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(o.Secret))) //#nosec G115 -- Validated <= math.MaxUint32 above
 	buf = append(buf, o.Secret...)
 	buf = binary.BigEndian.AppendUint16(buf, uint16(min(len(o.Attachments), math.MaxUint16)))
 
 	for _, att := range o.Attachments {
 		buf = appendUint16String(buf, att.Name)
 		buf = appendUint16String(buf, att.Type)
-		buf = binary.BigEndian.AppendUint32(buf, uint32(len(att.Content))) //nolint:gosec // Validated <= math.MaxUint32 above
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(att.Content))) //#nosec G115 -- Validated <= math.MaxUint32 above
 		buf = append(buf, att.Content...)
 	}
 

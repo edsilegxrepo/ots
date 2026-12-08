@@ -3,8 +3,8 @@
     <div :class="burned ? 'card-header bg-danger-subtle text-danger-emphasis d-flex justify-content-between align-items-center py-2 fw-bold' : 'card-header bg-primary-subtle d-flex justify-content-between align-items-center'">
       <div class="d-flex align-items-center">
         <!-- Safe: Trusted internal translation string from i18n.yaml -->
-        <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
         <!-- eslint-disable vue/no-v-html -->
+        <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
         <span
           v-if="!burned"
           v-html="$t('title-reading-secret')"
@@ -45,9 +45,10 @@
     >
       <template v-if="secret === null && files.length === 0 && !senderNote">
         <!-- Safe: Trusted internal translation string from i18n.yaml -->
+        <!-- eslint-disable vue/no-v-html -->
         <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
-        <!-- eslint-disable-next-line vue/no-v-html -->
         <p v-html="$t('text-pre-reveal-hint')" />
+        <!-- eslint-enable vue/no-v-html -->
         <div
           v-if="!securePassword || forceManualKeyEntry"
           class="mb-3"
@@ -138,6 +139,7 @@
 
             <!-- Markdown / HTML Format (Safe: sanitized with DOMPurify inside renderedFormattedMessage) -->
             <!-- eslint-disable vue/no-v-html -->
+            <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
             <div
               v-else
               class="formatted-note-content p-2"
@@ -180,9 +182,10 @@
         </div>
         <template v-if="files.length > 0">
           <!-- Safe: Trusted internal translation string from i18n.yaml -->
+          <!-- eslint-disable vue/no-v-html -->
           <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
-          <!-- eslint-disable-next-line vue/no-v-html -->
           <p v-html="$t('text-attached-files')" />
+          <!-- eslint-enable vue/no-v-html -->
           <FilesDisplay :files="files" />
         </template>
         <div

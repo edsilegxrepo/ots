@@ -866,6 +866,7 @@ paths:
 components:
   securitySchemes:
     basicAuth:
+      # nosemgrep: yaml.openapi.security.use-of-basic-authentication.use-of-basic-authentication
       type: http
       scheme: basic
     bearerAuth:

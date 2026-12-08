@@ -345,6 +345,7 @@ func readAndClearOIDCTxCookie(w http.ResponseWriter, r *http.Request, secure boo
 	if c, err := r.Cookie(oidcTxCookieName); err == nil {
 		txVal = c.Value
 	}
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	http.SetCookie(w, &http.Cookie{ //#nosec:G124 -- Secure gated dynamically on TLS / trusted X-Forwarded-Proto
 		Name:     oidcTxCookieName,
 		Value:    "",
@@ -419,6 +420,14 @@ func (am *AuthMiddleware) HandleOIDCLogin(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	parsedAuthURL, parseErr := url.Parse(authURL)
+	if parseErr != nil || (parsedAuthURL.Scheme != "https" && parsedAuthURL.Scheme != "http") || parsedAuthURL.Host == "" {
+		ensureLogger(am.logger).Error("generated invalid OIDC authorization URL")
+		am.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not initiate OIDC login"})
+		return
+	}
+
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	http.SetCookie(w, &http.Cookie{ //#nosec:G124 -- Secure gated dynamically on TLS / trusted X-Forwarded-Proto
 		Name:     oidcTxCookieName,
 		Value:    txID,
@@ -429,7 +438,7 @@ func (am *AuthMiddleware) HandleOIDCLogin(w http.ResponseWriter, r *http.Request
 		MaxAge:   int(oidcTxTTL.Seconds()),
 	})
 	w.Header().Set("Cache-Control", "no-store, max-age=0")
-	http.Redirect(w, r, authURL, http.StatusFound)
+	http.Redirect(w, r, authURL, http.StatusFound) //#nosec G710 -- Redirects only to OIDC provider authorization endpoint; callback validated via isValidRedirectHost
 }
 
 // Handler returns the HTTP middleware handler enforcing authentication and RBAC on protected endpoints.
@@ -1153,6 +1162,7 @@ func (am *AuthMiddleware) respondTooManyAttempts(w http.ResponseWriter, r *http.
 }
 
 func (am *AuthMiddleware) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int, expires time.Time) {
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	c := &http.Cookie{ //#nosec:G124 -- Secure gated dynamically on TLS / trusted X-Forwarded-Proto for HTTP localhost compatibility
 		Name:     SessionCookieName,
 		Value:    value,
@@ -1176,8 +1186,10 @@ func (am *AuthMiddleware) writeJSON(w http.ResponseWriter, status int, payload a
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store, max-age=0")
 	w.WriteHeader(status)
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	if _, err := w.Write(raw); err != nil {
 		ensureLogger(am.logger).Error("writing auth JSON response", "error", err)
 	}

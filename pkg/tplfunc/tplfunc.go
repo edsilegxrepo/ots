@@ -53,6 +53,7 @@ func mustToJSON(v any) (template.JS, error) {
 		return "", fmt.Errorf("marshalling data: %w", err)
 	}
 	// Safe: json.Marshal escapes HTML/script-unsafe sequences (<, >, &) by default.
+	// nosemgrep: go.lang.security.audit.xss.template-html-does-not-escape.unsafe-template-type
 	return template.JS(output), nil //#nosec:G203 // JSON serialized safely for script embedding
 }
 

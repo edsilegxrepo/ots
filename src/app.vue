@@ -73,8 +73,8 @@
         <div class="modal-content shadow-lg border-primary-subtle">
           <div class="modal-header bg-primary-subtle py-2">
             <!-- Safe: Trusted internal translation string from i18n.yaml -->
-            <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
             <!-- eslint-disable vue/no-v-html -->
+            <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
             <h5
               class="modal-title fw-bold text-primary-emphasis mb-0 d-flex align-items-center"
               v-html="$t('title-explanation')"

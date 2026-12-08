@@ -152,6 +152,7 @@
                 </div>
                 <!-- Safe: Preview HTML sanitized via DOMPurify inside sanitizePreviewHTML -->
                 <!-- eslint-disable vue/no-v-html -->
+                <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
                 <div
                   v-if="selectedFormat === 'html'"
                   :id="currentTab.previewId"

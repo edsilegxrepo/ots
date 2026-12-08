@@ -1,8 +1,8 @@
 <template>
   <div class="card border-primary-subtle mb-3">
     <!-- Safe: Trusted internal translation string from i18n.yaml -->
-    <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <!-- eslint-disable vue/no-v-html -->
+    <!-- nosemgrep: javascript.vue.security.audit.xss.templates.avoid-v-html.avoid-v-html -->
     <div
       class="card-header bg-primary-subtle"
       v-html="$t('title-explanation')"

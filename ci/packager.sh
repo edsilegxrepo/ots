@@ -82,7 +82,7 @@ function go_package_all() {
 
 root="$(pwd)"
 builddir="${root}/testfiles/dist"
-version="${OTS_VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+version="${OTS_VERSION:-$(git describe --tags --always 2> /dev/null || echo dev)}"
 
 log "Building version ${version} into ${builddir}..."
 

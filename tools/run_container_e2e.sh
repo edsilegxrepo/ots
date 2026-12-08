@@ -45,15 +45,15 @@ e2e_cleanup() {
   fi
   if [[ -f "${OTS_E2E_DIR}/.env.e2e" ]]; then
     docker compose --profile '*' --env-file "${OTS_E2E_DIR}/.env.e2e" -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT_NAME}" \
-      down -v --remove-orphans >/dev/null 2>&1 || true
+      down -v --remove-orphans > /dev/null 2>&1 || true
   else
     docker compose --profile '*' -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT_NAME}" \
-      down -v --remove-orphans >/dev/null 2>&1 || true
+      down -v --remove-orphans > /dev/null 2>&1 || true
   fi
   rm -rf "${OTS_E2E_DIR}"
 
   local leftover_containers
-  leftover_containers="$(docker ps -aq --filter "name=${COMPOSE_PROJECT_NAME}" 2>/dev/null || true)"
+  leftover_containers="$(docker ps -aq --filter "name=${COMPOSE_PROJECT_NAME}" 2> /dev/null || true)"
   if [[ -n "$leftover_containers" ]]; then
     echo "[container_e2e] ERROR: leftover containers detected for ${COMPOSE_PROJECT_NAME}: ${leftover_containers}" >&2
     return 1
@@ -62,11 +62,11 @@ e2e_cleanup() {
 }
 
 e2e_prep() {
-  docker info >/dev/null 2>&1 || {
+  docker info > /dev/null 2>&1 || {
     echo "[container_e2e] ERROR: Docker daemon is not reachable in this environment." >&2
     exit 1
   }
-  docker compose version >/dev/null 2>&1 || {
+  docker compose version > /dev/null 2>&1 || {
     echo "[container_e2e] ERROR: docker compose v2+ is required." >&2
     exit 1
   }
@@ -108,7 +108,7 @@ run_profile() {
   if [[ "$KEEP_CONTAINERS" != "true" ]]; then
     echo "[container_e2e] Tearing down profile '${profile}'..."
     docker compose --profile "${profile}" --env-file "${OTS_E2E_DIR}/.env.e2e" -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT_NAME}" \
-      down -v --remove-orphans >/dev/null 2>&1
+      down -v --remove-orphans > /dev/null 2>&1
   fi
 }
 

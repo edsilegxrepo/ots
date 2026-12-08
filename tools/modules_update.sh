@@ -79,7 +79,7 @@ die() {
 
 # Render canonical CLI help output (single source of truth for usage text).
 usage() {
-  cat <<'EOF'
+  cat << 'EOF'
 tools/modules_update.sh
 Cross-platform updater for all Go workspace modules (root + submodules)
 and Vue 3 / Node.js frontend dependencies.
@@ -142,7 +142,7 @@ while [[ $# -gt 0 ]]; do
     --verify)
       VERIFY="true"
       ;;
-    -h|--help)
+    -h | --help)
       usage
       exit 0
       ;;
@@ -257,7 +257,7 @@ update_go_modules() {
 # so pnpm up --latest tracks newer minor/patch versions, leaving prereleases,
 # packageManager, and JS_HELD_PACKAGES untouched.
 unpin_package_json_ranges() {
-  node - "${ROOT_DIR}/package.json" "${JS_HELD_PACKAGES[*]}" <<'EOF'
+  node - "${ROOT_DIR}/package.json" "${JS_HELD_PACKAGES[*]}" << 'EOF'
 const fs = require("fs");
 const [pkgPath, heldRaw] = process.argv.slice(2);
 const held = new Set(heldRaw.split(/\s+/).filter(Boolean).map((p) => p.replace(/^!/, "")));
